@@ -55,8 +55,9 @@ fn median_f64(vals: []f64) f64 {
 pub fn run(ctx: *vk.Context) void {
     tiger.print_stdout("=== squid7800xt Hardware Ceiling Probe ===\n", .{});
     tiger.print_stdout("GPU: {s}\n", .{ctx.device_name_slice()});
-    tiger.print_stdout("VRAM Heap: {d:.2} GiB | Host-Pinned Heap: {d:.2} GiB\n", .{
+    tiger.print_stdout("VRAM Heap: {d:.2} GiB | BAR/ReBAR Heap: {d:.2} GiB | Host-Pinned Heap: {d:.2} GiB\n", .{
         @as(f64, @floatFromInt(ctx.vram_heap_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        @as(f64, @floatFromInt(ctx.rebar_heap_bytes)) / (1024.0 * 1024.0 * 1024.0),
         @as(f64, @floatFromInt(ctx.host_heap_bytes)) / (1024.0 * 1024.0 * 1024.0),
     });
     tiger.print_stdout("MemTypes: vram_only={d} vram_rebar={d} host_cached={d} host_wc={d} | CoopMatrix(WMMA)={s}\n", .{
@@ -86,7 +87,7 @@ pub fn run(ctx: *vk.Context) void {
         }
     }
 
-    // 1. Pure VRAM Read Bandwidth (1 GiB): DEVICE_LOCAL vs ReBAR vs Host-Pinned DDR5
+    // 1. Pure VRAM Read Bandwidth (1 GiB): DEVICE_LOCAL vs ReBAR vs Host-Pinned RAM
     const layout_rbw = ctx.create_pipeline_layout(@sizeOf(ReadBwPC));
     defer ctx.vkDestroyPipelineLayout(ctx.device, layout_rbw, null);
     const pipe_rbw_w64 = ctx.create_compute_pipeline(layout_rbw, spv_read_bw, 64);
@@ -102,14 +103,23 @@ pub fn run(ctx: *vk.Context) void {
     const bw_vram_w32 = bench_read_bw(ctx, layout_rbw, pipe_rbw_w32, ctx.mem_type_vram_only, bytes_1g, sink_buf.address);
     tiger.print_stdout("\n[1] Pure Read BW (1 GiB, DEVICE_LOCAL):       Wave64 = {d:.1} GB/s | Wave32 = {d:.1} GB/s\n", .{ bw_vram_w64, bw_vram_w32 });
 
-    if (ctx.mem_type_vram_rebar != std.math.maxInt(u32)) {
-        const bw_rebar = bench_read_bw(ctx, layout_rbw, pipe_rbw_w64, ctx.mem_type_vram_rebar, bytes_1g, sink_buf.address);
+    if (ctx.mem_type_vram_rebar == std.math.maxInt(u32)) {
+        tiger.print_stdout("[2] Pure Read BW (ReBAR HOST_VISIBLE):        SKIPPED (no HOST_VISIBLE VRAM type)\n", .{});
+    } else if (ctx.rebar_heap_bytes < bytes_1g) {
+        tiger.print_stdout("[2] Pure Read BW (ReBAR HOST_VISIBLE):        SKIPPED (ReBAR disabled; BAR={d:.0} MiB < 1 GiB)\n", .{
+            @as(f64, @floatFromInt(ctx.rebar_heap_bytes)) / (1024.0 * 1024.0),
+        });
+    } else if (try_bench_read_bw(ctx, layout_rbw, pipe_rbw_w64, ctx.mem_type_vram_rebar, bytes_1g, sink_buf.address)) |bw_rebar| {
         tiger.print_stdout("[2] Pure Read BW (1 GiB, ReBAR HOST_VISIBLE): Wave64 = {d:.1} GB/s\n", .{bw_rebar});
+    } else {
+        tiger.print_stdout("[2] Pure Read BW (ReBAR HOST_VISIBLE):        SKIPPED (1 GiB alloc failed; BAR={d:.2} GiB)\n", .{
+            @as(f64, @floatFromInt(ctx.rebar_heap_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        });
     }
 
     const host_mt = if (ctx.mem_type_host_cached != std.math.maxInt(u32)) ctx.mem_type_host_cached else ctx.mem_type_host_wc;
     const bw_pcie = bench_read_bw(ctx, layout_rbw, pipe_rbw_w64, host_mt, 256 * 1024 * 1024, sink_buf.address);
-    tiger.print_stdout("[3] Zero-Copy DDR5 Read BW over PCIe (256MB): Wave64 = {d:.1} GB/s\n", .{bw_pcie});
+    tiger.print_stdout("[3] Zero-Copy Host RAM Read BW over PCIe (256MB): Wave64 = {d:.1} GB/s\n", .{bw_pcie});
 
     // 2. D2D Copy BW (512 MiB -> 512 MiB)
     const bw_d2d = bench_d2d_copy(ctx, 512 * 1024 * 1024);
@@ -156,7 +166,17 @@ pub fn run(ctx: *vk.Context) void {
 }
 
 fn bench_read_bw(ctx: *vk.Context, layout: vk.VkPipelineLayout, pipe: vk.VkPipeline, mem_type: u32, size_bytes: u64, sink_addr: u64) f64 {
-    var buf = ctx.create_buffer(size_bytes, mem_type, false);
+    return try_bench_read_bw(ctx, layout, pipe, mem_type, size_bytes, sink_addr) orelse {
+        tiger.print_stderr("[ceilings] Failed to allocate {d:.2} MiB on memType={d}\n", .{
+            @as(f64, @floatFromInt(size_bytes)) / (1024.0 * 1024.0),
+            mem_type,
+        });
+        @panic("Vulkan OOM");
+    };
+}
+
+fn try_bench_read_bw(ctx: *vk.Context, layout: vk.VkPipelineLayout, pipe: vk.VkPipeline, mem_type: u32, size_bytes: u64, sink_addr: u64) ?f64 {
+    var buf = ctx.try_create_buffer(size_bytes, mem_type, false) orelse return null;
     defer ctx.destroy_buffer(&buf);
 
     const n_vec4: u32 = @intCast(size_bytes / 16);

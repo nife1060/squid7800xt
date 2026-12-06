@@ -569,7 +569,7 @@ pub const Engine = struct {
         const rt_ddr5_gib = @as(f64, @floatFromInt(rt_ddr5_bytes)) / (1024.0 * 1024.0 * 1024.0);
         const tot_vram_gib = @as(f64, @floatFromInt(rt_vram_bytes + weights.arena.total_reserved_bytes)) / (1024.0 * 1024.0 * 1024.0);
         tiger.print_stdout(
-            "[engine] Runtime VRAM={d:.2} GiB + DDR5_KV={d:.2} GiB (ctx={d}, kv={s}, wmma_pf={s}, pfx_cache=3x{d}MiB) | Total VRAM={d:.2} / 15.98 GiB\n",
+            "[engine] Runtime VRAM={d:.2} GiB + HostRAM_KV={d:.2} GiB (ctx={d}, kv={s}, wmma_pf={s}, pfx_cache=3x{d}MiB) | Total VRAM={d:.2} / 15.98 GiB\n",
             .{
                 rt_vram_gib,
                 rt_ddr5_gib,
@@ -2776,9 +2776,9 @@ pub const Engine = struct {
         return constants.build_visit_schedule();
     }
 
-    /// Experts per bank to place in pinned DDR5 so that weights + runtime fit the WDDM VRAM budget.
+    /// Experts per bank to place in pinned host RAM so that weights + runtime fit the WDDM VRAM budget.
     /// Returns 0 when everything fits or the budget cannot be queried.
-    pub fn plan_expert_tier(ctx: *const vk.Context, ctx_tokens: u32, has_mtp: bool) u32 {
+    pub fn plan_expert_tier(ctx: *const vk.Context, ctx_tokens: u32, has_mtp: bool, full_draft_vocab: bool) u32 {
         const b = ctx.vram_budget() orelse return 0;
         const probed = ctx.probe_vram_allocatable();
         const avail: u64 = @min(b.budget -| b.usage, probed);
@@ -2787,8 +2787,10 @@ pub const Engine = struct {
         const per_expert_all_layers: u64 = per_expert_layer * constants.layer_count;
         const experts_total: u64 = per_expert_all_layers * constants.expert_count;
         // Dense attention/router(BF16)/controllers/norms/FP8 LM head (+ DSpark) measured at ~0.82 / ~1.03 GiB.
-        const non_expert: u64 = if (has_mtp) 1090 * 1024 * 1024 else 865 * 1024 * 1024;
-        const margin: u64 = 96 * 1024 * 1024; // desktop VRAM jitter + arena slab rounding (overflow degrades gracefully to DDR5)
+        // Without a pruned draft_vocab_*.bin, the full 200K draft head adds ~210 MiB.
+        const full_dv_extra: u64 = if (has_mtp and full_draft_vocab) 215 * 1024 * 1024 else 0;
+        const non_expert: u64 = (if (has_mtp) @as(u64, 1090 * 1024 * 1024) else @as(u64, 865 * 1024 * 1024)) + full_dv_extra;
+        const margin: u64 = 96 * 1024 * 1024; // desktop VRAM jitter + arena slab rounding (overflow degrades gracefully to host RAM)
         const need: u64 = non_expert + experts_total + runtime_vram_estimate(ctx_tokens, has_mtp) + margin;
         const gib = 1024.0 * 1024.0 * 1024.0;
         if (need <= avail) {
@@ -2799,7 +2801,7 @@ pub const Engine = struct {
         }
         const deficit = need - avail;
         const n: u64 = @min((deficit + per_expert_all_layers - 1) / per_expert_all_layers, constants.expert_count / 2);
-        tiger.print_stdout("[tier] VRAM budget {d:.2} GiB free | need {d:.2} GiB -> {d}/128 experts per layer to DDR5 ({d:.2} GiB) so the KV cache stays in VRAM\n", .{
+        tiger.print_stdout("[tier] VRAM budget {d:.2} GiB free | need {d:.2} GiB -> {d}/128 experts per layer to host RAM ({d:.2} GiB) so the KV cache stays in VRAM\n", .{
             @as(f64, @floatFromInt(avail)) / gib,  @as(f64, @floatFromInt(need)) / gib,
             n,                                      @as(f64, @floatFromInt(n * per_expert_all_layers)) / gib,
         });

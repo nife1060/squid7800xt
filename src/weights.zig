@@ -295,7 +295,7 @@ pub const ModelWeights = struct {
             self.host_embed_buf = ctx.create_host_buffer(embed_bytes, false, true);
             @memcpy(self.host_embed_buf.mapped.?[0..@intCast(embed_bytes)], sf_main.data_slice(ei));
             self.embed = self.host_embed_buf.address;
-            tiger.print_stdout("[weights] Embed table pinned in zero-copy DDR5 ({d:.2} GiB saved from VRAM)\n", .{
+            tiger.print_stdout("[weights] Embed table pinned in zero-copy host RAM ({d:.2} GiB saved from VRAM)\n", .{
                 @as(f64, @floatFromInt(embed_bytes)) / (1024.0 * 1024.0 * 1024.0),
             });
         }
@@ -422,13 +422,8 @@ pub const ModelWeights = struct {
             lw.w2 = self.load_expert_bank(&sf_main, &pk, layer_idx, "w2", constants.hidden_dim, constants.intermediate_dim);
         }
 
-        // 5. DSpark MTP weights (shrink staging buffer from 704 MiB -> 256 MiB first to free WDDM budget!)
+        // 5. DSpark MTP weights (load_dspark sizes the staging buffer to the actual draft vocab)
         if (has_mtp) {
-            const ds_stage_bytes: u64 = if (draft_vocab_limit > 0 and draft_vocab_limit <= 49152)
-                256 * 1024 * 1024
-            else
-                1024 * 1024 * 1024;
-            pk.resize_stage(ds_stage_bytes);
             self.load_dspark(model_directory, &sf_main, &sf_mtp, &pk, draft_vocab_limit);
         }
 
@@ -436,7 +431,7 @@ pub const ModelWeights = struct {
         const vram_alloc_gib = @as(f64, @floatFromInt(self.arena.total_allocated_bytes)) / (1024.0 * 1024.0 * 1024.0);
         const vram_res_gib = @as(f64, @floatFromInt(self.arena.total_reserved_bytes)) / (1024.0 * 1024.0 * 1024.0);
         tiger.print_stdout(
-            "[weights] Loaded NVFP4 in {d:.2}s | VRAM used={d:.2} GiB (reserved={d:.2} GiB across {d} slabs, {d} tensors) | MTP={s} (draft_vocab={d}) | DDR5 expert tier={d}/128 per layer ({d:.2} GiB)\n",
+            "[weights] Loaded NVFP4 in {d:.2}s | VRAM used={d:.2} GiB (reserved={d:.2} GiB across {d} slabs, {d} tensors) | MTP={s} (draft_vocab={d}) | Host-RAM expert tier={d}/128 per layer ({d:.2} GiB)\n",
             .{
                 elapsed_sec,
                 vram_alloc_gib,
@@ -694,6 +689,26 @@ pub const ModelWeights = struct {
         draft_vocab_limit: u32,
     ) void {
         const ctx = pk.ctx;
+        var dv_host: ?[]i32 = null;
+        if (draft_vocab_limit > 0) {
+            dv_host = try_load_draft_vocab_bin(model_directory, draft_vocab_limit);
+        }
+        defer if (dv_host) |sl| tiger.free_host_slice(i32, sl);
+
+        const dv: u32 = if (dv_host) |sl| @intCast(sl.len) else constants.vocab_unpadded_count;
+        const row_bytes: usize = constants.hidden_dim * 2;
+        const dv_bytes: usize = @as(usize, dv) * row_bytes;
+        const fold_off: usize = @intCast(tiger.align_up_u64(dv_bytes, 256));
+        const fold_bytes: usize = @as(usize, dv) * constants.mtp_markov_rank * 2;
+        const ds_stage_bytes: u64 = @max(
+            256 * 1024 * 1024,
+            tiger.align_up_u64(@as(u64, fold_off) + @as(u64, fold_bytes), 16 * 1024 * 1024),
+        );
+        if (draft_vocab_limit > 0 and dv_host == null) {
+            tiger.print_stdout("[weights] No draft_vocab_*.bin found; falling back to full {d}-token draft vocab\n", .{dv});
+        }
+        pk.resize_stage(ds_stage_bytes);
+
         // fuse_weight [4, 4] BF16 -> row-wise softmax F32
         const fw_slice = sf_mtp.data_slice(sf_mtp.lookup("fuse_weight"));
         tiger.assert(fw_slice.len == 32);
@@ -767,20 +782,8 @@ pub const ModelWeights = struct {
         {
             const ui = sf_main.lookup("model.llm.unembed.weight");
             const h_unembed = sf_main.data_slice(ui);
-            const row_bytes: usize = constants.hidden_dim * 2;
 
-            var dv_host: ?[]i32 = null;
-            if (draft_vocab_limit > 0) {
-                dv_host = try_load_draft_vocab_bin(model_directory, draft_vocab_limit);
-            }
-            defer if (dv_host) |sl| tiger.free_host_slice(i32, sl);
-
-            const dv: u32 = if (dv_host) |sl| @intCast(sl.len) else constants.vocab_unpadded_count;
             self.dspark.draft_vocab_size = dv;
-
-            const dv_bytes: usize = @as(usize, dv) * row_bytes;
-            const fold_off: usize = @intCast(tiger.align_up_u64(dv_bytes, 256));
-            const fold_bytes: usize = @as(usize, dv) * constants.mtp_markov_rank * 2;
             tiger.assert(fold_off + fold_bytes <= pk.stage.size);
 
             if (dv_host) |sl| {
@@ -829,6 +832,9 @@ pub const ModelWeights = struct {
             ctx.submit_and_wait(cmd);
 
             self.dspark.fold_w = self.pack_bf16_to_nvfp4(pk, pk.stage.address + fold_off, dv, constants.mtp_markov_rank);
+            if (pk.stage.size > 256 * 1024 * 1024) {
+                pk.resize_stage(128 * 1024 * 1024);
+            }
         }
 
         // 3 DSpark layers -> NVFP4
@@ -870,6 +876,41 @@ pub const ModelWeights = struct {
         self.dspark.loaded = true;
     }
 };
+
+pub const MtpFileInfo = struct {
+    has_mtp: bool = false,
+    has_draft_vocab_file: bool = false,
+};
+
+fn file_exists_min_bytes(path_z: [*:0]const u8, min_bytes: i64) bool {
+    const fh = tiger.CreateFileA(path_z, tiger.GENERIC_READ, tiger.FILE_SHARE_READ, null, tiger.OPEN_EXISTING, tiger.FILE_ATTRIBUTE_NORMAL, null);
+    if (fh == null or fh == tiger.INVALID_HANDLE_VALUE) return false;
+    defer _ = tiger.CloseHandle(fh);
+    var sz: i64 = 0;
+    return tiger.GetFileSizeEx(fh, &sz) != 0 and sz >= min_bytes;
+}
+
+pub fn probe_mtp_files(model_directory: []const u8, want_mtp: bool, prefer_limit: u32) MtpFileInfo {
+    if (!want_mtp) return .{};
+    var path_buf: [1024]u8 = undefined;
+    const mtp_pz = tiger.format_path_z(&path_buf, model_directory, "/mtp.safetensors");
+    if (!file_exists_min_bytes(mtp_pz, 64)) return .{};
+    var has_dv = false;
+    if (prefer_limit > 0) {
+        const names = if (prefer_limit <= 32768)
+            [2][]const u8{ "/draft_vocab_32k.bin", "/draft_vocab_49k.bin" }
+        else
+            [2][]const u8{ "/draft_vocab_49k.bin", "/draft_vocab_32k.bin" };
+        for (names) |suffix| {
+            const pz = tiger.format_path_z(&path_buf, model_directory, suffix);
+            if (file_exists_min_bytes(pz, 1024)) {
+                has_dv = true;
+                break;
+            }
+        }
+    }
+    return .{ .has_mtp = true, .has_draft_vocab_file = has_dv };
+}
 
 fn try_load_draft_vocab_bin(model_directory: []const u8, prefer_limit: u32) ?[]i32 {
     const names = if (prefer_limit <= 32768)

@@ -588,6 +588,7 @@ pub const Context = struct {
     mem_props: VkPhysicalDeviceMemoryProperties = .{},
     device_name: [256]u8 = @splat(0),
     vram_heap_bytes: u64 = 0,
+    rebar_heap_bytes: u64 = 0,
     host_heap_bytes: u64 = 0,
     mem_type_vram_only: u32 = std.math.maxInt(u32),
     mem_type_vram_rebar: u32 = std.math.maxInt(u32),
@@ -725,13 +726,13 @@ pub const Context = struct {
             const is_extra_uncached = (flags & 0xc0) != 0;
             if (is_extra_uncached) continue;
 
-            if (is_dev and !is_host and self.mem_type_vram_only == std.math.maxInt(u32)) {
+            if (is_dev and !is_host and heap_size > self.vram_heap_bytes) {
                 self.mem_type_vram_only = ti;
                 self.vram_heap_bytes = heap_size;
             }
-            if (is_dev and is_host and is_coh and self.mem_type_vram_rebar == std.math.maxInt(u32)) {
+            if (is_dev and is_host and is_coh and heap_size > self.rebar_heap_bytes) {
                 self.mem_type_vram_rebar = ti;
-                if (self.vram_heap_bytes == 0) self.vram_heap_bytes = heap_size;
+                self.rebar_heap_bytes = heap_size;
             }
             if (!is_dev and is_host and is_coh and is_cached and self.mem_type_host_cached == std.math.maxInt(u32)) {
                 self.mem_type_host_cached = ti;
@@ -742,6 +743,7 @@ pub const Context = struct {
                 if (self.host_heap_bytes == 0) self.host_heap_bytes = heap_size;
             }
         }
+        if (self.vram_heap_bytes == 0) self.vram_heap_bytes = self.rebar_heap_bytes;
         tiger.assert(self.mem_type_vram_only != std.math.maxInt(u32));
         tiger.assert(self.mem_type_host_cached != std.math.maxInt(u32) or self.mem_type_host_wc != std.math.maxInt(u32));
 

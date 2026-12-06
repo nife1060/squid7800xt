@@ -270,7 +270,11 @@ pub fn main() void {
         defer ctx.deinit();
 
         var w: weights_mod.ModelWeights = .{};
-        w.expert_hi_count = @min(expert_tier orelse engine_mod.Engine.plan_expert_tier(&ctx, ctx_len, mtp > 0), constants.expert_count - 1);
+        const mtp_info = weights_mod.probe_mtp_files(model_dir, mtp > 0, draft_vocab);
+        w.expert_hi_count = @min(
+            expert_tier orelse engine_mod.Engine.plan_expert_tier(&ctx, ctx_len, mtp_info.has_mtp, mtp_info.has_mtp and !mtp_info.has_draft_vocab_file),
+            constants.expert_count - 1,
+        );
         tiger.assert(w.load(&ctx, model_dir, mtp > 0, draft_vocab));
         defer w.deinit();
 
