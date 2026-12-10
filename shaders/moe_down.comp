@@ -8,6 +8,11 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_B = 1u;
+layout(constant_id = 1) const uint SPEC_HIDDEN = 2304u;
+layout(constant_id = 2) const uint SPEC_INTERMEDIATE = 1152u;
+layout(constant_id = 3) const uint SPEC_TOP_K = 8u;
+layout(constant_id = 4) const uint SPEC_SOFTCAP = 1u;
+layout(constant_id = 5) const uint SPEC_INDIRECT_TABLE = 0u;
 
 layout(push_constant) uniform PC {
     uint64_t w_addr;        // [128, 2304, 576] U8
@@ -47,7 +52,7 @@ void store_out(F32Buf out_d, uint b, uint row, uint lane16, float v) {
     v += subgroupShuffleXor(v, 4u);
     v += subgroupShuffleXor(v, 2u);
     v += subgroupShuffleXor(v, 1u);
-    if (lane16 == 0u) out_d.data[b * HIDDEN + row] = v;
+    if (lane16 == 0u) out_d.data[b * SPEC_HIDDEN + row] = v;
 }
 
 void main() {
@@ -59,7 +64,7 @@ void main() {
     uint row_in_wg = tid >> 4u;
     uint lane16 = tid & 15u;
     uint row = gl_WorkGroupID.x * 16u + row_in_wg;
-    if (row >= HIDDEN) return;
+    if (row >= SPEC_HIDDEN) return;
 
     U32Buf g_u32 = U32Buf(pc.groups_addr);
     F32Buf g_f32 = F32Buf(pc.groups_addr);
@@ -67,8 +72,8 @@ void main() {
     F16Vec2Buf act_buf = F16Vec2Buf(pc.act_h_addr);
 
     uint n_uniq = g_u32.data[0u];
-    const uint N_BLK16 = INTERMEDIATE >> 4u; // 72
-    const uint K_H2 = INTERMEDIATE >> 1u;    // 576
+    const uint N_BLK16 = SPEC_INTERMEDIATE >> 4u;
+    const uint K_H2 = SPEC_INTERMEDIATE >> 1u;
 
     float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
     float t4 = 0.0, t5 = 0.0, t6 = 0.0, t7 = 0.0;
@@ -78,23 +83,34 @@ void main() {
         uint tmask = g_u32.data[65u + u];
         float es = exp_sc.data[e];
 
-        uint64_t exp_row = uint64_t(e) * uint64_t(HIDDEN) + uint64_t(row);
-        bool lo_tier = e < pc.n_lo;
-        Uvec2Buf w_buf = Uvec2Buf((lo_tier ? pc.w_addr : pc.w_hi_addr) + exp_row * uint64_t(N_BLK16) * 8ul);
-        U8Buf s_buf = U8Buf((lo_tier ? pc.s_addr : pc.s_hi_addr) + exp_row * uint64_t(N_BLK16));
+        uint64_t w_base_e;
+        uint64_t s_base_e;
+        if (SPEC_INDIRECT_TABLE != 0u) {
+            U64Buf wt = U64Buf(pc.w_hi_addr);
+            U64Buf st = U64Buf(pc.s_hi_addr);
+            w_base_e = wt.data[e] + uint64_t(row) * uint64_t(N_BLK16) * 8ul;
+            s_base_e = st.data[e] + uint64_t(row) * uint64_t(N_BLK16);
+        } else {
+            uint64_t exp_row = uint64_t(e) * uint64_t(SPEC_HIDDEN) + uint64_t(row);
+            bool lo_tier = e < pc.n_lo;
+            w_base_e = (lo_tier ? pc.w_addr : pc.w_hi_addr) + exp_row * uint64_t(N_BLK16) * 8ul;
+            s_base_e = (lo_tier ? pc.s_addr : pc.s_hi_addr) + exp_row * uint64_t(N_BLK16);
+        }
+        Uvec2Buf w_buf = Uvec2Buf(w_base_e);
+        U8Buf s_buf = U8Buf(s_base_e);
 
         uint s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u, s4 = 0u, s5 = 0u, s6 = 0u, s7 = 0u;
         if (SPEC_B == 1u) {
             s0 = g_u32.data[129u + u * 8u + 0u] * K_H2;
         } else {
-            if ((tmask & 1u) != 0u) s0 = (0u * TOP_K + g_u32.data[129u + u * 8u + 0u]) * K_H2;
-            if (SPEC_B >= 2u && (tmask & 2u) != 0u) s1 = (1u * TOP_K + g_u32.data[129u + u * 8u + 1u]) * K_H2;
-            if (SPEC_B >= 4u && (tmask & 4u) != 0u) s2 = (2u * TOP_K + g_u32.data[129u + u * 8u + 2u]) * K_H2;
-            if (SPEC_B >= 4u && (tmask & 8u) != 0u) s3 = (3u * TOP_K + g_u32.data[129u + u * 8u + 3u]) * K_H2;
-            if (SPEC_B >= 8u && (tmask & 16u) != 0u) s4 = (4u * TOP_K + g_u32.data[129u + u * 8u + 4u]) * K_H2;
-            if (SPEC_B >= 8u && (tmask & 32u) != 0u) s5 = (5u * TOP_K + g_u32.data[129u + u * 8u + 5u]) * K_H2;
-            if (SPEC_B >= 8u && (tmask & 64u) != 0u) s6 = (6u * TOP_K + g_u32.data[129u + u * 8u + 6u]) * K_H2;
-            if (SPEC_B >= 8u && (tmask & 128u) != 0u) s7 = (7u * TOP_K + g_u32.data[129u + u * 8u + 7u]) * K_H2;
+            if ((tmask & 1u) != 0u) s0 = (0u * SPEC_TOP_K + g_u32.data[129u + u * 8u + 0u]) * K_H2;
+            if (SPEC_B >= 2u && (tmask & 2u) != 0u) s1 = (1u * SPEC_TOP_K + g_u32.data[129u + u * 8u + 1u]) * K_H2;
+            if (SPEC_B >= 4u && (tmask & 4u) != 0u) s2 = (2u * SPEC_TOP_K + g_u32.data[129u + u * 8u + 2u]) * K_H2;
+            if (SPEC_B >= 4u && (tmask & 8u) != 0u) s3 = (3u * SPEC_TOP_K + g_u32.data[129u + u * 8u + 3u]) * K_H2;
+            if (SPEC_B >= 8u && (tmask & 16u) != 0u) s4 = (4u * SPEC_TOP_K + g_u32.data[129u + u * 8u + 4u]) * K_H2;
+            if (SPEC_B >= 8u && (tmask & 32u) != 0u) s5 = (5u * SPEC_TOP_K + g_u32.data[129u + u * 8u + 5u]) * K_H2;
+            if (SPEC_B >= 8u && (tmask & 64u) != 0u) s6 = (6u * SPEC_TOP_K + g_u32.data[129u + u * 8u + 6u]) * K_H2;
+            if (SPEC_B >= 8u && (tmask & 128u) != 0u) s7 = (7u * SPEC_TOP_K + g_u32.data[129u + u * 8u + 7u]) * K_H2;
         }
 
         float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;

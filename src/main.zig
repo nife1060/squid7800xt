@@ -1,6 +1,8 @@
 const std = @import("std");
 const constants = @import("constants.zig");
 const engine_mod = @import("engine.zig");
+const model_arch = @import("model_arch.zig");
+const safetensors = @import("safetensors.zig");
 const tiger = @import("tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const vk = @import("vulkan.zig");
@@ -139,8 +141,39 @@ pub fn main() void {
         return;
     }
 
+    if (std.mem.eql(u8, subcmd, "inspect")) {
+        const model_dir = args.get(2) orelse "models/inkling-2-mini";
+        const arch = model_arch.detect(model_dir);
+        tiger.print_stdout("[inspect] dir={s} arch={s}\n", .{ model_dir, arch.name() });
+        var st: safetensors.ShardedSafetensors = .{};
+        if (!st.open_dir(model_dir, false)) {
+            tiger.print_stderr("[inspect] Failed to open safetensors in {s}\n", .{model_dir});
+            std.process.exit(1);
+        }
+        defer st.close();
+        tiger.print_stdout("[inspect] shards={d} tensors={d} name_arena={d} KiB\n", .{
+            st.shard_count,
+            st.tensor_count,
+            st.name_arena_used / 1024,
+        });
+        var shown: u32 = 0;
+        while (shown < @min(st.tensor_count, 8)) : (shown += 1) {
+            const t = &st.tensors[shown];
+            const tname = st.name_arena[t.name_offset .. t.name_offset + t.name_length];
+            tiger.print_stdout("  [shard {d}] {s} dtype={s} ndim={d} shape=[{d},{d},{d},{d}] bytes={d}\n", .{
+                t.shard_index, tname, t.dtype.name(), t.ndim, t.shape[0], t.shape[1], t.shape[2], t.shape[3], t.byte_length,
+            });
+        }
+        return;
+    }
+
     if (std.mem.eql(u8, subcmd, "load")) {
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
+        const arch = model_arch.detect(model_dir);
+        if (arch != .inkling2) {
+            tiger.print_stderr("[load] Detected arch={s}; Qwen4-MoE engine backend is in progress (Milestone 2). Use `inspect` to verify shard/tensor loading.\n", .{arch.name()});
+            std.process.exit(2);
+        }
         var tok: tokenizer_mod.Tokenizer = .{};
         tiger.assert(tok.load(model_dir));
         defer tok.deinit();
@@ -159,6 +192,11 @@ pub fn main() void {
     if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "score")) {
         const is_score = std.mem.eql(u8, subcmd, "score");
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
+        const arch = model_arch.detect(model_dir);
+        if (arch != .inkling2) {
+            tiger.print_stderr("[main] Detected arch={s} in {s}; Qwen4-MoE inference backend is next (Milestone 2).\n", .{ arch.name(), model_dir });
+            std.process.exit(2);
+        }
         var prompt_text: []const u8 = "Write a Python LRU cache with tests.";
         var max_tokens: u32 = 256;
         var ctx_len: u32 = 65536;

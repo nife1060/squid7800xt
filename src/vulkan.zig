@@ -1056,7 +1056,22 @@ pub const Context = struct {
         required_subgroup_size: u32,
         spec_u32: ?u32,
     ) VkPipeline {
+        if (spec_u32) |v| {
+            const vals = [_]u32{v};
+            return self.create_compute_pipeline_specs(layout, spv_bytes, required_subgroup_size, &vals);
+        }
+        return self.create_compute_pipeline_specs(layout, spv_bytes, required_subgroup_size, &.{});
+    }
+
+    pub fn create_compute_pipeline_specs(
+        self: *const Context,
+        layout: VkPipelineLayout,
+        spv_bytes: []const u8,
+        required_subgroup_size: u32,
+        spec_vals: []const u32,
+    ) VkPipeline {
         tiger.assert(spv_bytes.len > 0 and spv_bytes.len % 4 == 0);
+        tiger.assert(spec_vals.len <= 16);
         const mod_ci: VkShaderModuleCreateInfo = .{
             .codeSize = spv_bytes.len,
             .pCode = @ptrCast(@alignCast(spv_bytes.ptr)),
@@ -1068,24 +1083,28 @@ pub const Context = struct {
         var sub_ci: VkPipelineShaderStageRequiredSubgroupSizeCreateInfo = .{
             .requiredSubgroupSize = required_subgroup_size,
         };
-        var spec_val: u32 = spec_u32 orelse 0;
-        const spec_entry = [_]VkSpecializationMapEntry{.{
-            .constantID = 0,
-            .offset = 0,
-            .size = @sizeOf(u32),
-        }};
+        var entries: [16]VkSpecializationMapEntry = undefined;
+        var data: [16]u32 = undefined;
+        for (spec_vals, 0..) |v, i| {
+            entries[i] = .{
+                .constantID = @intCast(i),
+                .offset = @intCast(i * @sizeOf(u32)),
+                .size = @sizeOf(u32),
+            };
+            data[i] = v;
+        }
         const spec_info: VkSpecializationInfo = .{
-            .mapEntryCount = 1,
-            .pMapEntries = &spec_entry,
-            .dataSize = @sizeOf(u32),
-            .pData = &spec_val,
+            .mapEntryCount = @intCast(spec_vals.len),
+            .pMapEntries = &entries,
+            .dataSize = spec_vals.len * @sizeOf(u32),
+            .pData = &data,
         };
         const stage: VkPipelineShaderStageCreateInfo = .{
             .pNext = if (required_subgroup_size > 0) &sub_ci else null,
             .flags = if (required_subgroup_size > 0) VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT else 0,
             .module = module,
             .pName = "main",
-            .pSpecializationInfo = if (spec_u32 != null) &spec_info else null,
+            .pSpecializationInfo = if (spec_vals.len > 0) &spec_info else null,
         };
         const pipe_ci = [_]VkComputePipelineCreateInfo{.{
             .stage = stage,

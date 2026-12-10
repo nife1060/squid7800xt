@@ -14,6 +14,7 @@ refs/
 *.safetensors
 *.gguf
 *.bin
+*.squid
 
 # OS / editor noise
 .DS_Store

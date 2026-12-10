@@ -13,6 +13,8 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_B = 1u;
+layout(constant_id = 1) const uint SPEC_HIDDEN = 2304u;
+layout(constant_id = 2) const uint SPEC_USE_SOFTCAP = 1u;
 
 layout(push_constant) uniform PC {
     uint64_t w_addr;          // [V, HIDDEN] U8 E4M3
@@ -73,7 +75,11 @@ void update_best(inout float bv, inout int bi, float v, float rsc, uint row, uin
     if (lane16 == 0u) {
         float val = v * rsc;
         if (inv_temp > 0.0) {
-            val = tanh(val * (1.0 / FINAL_SOFTCAP)) * FINAL_SOFTCAP * inv_temp + gumbel_noise(seed, pos, b, row);
+            if (SPEC_USE_SOFTCAP != 0u) {
+                val = tanh(val * (1.0 / FINAL_SOFTCAP)) * FINAL_SOFTCAP * inv_temp + gumbel_noise(seed, pos, b, row);
+            } else {
+                val = val * inv_temp + gumbel_noise(seed, pos, b, row);
+            }
         }
         if (val > bv || (val == bv && int(row) < bi)) {
             bv = val;
@@ -167,17 +173,18 @@ void main() {
     F16Vec2Buf x_buf = F16Vec2Buf(pc.x_addr);
     F32Buf s_buf = F32Buf(pc.s_addr);
     F32Buf logits_out = F32Buf(pc.blk_val_addr);
-    const uint N_BLK16 = HIDDEN >> 4u; // 144 = 9 * 16
-    const uint cols_h2 = HIDDEN >> 1u; // 1152
+    const uint N_BLK16 = SPEC_HIDDEN >> 4u; // 144 (2304) or 128 (2048)
+    const uint cols_h2 = SPEC_HIDDEN >> 1u;
+    const uint N_ITERS = SPEC_HIDDEN >> 8u; // 9 (2304) or 8 (2048)
 
     for (uint row = start_row; row < pc.V; row += row_stride) {
-        Uvec4Buf w_buf = Uvec4Buf(pc.w_addr + uint64_t(row) * uint64_t(HIDDEN));
+        Uvec4Buf w_buf = Uvec4Buf(pc.w_addr + uint64_t(row) * uint64_t(SPEC_HIDDEN));
         float rsc = s_buf.data[row];
 
         float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
         float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
 
-        for (uint iter = 0u; iter < 9u; ++iter) {
+        for (uint iter = 0u; iter < N_ITERS; ++iter) {
             uint blk = lane16 + iter * 16u;
             uvec4 w16 = w_buf.data[blk];
 

@@ -360,34 +360,49 @@ pub const DsparkMarkovPC = extern struct {
     mode: u32,
 };
 
-const PipePair = struct {
+pub const PipePair = struct {
     layout: vk.VkPipelineLayout = vk.VK_NULL_HANDLE,
     pipe: vk.VkPipeline = vk.VK_NULL_HANDLE,
 
-    fn create(ctx: *const vk.Context, pc_size: u32, spv: []const u8, sg_size: u32) PipePair {
+    pub fn create(ctx: *const vk.Context, pc_size: u32, spv: []const u8, sg_size: u32) PipePair {
         tiger.assert(pc_size <= 256);
         const l = ctx.create_pipeline_layout(pc_size);
         const p = ctx.create_compute_pipeline(l, spv, sg_size);
         return .{ .layout = l, .pipe = p };
     }
 
-    fn destroy(self: *PipePair, ctx: *const vk.Context) void {
+    pub fn create_specs(ctx: *const vk.Context, pc_size: u32, spv: []const u8, sg_size: u32, specs: []const u32) PipePair {
+        tiger.assert(pc_size <= 256);
+        const l = ctx.create_pipeline_layout(pc_size);
+        const p = ctx.create_compute_pipeline_specs(l, spv, sg_size, specs);
+        return .{ .layout = l, .pipe = p };
+    }
+
+    pub fn destroy(self: *PipePair, ctx: *const vk.Context) void {
         if (self.pipe != vk.VK_NULL_HANDLE) ctx.vkDestroyPipeline(ctx.device, self.pipe, null);
         if (self.layout != vk.VK_NULL_HANDLE) ctx.vkDestroyPipelineLayout(ctx.device, self.layout, null);
         self.* = .{};
     }
 };
 
-const SpecPipeSet = struct {
+pub const SpecPipeSet = struct {
     layout: vk.VkPipelineLayout = vk.VK_NULL_HANDLE,
     pipes: [9]vk.VkPipeline = @splat(vk.VK_NULL_HANDLE),
 
-    fn create(ctx: *const vk.Context, pc_size: u32, spv: []const u8, sg_size: u32, bs: []const u32) SpecPipeSet {
+    pub fn create(ctx: *const vk.Context, pc_size: u32, spv: []const u8, sg_size: u32, bs: []const u32) SpecPipeSet {
+        return create_multi(ctx, pc_size, spv, sg_size, bs, &.{});
+    }
+
+    pub fn create_multi(ctx: *const vk.Context, pc_size: u32, spv: []const u8, sg_size: u32, bs: []const u32, tail_specs: []const u32) SpecPipeSet {
         tiger.assert(pc_size <= 256);
+        tiger.assert(1 + tail_specs.len <= 16);
         var set: SpecPipeSet = .{ .layout = ctx.create_pipeline_layout(pc_size) };
+        var spec_buf: [16]u32 = undefined;
+        for (tail_specs, 0..) |v, i| spec_buf[1 + i] = v;
         for (bs) |b| {
             tiger.assert(b >= 1 and b <= 8);
-            set.pipes[b] = ctx.create_compute_pipeline_spec(set.layout, spv, sg_size, b);
+            spec_buf[0] = b;
+            set.pipes[b] = ctx.create_compute_pipeline_specs(set.layout, spv, sg_size, spec_buf[0 .. 1 + tail_specs.len]);
         }
         return set;
     }
@@ -397,7 +412,7 @@ const SpecPipeSet = struct {
         return .{ .layout = self.layout, .pipe = self.pipes[b] };
     }
 
-    fn destroy(self: *SpecPipeSet, ctx: *const vk.Context) void {
+    pub fn destroy(self: *SpecPipeSet, ctx: *const vk.Context) void {
         for (&self.pipes) |*p| {
             if (p.* != vk.VK_NULL_HANDLE) {
                 ctx.vkDestroyPipeline(ctx.device, p.*, null);
