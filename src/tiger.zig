@@ -80,6 +80,9 @@ pub const FILE_SHARE_READ: u32 = 0x00000001;
 pub const OPEN_EXISTING: u32 = 3;
 pub const CREATE_ALWAYS: u32 = 2;
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x08000000;
+pub const FILE_BEGIN: u32 = 0;
+pub const MOVEFILE_REPLACE_EXISTING: u32 = 0x00000001;
 pub const PAGE_READONLY: u32 = 0x02;
 pub const FILE_MAP_READ: u32 = 0x0004;
 pub const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
@@ -120,6 +123,9 @@ pub extern "kernel32" fn CreateFileA(
     hTemplateFile: HANDLE,
 ) callconv(.winapi) HANDLE;
 pub extern "kernel32" fn GetFileSizeEx(hFile: HANDLE, lpFileSize: *i64) callconv(.winapi) i32;
+pub extern "kernel32" fn SetFilePointerEx(hFile: HANDLE, liDistanceToMove: i64, lpNewFilePointer: ?*i64, dwMoveMethod: u32) callconv(.winapi) i32;
+pub extern "kernel32" fn MoveFileExA(lpExistingFileName: [*:0]const u8, lpNewFileName: [*:0]const u8, dwFlags: u32) callconv(.winapi) i32;
+pub extern "kernel32" fn DeleteFileA(lpFileName: [*:0]const u8) callconv(.winapi) i32;
 pub extern "kernel32" fn CreateFileMappingA(
     hFile: HANDLE,
     lpFileMappingAttributes: ?*anyopaque,
@@ -383,6 +389,35 @@ pub fn write_handle_all(handle: HANDLE, bytes: []const u8) void {
         if (ok == 0 or written == 0) return;
         sent += written;
     }
+}
+
+pub fn write_file_exact(handle: HANDLE, bytes: []const u8) bool {
+    if (handle == null or handle == INVALID_HANDLE_VALUE) return false;
+    var sent: usize = 0;
+    while (sent < bytes.len) {
+        const chunk: u32 = @intCast(@min(bytes.len - sent, 64 * 1024 * 1024));
+        var written: u32 = 0;
+        if (WriteFile(handle, bytes[sent..].ptr, chunk, &written, null) == 0 or written == 0) return false;
+        sent += written;
+    }
+    return true;
+}
+
+pub fn read_file_exact(handle: HANDLE, dst: []u8) bool {
+    if (handle == null or handle == INVALID_HANDLE_VALUE) return false;
+    var got: usize = 0;
+    while (got < dst.len) {
+        const chunk: u32 = @intCast(@min(dst.len - got, 64 * 1024 * 1024));
+        var read_n: u32 = 0;
+        if (ReadFile(handle, dst[got..].ptr, chunk, &read_n, null) == 0 or read_n == 0) return false;
+        got += read_n;
+    }
+    return true;
+}
+
+pub fn seek_file(handle: HANDLE, offset: u64) bool {
+    var new_pos: i64 = 0;
+    return SetFilePointerEx(handle, @intCast(offset), &new_pos, FILE_BEGIN) != 0 and new_pos == @as(i64, @intCast(offset));
 }
 
 pub fn print_stdout(comptime fmt: []const u8, args: anytype) void {

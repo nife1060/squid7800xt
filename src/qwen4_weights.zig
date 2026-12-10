@@ -141,6 +141,7 @@ const SlotLoc = struct {
     buf: vk.VkBuffer = vk.VK_NULL_HANDLE,
     offset: u64 = 0,
     addr: u64 = 0,
+    mapped: ?[*]u8 = null,
 };
 
 pub const ExpertLruCache = struct {
@@ -220,6 +221,7 @@ pub const ExpertLruCache = struct {
                     .buf = self.spare_host_pool.buffer,
                     .offset = off,
                     .addr = self.spare_host_pool.address + off,
+                    .mapped = self.spare_host_pool.mapped.? + @as(usize, @intCast(off)),
                 };
             }
         }
@@ -254,7 +256,12 @@ pub const ExpertLruCache = struct {
             var k: usize = 0;
             while (k < take) : (k += 1) {
                 const off = @as(u64, k) * q4c.expert_slot_bytes;
-                self.host_slots[idx + k] = .{ .buf = sb.buffer, .offset = off, .addr = sb.address + off };
+                self.host_slots[idx + k] = .{
+                    .buf = sb.buffer,
+                    .offset = off,
+                    .addr = sb.address + off,
+                    .mapped = sb.mapped.? + @as(usize, @intCast(off)),
+                };
             }
             idx += take;
         }
@@ -552,6 +559,24 @@ pub const Qwen4ModelWeights = struct {
     layers: [q4c.layer_count]Qwen4LayerWeights = @splat(.{}),
 
     pub fn load(self: *Qwen4ModelWeights, ctx: *const vk.Context, model_dir: []const u8, vram_experts_per_layer: ?u32, runtime_reserve_bytes: u64) bool {
+        return self.load_opts(ctx, model_dir, vram_experts_per_layer, runtime_reserve_bytes, true, false);
+    }
+
+    pub fn load_opts(
+        self: *Qwen4ModelWeights,
+        ctx: *const vk.Context,
+        model_dir: []const u8,
+        vram_experts_per_layer: ?u32,
+        runtime_reserve_bytes: u64,
+        allow_squid_cache: bool,
+        save_squid_after: bool,
+    ) bool {
+        if (allow_squid_cache and !save_squid_after) {
+            if (self.try_load_squid_cache(ctx, model_dir, vram_experts_per_layer, runtime_reserve_bytes)) {
+                return true;
+            }
+        }
+
         const t0 = tiger.clock_monotonic_ns();
         self.ctx = ctx;
 
@@ -634,6 +659,708 @@ pub const Qwen4ModelWeights = struct {
         const dt_s = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1_000_000_000.0;
         tiger.print_stdout("[qwen4_w] Loaded Qwen4-35B-A3B in {d:.2}s | Dense VRAM={d:.2} GiB | Experts VRAM={d:.2} GiB ({d}/256) | PLE mmap=20.48 GB\n", .{
             dt_s,
+            @as(f64, @floatFromInt(self.arena.total_reserved_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(@as(u64, vpl) * per_layer_slot_cost)) / (1024.0 * 1024.0 * 1024.0),
+            vpl,
+        });
+
+        if (save_squid_after) {
+            _ = self.save_squid_cache(model_dir);
+        }
+        return true;
+    }
+
+    // ---- Pre-Packed `.squid` Fast-Load Binary Cache (v1) ----
+
+    const squid_magic = "SQUIDQ4\x00".*;
+    const squid_version: u32 = 1;
+    const squid_max_dense_slabs: usize = 16;
+
+    const SquidAddr = extern struct {
+        slab: u32 = std.math.maxInt(u32),
+        pad: u32 = 0,
+        off: u64 = 0,
+    };
+
+    const SquidLinear = extern struct {
+        data: SquidAddr = .{},
+        scales: SquidAddr = .{},
+        rows: u32 = 0,
+        cols: u32 = 0,
+        global_scale: f32 = 1.0,
+        kind: u32 = 0,
+    };
+
+    const SquidHc = extern struct {
+        hc_norm: SquidAddr = .{},
+        down: SquidLinear = .{},
+        up: SquidLinear = .{},
+        block_inject: SquidLinear = .{},
+    };
+
+    const SquidGdn = extern struct {
+        in_proj_qkv: SquidLinear = .{},
+        in_proj_z: SquidLinear = .{},
+        in_proj_a: SquidLinear = .{},
+        in_proj_b: SquidLinear = .{},
+        conv1d_w: SquidAddr = .{},
+        a_log: SquidAddr = .{},
+        dt_bias: SquidAddr = .{},
+        norm_w: SquidAddr = .{},
+        out_proj: SquidLinear = .{},
+    };
+
+    const SquidQsa = extern struct {
+        q_proj: SquidLinear = .{},
+        k_proj: SquidLinear = .{},
+        v_proj: SquidLinear = .{},
+        o_proj: SquidLinear = .{},
+        q_norm: SquidAddr = .{},
+        k_norm: SquidAddr = .{},
+        idx_qk_proj: SquidLinear = .{},
+        idx_q_norm: SquidAddr = .{},
+        idx_k_norm: SquidAddr = .{},
+    };
+
+    const SquidPleDense = extern struct {
+        key_proj: SquidLinear = .{},
+        value_proj: SquidLinear = .{},
+        norm_key: SquidAddr = .{},
+        norm_query: SquidAddr = .{},
+        norm_conv: SquidAddr = .{},
+        conv1d_w: SquidAddr = .{},
+    };
+
+    const SquidLayer = extern struct {
+        is_qsa: u32 = 0,
+        pad: u32 = 0,
+        attn_hc: SquidHc = .{},
+        mlp_hc: SquidHc = .{},
+        gdn: SquidGdn = .{},
+        qsa: SquidQsa = .{},
+        router: SquidLinear = .{},
+        shared_gate_up: SquidLinear = .{},
+        shared_down: SquidLinear = .{},
+        shared_expert_gate: SquidAddr = .{},
+        w13_exp_scales: SquidAddr = .{},
+        w2_exp_scales: SquidAddr = .{},
+    };
+
+    const SquidMetadata = extern struct {
+        ple: SquidPleDense = .{},
+        final_hc: SquidHc = .{},
+        lm_head: SquidLinear = .{},
+        layers: [q4c.layer_count]SquidLayer = @splat(.{}),
+    };
+
+    const SquidHeader = extern struct {
+        magic: [8]u8 = squid_magic,
+        version: u32 = squid_version,
+        layer_count: u32 = q4c.layer_count,
+        expert_count: u32 = q4c.expert_count,
+        hidden_dim: u32 = q4c.hidden_dim,
+        vocab_size: u32 = q4c.vocab_size,
+        dense_slab_count: u32 = 0,
+        expert_slot_bytes: u64 = q4c.expert_slot_bytes,
+        embed_offset: u64 = 0,
+        embed_bytes: u64 = 0,
+        experts_offset: u64 = 0,
+        experts_bytes: u64 = 0,
+        meta_offset: u64 = 0,
+        meta_bytes: u64 = @sizeOf(SquidMetadata),
+        total_file_bytes: u64 = 0,
+        checksum: u64 = 0,
+        dense_slab_offsets: [squid_max_dense_slabs]u64 = @splat(0),
+        dense_slab_used: [squid_max_dense_slabs]u64 = @splat(0),
+    };
+
+    fn compute_squid_checksum(hdr_in: *const SquidHeader, meta: *const SquidMetadata) u64 {
+        var hdr = hdr_in.*;
+        hdr.checksum = 0;
+        var h: u64 = 14695981039346656037;
+        for (std.mem.asBytes(&hdr)) |b| {
+            h ^= @as(u64, b);
+            h *%= 1099511628211;
+        }
+        for (std.mem.asBytes(meta)) |b| {
+            h ^= @as(u64, b);
+            h *%= 1099511628211;
+        }
+        return if (h == 0) 1 else h;
+    }
+
+    fn encode_addr(self: *const Qwen4ModelWeights, addr: u64) SquidAddr {
+        if (addr == 0) return .{};
+        var s: u32 = 0;
+        while (s < self.arena.slab_count) : (s += 1) {
+            const sb = self.arena.slabs[s];
+            if (addr >= sb.address and addr < sb.address + sb.size) {
+                return .{ .slab = s, .off = addr - sb.address };
+            }
+        }
+        @panic("Qwen4 .squid encode_addr: address outside dense arena");
+    }
+
+    fn decode_addr(self: *const Qwen4ModelWeights, sa: SquidAddr) u64 {
+        if (sa.slab == std.math.maxInt(u32)) return 0;
+        tiger.assert(sa.slab < self.arena.slab_count);
+        const sb = self.arena.slabs[sa.slab];
+        tiger.assert(sa.off < sb.size);
+        return sb.address + sa.off;
+    }
+
+    fn encode_linear(self: *const Qwen4ModelWeights, lw: LinearWeight) SquidLinear {
+        return .{
+            .data = self.encode_addr(lw.data),
+            .scales = self.encode_addr(lw.scales),
+            .rows = lw.rows,
+            .cols = lw.cols,
+            .global_scale = lw.global_scale,
+            .kind = @intFromEnum(lw.kind),
+        };
+    }
+
+    fn decode_linear(self: *const Qwen4ModelWeights, sl: SquidLinear) LinearWeight {
+        return .{
+            .kind = @enumFromInt(sl.kind),
+            .rows = sl.rows,
+            .cols = sl.cols,
+            .data = self.decode_addr(sl.data),
+            .scales = self.decode_addr(sl.scales),
+            .global_scale = sl.global_scale,
+        };
+    }
+
+    fn encode_hc(self: *const Qwen4ModelWeights, hc: HyperConnWeights) SquidHc {
+        return .{
+            .hc_norm = self.encode_addr(hc.hc_norm),
+            .down = self.encode_linear(hc.down),
+            .up = self.encode_linear(hc.up),
+            .block_inject = self.encode_linear(hc.block_inject),
+        };
+    }
+
+    fn decode_hc(self: *const Qwen4ModelWeights, sh: SquidHc) HyperConnWeights {
+        return .{
+            .hc_norm = self.decode_addr(sh.hc_norm),
+            .down = self.decode_linear(sh.down),
+            .up = self.decode_linear(sh.up),
+            .block_inject = self.decode_linear(sh.block_inject),
+        };
+    }
+
+    /// Serializes already-loaded packed Qwen4 weights (embed + dense VRAM slabs + all 10,240
+    /// pre-interleaved routed experts) into `<model_dir>/qwen4.squid` via atomic tmp rename!
+    pub fn save_squid_cache(self: *const Qwen4ModelWeights, model_dir: []const u8) bool {
+        const t0 = tiger.clock_monotonic_ns();
+        tiger.assert(self.arena.slab_count > 0 and self.arena.slab_count <= squid_max_dense_slabs);
+
+        var final_buf: [600]u8 = undefined;
+        var tmp_buf: [600]u8 = undefined;
+        const final_z = tiger.format_path_z(&final_buf, model_dir, "/qwen4.squid");
+        const tmp_z = tiger.format_path_z(&tmp_buf, model_dir, "/qwen4.squid.tmp");
+
+        const fh = tiger.CreateFileA(
+            tmp_z,
+            tiger.GENERIC_WRITE,
+            0,
+            null,
+            tiger.CREATE_ALWAYS,
+            tiger.FILE_ATTRIBUTE_NORMAL | tiger.FILE_FLAG_SEQUENTIAL_SCAN,
+            null,
+        );
+        if (fh == null or fh == tiger.INVALID_HANDLE_VALUE) {
+            tiger.print_stderr("[qwen4_squid] Failed to create {s}\n", .{std.mem.span(tmp_z)});
+            return false;
+        }
+        var ok = false;
+        var fh_open = true;
+        defer {
+            if (fh_open) _ = tiger.CloseHandle(fh);
+            if (!ok) _ = tiger.DeleteFileA(tmp_z);
+        }
+
+        // Build relocated metadata for all dense tensors
+        var meta: SquidMetadata = .{};
+        meta.ple = .{
+            .key_proj = self.encode_linear(self.ple.key_proj),
+            .value_proj = self.encode_linear(self.ple.value_proj),
+            .norm_key = self.encode_addr(self.ple.norm_key),
+            .norm_query = self.encode_addr(self.ple.norm_query),
+            .norm_conv = self.encode_addr(self.ple.norm_conv),
+            .conv1d_w = self.encode_addr(self.ple.conv1d_w),
+        };
+        meta.final_hc = self.encode_hc(self.final_hc);
+        meta.lm_head = self.encode_linear(self.lm_head);
+        for (0..q4c.layer_count) |l| {
+            const lw = &self.layers[l];
+            meta.layers[l] = .{
+                .is_qsa = if (lw.is_qsa) 1 else 0,
+                .attn_hc = self.encode_hc(lw.attn_hc),
+                .mlp_hc = self.encode_hc(lw.mlp_hc),
+                .gdn = if (!lw.is_qsa) .{
+                    .in_proj_qkv = self.encode_linear(lw.gdn.in_proj_qkv),
+                    .in_proj_z = self.encode_linear(lw.gdn.in_proj_z),
+                    .in_proj_a = self.encode_linear(lw.gdn.in_proj_a),
+                    .in_proj_b = self.encode_linear(lw.gdn.in_proj_b),
+                    .conv1d_w = self.encode_addr(lw.gdn.conv1d_w),
+                    .a_log = self.encode_addr(lw.gdn.a_log),
+                    .dt_bias = self.encode_addr(lw.gdn.dt_bias),
+                    .norm_w = self.encode_addr(lw.gdn.norm_w),
+                    .out_proj = self.encode_linear(lw.gdn.out_proj),
+                } else .{},
+                .qsa = if (lw.is_qsa) .{
+                    .q_proj = self.encode_linear(lw.qsa.q_proj),
+                    .k_proj = self.encode_linear(lw.qsa.k_proj),
+                    .v_proj = self.encode_linear(lw.qsa.v_proj),
+                    .o_proj = self.encode_linear(lw.qsa.o_proj),
+                    .q_norm = self.encode_addr(lw.qsa.q_norm),
+                    .k_norm = self.encode_addr(lw.qsa.k_norm),
+                    .idx_qk_proj = self.encode_linear(lw.qsa.idx_qk_proj),
+                    .idx_q_norm = self.encode_addr(lw.qsa.idx_q_norm),
+                    .idx_k_norm = self.encode_addr(lw.qsa.idx_k_norm),
+                } else .{},
+                .router = self.encode_linear(lw.router),
+                .shared_gate_up = self.encode_linear(lw.shared_gate_up),
+                .shared_down = self.encode_linear(lw.shared_down),
+                .shared_expert_gate = self.encode_addr(lw.shared_expert_gate),
+                .w13_exp_scales = self.encode_addr(lw.w13_exp_scales),
+                .w2_exp_scales = self.encode_addr(lw.w2_exp_scales),
+            };
+        }
+
+        // Write 4096-byte placeholder header
+        var hdr: SquidHeader = .{ .dense_slab_count = self.arena.slab_count };
+        var pad_page: [4096]u8 = @splat(0);
+        if (!tiger.write_file_exact(fh, &pad_page)) return false;
+        var cursor: u64 = 4096;
+
+        // 1. Write embed_tokens (0.95 GiB BF16) directly from pinned DDR5
+        const ebytes: u64 = @as(u64, q4c.vocab_size) * q4c.hidden_dim * 2;
+        hdr.embed_offset = cursor;
+        hdr.embed_bytes = ebytes;
+        if (!tiger.write_file_exact(fh, self.host_embed_buf.mapped.?[0..@intCast(ebytes)])) return false;
+        cursor += ebytes;
+
+        // Align to 4096
+        const align_pad1 = tiger.align_up_u64(cursor, 4096) - cursor;
+        if (align_pad1 > 0) {
+            if (!tiger.write_file_exact(fh, pad_page[0..@intCast(align_pad1)])) return false;
+            cursor += align_pad1;
+        }
+
+        // Temporary 68 MiB CACHED readback staging buffer (cached=true avoids ~100 MB/s uncached WC reads on CPU!)
+        const stage_bytes: u64 = 68 * 1024 * 1024;
+        var stage = self.ctx.create_host_buffer(stage_bytes, true, true);
+        defer self.ctx.destroy_buffer(&stage);
+
+        // 2. Write dense VRAM slabs (each aligned to 4096)
+        var s: u32 = 0;
+        while (s < self.arena.slab_count) : (s += 1) {
+            const used = self.arena.slab_used[s];
+            hdr.dense_slab_offsets[s] = cursor;
+            hdr.dense_slab_used[s] = used;
+            var off: u64 = 0;
+            while (off < used) {
+                const chunk = @min(used - off, 64 * 1024 * 1024);
+                const cmd = self.ctx.imm_cmd;
+                const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+                tiger.assert_vk(self.ctx.vkResetCommandBuffer(cmd, 0));
+                tiger.assert_vk(self.ctx.vkBeginCommandBuffer(cmd, &bi));
+                const r = [_]vk.VkBufferCopy{.{ .srcOffset = off, .dstOffset = 0, .size = chunk }};
+                self.ctx.vkCmdCopyBuffer(cmd, self.arena.slabs[s].buffer, stage.buffer, 1, &r);
+                tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
+                self.ctx.submit_and_wait(cmd);
+                if (!tiger.write_file_exact(fh, stage.mapped.?[0..@intCast(chunk)])) return false;
+                off += chunk;
+                cursor += chunk;
+            }
+            const ap = tiger.align_up_u64(cursor, 4096) - cursor;
+            if (ap > 0) {
+                if (!tiger.write_file_exact(fh, pad_page[0..@intCast(ap)])) return false;
+                cursor += ap;
+            }
+        }
+
+        // 3. Write all 10,240 pre-interleaved routed experts in canonical [l=0..39][e=0..255] order!
+        hdr.experts_offset = cursor;
+        hdr.experts_bytes = @as(u64, q4c.layer_count) * q4c.expert_count * q4c.expert_slot_bytes;
+        const max_vbatch: u32 = @intCast(stage_bytes / q4c.expert_slot_bytes); // 40 experts/batch
+        var l: u32 = 0;
+        while (l < q4c.layer_count) : (l += 1) {
+            var e: u32 = 0;
+            while (e < q4c.expert_count) {
+                if (!self.experts.is_in_vram[l][e]) {
+                    // Contiguous host-mapped experts -> direct WriteFile (zero GPU copy!)
+                    const loc0 = self.experts.slot_loc_of(l, e);
+                    var run: u32 = 1;
+                    while (e + run < q4c.expert_count and !self.experts.is_in_vram[l][e + run]) {
+                        const loc_n = self.experts.slot_loc_of(l, e + run);
+                        if (loc_n.buf != loc0.buf or loc_n.offset != loc0.offset + @as(u64, run) * q4c.expert_slot_bytes) break;
+                        run += 1;
+                    }
+                    const rbytes: usize = @intCast(@as(u64, run) * q4c.expert_slot_bytes);
+                    if (!tiger.write_file_exact(fh, loc0.mapped.?[0..rbytes])) return false;
+                    cursor += rbytes;
+                    e += run;
+                } else {
+                    // Batch up to 40 contiguous VRAM experts in one D2H submit!
+                    var cnt: u32 = 0;
+                    const cmd = self.ctx.imm_cmd;
+                    const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+                    tiger.assert_vk(self.ctx.vkResetCommandBuffer(cmd, 0));
+                    tiger.assert_vk(self.ctx.vkBeginCommandBuffer(cmd, &bi));
+                    while (e + cnt < q4c.expert_count and cnt < max_vbatch and self.experts.is_in_vram[l][e + cnt]) {
+                        const loc = self.experts.slot_loc_of(l, e + cnt);
+                        const reg = [_]vk.VkBufferCopy{.{
+                            .srcOffset = loc.offset,
+                            .dstOffset = @as(u64, cnt) * q4c.expert_slot_bytes,
+                            .size = q4c.expert_slot_bytes,
+                        }};
+                        self.ctx.vkCmdCopyBuffer(cmd, loc.buf, stage.buffer, 1, &reg);
+                        cnt += 1;
+                    }
+                    tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
+                    self.ctx.submit_and_wait(cmd);
+                    const wbytes: usize = @intCast(@as(u64, cnt) * q4c.expert_slot_bytes);
+                    if (!tiger.write_file_exact(fh, stage.mapped.?[0..wbytes])) return false;
+                    cursor += wbytes;
+                    e += cnt;
+                }
+            }
+        }
+
+        // 4. Write metadata + finalize header with checksum at offset 0
+        const ap_m = tiger.align_up_u64(cursor, 4096) - cursor;
+        if (ap_m > 0) {
+            if (!tiger.write_file_exact(fh, pad_page[0..@intCast(ap_m)])) return false;
+            cursor += ap_m;
+        }
+        hdr.meta_offset = cursor;
+        hdr.meta_bytes = @sizeOf(SquidMetadata);
+        if (!tiger.write_file_exact(fh, std.mem.asBytes(&meta))) return false;
+        cursor += @sizeOf(SquidMetadata);
+        hdr.total_file_bytes = cursor;
+        hdr.checksum = compute_squid_checksum(&hdr, &meta);
+
+        if (!tiger.seek_file(fh, 0)) return false;
+        @memset(&pad_page, 0);
+        @memcpy(pad_page[0..@sizeOf(SquidHeader)], std.mem.asBytes(&hdr));
+        if (!tiger.write_file_exact(fh, &pad_page)) return false;
+
+        // Close before atomic rename on Windows
+        _ = tiger.CloseHandle(fh);
+        fh_open = false;
+        if (tiger.MoveFileExA(tmp_z, final_z, tiger.MOVEFILE_REPLACE_EXISTING) == 0) {
+            tiger.print_stderr("[qwen4_squid] Failed to rename tmp cache to {s}\n", .{std.mem.span(final_z)});
+            return false;
+        }
+        ok = true;
+        const dt_s = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1_000_000_000.0;
+        const gib = @as(f64, @floatFromInt(cursor)) / (1024.0 * 1024.0 * 1024.0);
+        tiger.print_stdout("[qwen4_squid] Saved {s} ({d:.2} GiB) in {d:.2}s ({d:.2} GiB/s)\n", .{
+            std.mem.span(final_z), gib, dt_s, gib / @max(dt_s, 0.001),
+        });
+        return true;
+    }
+
+    /// Ultra-fast streaming loader from `<model_dir>/qwen4.squid` using double-buffered async GPU DMA
+    /// overlapped with sequential NVMe ReadFile (and direct-to-host-slab reads for cold experts!).
+    fn try_load_squid_cache(
+        self: *Qwen4ModelWeights,
+        ctx: *const vk.Context,
+        model_dir: []const u8,
+        vram_experts_per_layer: ?u32,
+        runtime_reserve_bytes: u64,
+    ) bool {
+        var path_buf: [600]u8 = undefined;
+        const path_z = tiger.format_path_z(&path_buf, model_dir, "/qwen4.squid");
+        const fh = tiger.CreateFileA(
+            path_z,
+            tiger.GENERIC_READ,
+            tiger.FILE_SHARE_READ,
+            null,
+            tiger.OPEN_EXISTING,
+            tiger.FILE_ATTRIBUTE_NORMAL | tiger.FILE_FLAG_SEQUENTIAL_SCAN,
+            null,
+        );
+        if (fh == null or fh == tiger.INVALID_HANDLE_VALUE) return false;
+        defer _ = tiger.CloseHandle(fh);
+
+        var file_size_i64: i64 = 0;
+        if (tiger.GetFileSizeEx(fh, &file_size_i64) == 0 or file_size_i64 < 4096) return false;
+        const file_size: u64 = @intCast(file_size_i64);
+
+        var hdr: SquidHeader = undefined;
+        if (!tiger.read_file_exact(fh, std.mem.asBytes(&hdr))) return false;
+        if (!std.mem.eql(u8, &hdr.magic, &squid_magic) or
+            hdr.version != squid_version or
+            hdr.layer_count != q4c.layer_count or
+            hdr.expert_count != q4c.expert_count or
+            hdr.hidden_dim != q4c.hidden_dim or
+            hdr.vocab_size != q4c.vocab_size or
+            hdr.expert_slot_bytes != q4c.expert_slot_bytes or
+            hdr.dense_slab_count == 0 or hdr.dense_slab_count > squid_max_dense_slabs or
+            hdr.meta_bytes != @sizeOf(SquidMetadata) or
+            hdr.total_file_bytes != file_size)
+        {
+            tiger.print_stderr("[qwen4_squid] Cache header mismatch in {s}; falling back to safetensors\n", .{std.mem.span(path_z)});
+            return false;
+        }
+
+        // Verify metadata checksum before allocating any VRAM
+        var meta: SquidMetadata = undefined;
+        if (!tiger.seek_file(fh, hdr.meta_offset)) return false;
+        if (!tiger.read_file_exact(fh, std.mem.asBytes(&meta))) return false;
+        if (compute_squid_checksum(&hdr, &meta) != hdr.checksum) {
+            tiger.print_stderr("[qwen4_squid] Cache checksum mismatch; falling back to safetensors\n", .{});
+            return false;
+        }
+
+        const t0 = tiger.clock_monotonic_ns();
+        self.ctx = ctx;
+
+        // Open safetensors index ONLY to mmap PLE n-gram shards 0..4 (shards 5..10 are NEVER touched!)
+        if (!self.sf.open_dir(model_dir, false)) return false;
+        self.init_ple_mmap();
+
+        // Probe VRAM and size dynamic LRU expert pool for current --ctx and desktop budget
+        var dense_exact_bytes: u64 = 0;
+        for (0..hdr.dense_slab_count) |si| {
+            dense_exact_bytes += tiger.align_up_u64(hdr.dense_slab_used[si], 256);
+        }
+        const free_vram = ctx.probe_vram_allocatable();
+        const safety_margin: u64 = 192 * 1024 * 1024;
+        const avail_for_experts: u64 = if (free_vram > dense_exact_bytes + runtime_reserve_bytes + safety_margin)
+            free_vram - dense_exact_bytes - runtime_reserve_bytes - safety_margin
+        else
+            0;
+        const per_layer_slot_cost: u64 = @as(u64, q4c.layer_count) * q4c.expert_slot_bytes;
+        const auto_vpl: u32 = @intCast(@min(@as(u64, q4c.expert_count), avail_for_experts / per_layer_slot_cost));
+        const vpl: u32 = @min(vram_experts_per_layer orelse auto_vpl, q4c.expert_count);
+
+        tiger.print_stdout("[qwen4_squid] Fast-loading {s} | VRAM probe={d:.2} GiB | LRU={d}/{d} ({d:.2} GiB VRAM + {d:.2} GiB DDR5)\n", .{
+            std.mem.span(path_z),
+            @as(f64, @floatFromInt(free_vram)) / (1024.0 * 1024.0 * 1024.0),
+            vpl,
+            q4c.expert_count,
+            @as(f64, @floatFromInt(@as(u64, vpl) * per_layer_slot_cost)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(@as(u64, q4c.expert_count - vpl) * per_layer_slot_cost)) / (1024.0 * 1024.0 * 1024.0),
+        });
+
+        // 1. Allocate exact-sized dense VRAM slabs
+        self.arena = vram_arena.VRAMArena.init(ctx, ctx.mem_type_vram_only, false);
+        for (0..hdr.dense_slab_count) |si| {
+            const alloc_sz = tiger.align_up_u64(hdr.dense_slab_used[si], 256);
+            const sb = ctx.create_buffer(alloc_sz, ctx.mem_type_vram_only, false);
+            self.arena.slabs[si] = sb;
+            self.arena.slab_used[si] = hdr.dense_slab_used[si];
+            self.arena.slab_is_fallback[si] = false;
+            self.arena.slab_count += 1;
+            self.arena.total_allocated_bytes += hdr.dense_slab_used[si];
+            self.arena.total_reserved_bytes += alloc_sz;
+        }
+
+        // 2. Allocate dynamic LRU expert pools (VRAM + pinned DDR5)
+        self.experts.init(ctx, vpl);
+
+        // 3. Stream embed_tokens (0.95 GiB) directly into pinned DDR5 (zero extra copy!)
+        self.host_embed_buf = ctx.create_host_buffer(hdr.embed_bytes, false, true);
+        self.embed_tokens = self.host_embed_buf.address;
+        tiger.assert(tiger.seek_file(fh, hdr.embed_offset));
+        tiger.assert(tiger.read_file_exact(fh, self.host_embed_buf.mapped.?[0..@intCast(hdr.embed_bytes)]));
+
+        // 4. Double-buffered async DMA upload (two 68 MiB stages + two cmds + two fences)!
+        const stage_bytes: u64 = 68 * 1024 * 1024;
+        var stages = [2]vk.GpuBuffer{
+            ctx.create_host_buffer(stage_bytes, false, true),
+            ctx.create_host_buffer(stage_bytes, false, true),
+        };
+        var cmds = [2]vk.VkCommandBuffer{ ctx.alloc_command_buffer(), ctx.alloc_command_buffer() };
+        var fences = [2]vk.VkFence{ vk.VK_NULL_HANDLE, vk.VK_NULL_HANDLE };
+        var in_flight = [2]bool{ false, false };
+        for (0..2) |i| {
+            const fci: vk.VkFenceCreateInfo = .{};
+            tiger.assert_vk(ctx.vkCreateFence(ctx.device, &fci, null, &fences[i]));
+        }
+        defer {
+            for (0..2) |i| {
+                if (in_flight[i]) {
+                    const fs = [_]vk.VkFence{fences[i]};
+                    tiger.assert_vk(ctx.vkWaitForFences(ctx.device, 1, &fs, vk.VK_TRUE, std.math.maxInt(u64)));
+                }
+                ctx.vkDestroyFence(ctx.device, fences[i], null);
+                ctx.destroy_buffer(&stages[i]);
+            }
+            ctx.vkFreeCommandBuffers(ctx.device, ctx.cmd_pool, 2, &cmds);
+        }
+
+        var slot_idx: usize = 0;
+
+        // 5. Stream dense VRAM slabs with overlapped ReadFile + GPU DMA
+        for (0..hdr.dense_slab_count) |si| {
+            tiger.assert(tiger.seek_file(fh, hdr.dense_slab_offsets[si]));
+            const used = hdr.dense_slab_used[si];
+            var off: u64 = 0;
+            while (off < used) {
+                const cur = slot_idx & 1;
+                if (in_flight[cur]) {
+                    const fs = [_]vk.VkFence{fences[cur]};
+                    tiger.assert_vk(ctx.vkWaitForFences(ctx.device, 1, &fs, vk.VK_TRUE, std.math.maxInt(u64)));
+                    in_flight[cur] = false;
+                }
+                const chunk = @min(used - off, 64 * 1024 * 1024);
+                tiger.assert(tiger.read_file_exact(fh, stages[cur].mapped.?[0..@intCast(chunk)]));
+
+                const fs = [_]vk.VkFence{fences[cur]};
+                tiger.assert_vk(ctx.vkResetFences(ctx.device, 1, &fs));
+                const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+                tiger.assert_vk(ctx.vkResetCommandBuffer(cmds[cur], 0));
+                tiger.assert_vk(ctx.vkBeginCommandBuffer(cmds[cur], &bi));
+                const reg = [_]vk.VkBufferCopy{.{ .srcOffset = 0, .dstOffset = off, .size = chunk }};
+                ctx.vkCmdCopyBuffer(cmds[cur], stages[cur].buffer, self.arena.slabs[si].buffer, 1, &reg);
+                tiger.assert_vk(ctx.vkEndCommandBuffer(cmds[cur]));
+                const cb_arr = [_]vk.VkCommandBuffer{cmds[cur]};
+                const sub = [_]vk.VkSubmitInfo{.{ .commandBufferCount = 1, .pCommandBuffers = &cb_arr }};
+                tiger.assert_vk(ctx.vkQueueSubmit(ctx.queue, 1, &sub, fences[cur]));
+                in_flight[cur] = true;
+                slot_idx += 1;
+                off += chunk;
+            }
+        }
+
+        // 6. Stream all 40 layers x 256 pre-interleaved experts sequentially!
+        //    - [0..vpl): overlapped ReadFile -> stage[cur] -> coalesced vkCmdCopyBuffer into VRAM slabs
+        //    - [vpl..256): ReadFile DIRECTLY into pinned DDR5 host_slabs (zero copy, zero GPU submit!)
+        tiger.assert(tiger.seek_file(fh, hdr.experts_offset));
+        const max_vbatch: u32 = @intCast(stage_bytes / q4c.expert_slot_bytes); // 40 experts/batch
+        var l: u32 = 0;
+        while (l < q4c.layer_count) : (l += 1) {
+            // VRAM portion: [0..vpl)
+            var e: u32 = 0;
+            while (e < vpl) {
+                const cur = slot_idx & 1;
+                if (in_flight[cur]) {
+                    const fs = [_]vk.VkFence{fences[cur]};
+                    tiger.assert_vk(ctx.vkWaitForFences(ctx.device, 1, &fs, vk.VK_TRUE, std.math.maxInt(u64)));
+                    in_flight[cur] = false;
+                }
+                const cnt = @min(max_vbatch, vpl - e);
+                const rbytes: usize = @intCast(@as(u64, cnt) * q4c.expert_slot_bytes);
+                tiger.assert(tiger.read_file_exact(fh, stages[cur].mapped.?[0..rbytes]));
+
+                const fs = [_]vk.VkFence{fences[cur]};
+                tiger.assert_vk(ctx.vkResetFences(ctx.device, 1, &fs));
+                const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+                tiger.assert_vk(ctx.vkResetCommandBuffer(cmds[cur], 0));
+                tiger.assert_vk(ctx.vkBeginCommandBuffer(cmds[cur], &bi));
+
+                // Coalesce consecutive experts sharing the same VRAM slab into 1-2 vkCmdCopyBuffer calls!
+                var k: u32 = 0;
+                while (k < cnt) {
+                    const loc0 = self.experts.slot_loc_of(l, e + k);
+                    var run: u32 = 1;
+                    while (k + run < cnt) {
+                        const loc_n = self.experts.slot_loc_of(l, e + k + run);
+                        if (loc_n.buf != loc0.buf or loc_n.offset != loc0.offset + @as(u64, run) * q4c.expert_slot_bytes) break;
+                        run += 1;
+                    }
+                    const reg = [_]vk.VkBufferCopy{.{
+                        .srcOffset = @as(u64, k) * q4c.expert_slot_bytes,
+                        .dstOffset = loc0.offset,
+                        .size = @as(u64, run) * q4c.expert_slot_bytes,
+                    }};
+                    ctx.vkCmdCopyBuffer(cmds[cur], stages[cur].buffer, loc0.buf, 1, &reg);
+                    k += run;
+                }
+
+                tiger.assert_vk(ctx.vkEndCommandBuffer(cmds[cur]));
+                const cb_arr = [_]vk.VkCommandBuffer{cmds[cur]};
+                const sub = [_]vk.VkSubmitInfo{.{ .commandBufferCount = 1, .pCommandBuffers = &cb_arr }};
+                tiger.assert_vk(ctx.vkQueueSubmit(ctx.queue, 1, &sub, fences[cur]));
+                in_flight[cur] = true;
+                slot_idx += 1;
+                e += cnt;
+            }
+
+            // Cold pinned-DDR5 portion: [vpl..256) -> ReadFile DIRECTLY into host_slabs!
+            while (e < q4c.expert_count) {
+                const loc0 = self.experts.slot_loc_of(l, e);
+                var run: u32 = 1;
+                while (e + run < q4c.expert_count) {
+                    const loc_n = self.experts.slot_loc_of(l, e + run);
+                    if (loc_n.buf != loc0.buf or loc_n.offset != loc0.offset + @as(u64, run) * q4c.expert_slot_bytes) break;
+                    run += 1;
+                }
+                const rbytes: usize = @intCast(@as(u64, run) * q4c.expert_slot_bytes);
+                tiger.assert(tiger.read_file_exact(fh, loc0.mapped.?[0..rbytes]));
+                e += run;
+            }
+        }
+
+        // Wait for final in-flight GPU uploads before finishing!
+        for (0..2) |i| {
+            if (in_flight[i]) {
+                const fs = [_]vk.VkFence{fences[i]};
+                tiger.assert_vk(ctx.vkWaitForFences(ctx.device, 1, &fs, vk.VK_TRUE, std.math.maxInt(u64)));
+                in_flight[i] = false;
+            }
+        }
+
+        // 7. Relocate all dense tensor addresses from SquidMetadata!
+        self.ple.key_proj = self.decode_linear(meta.ple.key_proj);
+        self.ple.value_proj = self.decode_linear(meta.ple.value_proj);
+        self.ple.norm_key = self.decode_addr(meta.ple.norm_key);
+        self.ple.norm_query = self.decode_addr(meta.ple.norm_query);
+        self.ple.norm_conv = self.decode_addr(meta.ple.norm_conv);
+        self.ple.conv1d_w = self.decode_addr(meta.ple.conv1d_w);
+        self.final_hc = self.decode_hc(meta.final_hc);
+        self.lm_head = self.decode_linear(meta.lm_head);
+        for (0..q4c.layer_count) |li| {
+            const sm = &meta.layers[li];
+            const lw = &self.layers[li];
+            lw.is_qsa = (sm.is_qsa != 0);
+            lw.attn_hc = self.decode_hc(sm.attn_hc);
+            lw.mlp_hc = self.decode_hc(sm.mlp_hc);
+            if (!lw.is_qsa) {
+                lw.gdn = .{
+                    .in_proj_qkv = self.decode_linear(sm.gdn.in_proj_qkv),
+                    .in_proj_z = self.decode_linear(sm.gdn.in_proj_z),
+                    .in_proj_a = self.decode_linear(sm.gdn.in_proj_a),
+                    .in_proj_b = self.decode_linear(sm.gdn.in_proj_b),
+                    .conv1d_w = self.decode_addr(sm.gdn.conv1d_w),
+                    .a_log = self.decode_addr(sm.gdn.a_log),
+                    .dt_bias = self.decode_addr(sm.gdn.dt_bias),
+                    .norm_w = self.decode_addr(sm.gdn.norm_w),
+                    .out_proj = self.decode_linear(sm.gdn.out_proj),
+                };
+            } else {
+                lw.qsa = .{
+                    .q_proj = self.decode_linear(sm.qsa.q_proj),
+                    .k_proj = self.decode_linear(sm.qsa.k_proj),
+                    .v_proj = self.decode_linear(sm.qsa.v_proj),
+                    .o_proj = self.decode_linear(sm.qsa.o_proj),
+                    .q_norm = self.decode_addr(sm.qsa.q_norm),
+                    .k_norm = self.decode_addr(sm.qsa.k_norm),
+                    .idx_qk_proj = self.decode_linear(sm.qsa.idx_qk_proj),
+                    .idx_q_norm = self.decode_addr(sm.qsa.idx_q_norm),
+                    .idx_k_norm = self.decode_addr(sm.qsa.idx_k_norm),
+                };
+            }
+            lw.router = self.decode_linear(sm.router);
+            lw.shared_gate_up = self.decode_linear(sm.shared_gate_up);
+            lw.shared_down = self.decode_linear(sm.shared_down);
+            lw.shared_expert_gate = self.decode_addr(sm.shared_expert_gate);
+            lw.w13_exp_scales = self.decode_addr(sm.w13_exp_scales);
+            lw.w2_exp_scales = self.decode_addr(sm.w2_exp_scales);
+        }
+
+        const dt_s = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1_000_000_000.0;
+        const gib = @as(f64, @floatFromInt(file_size)) / (1024.0 * 1024.0 * 1024.0);
+        tiger.print_stdout("[qwen4_squid] Loaded {d:.2} GiB in {d:.2}s ({d:.2} GiB/s) | Dense VRAM={d:.2} GiB | Experts VRAM={d:.2} GiB ({d}/256) | PLE mmap=20.48 GB\n", .{
+            gib,
+            dt_s,
+            gib / @max(dt_s, 0.001),
             @as(f64, @floatFromInt(self.arena.total_reserved_bytes)) / (1024.0 * 1024.0 * 1024.0),
             @as(f64, @floatFromInt(@as(u64, vpl) * per_layer_slot_cost)) / (1024.0 * 1024.0 * 1024.0),
             vpl,

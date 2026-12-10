@@ -209,6 +209,24 @@ pub fn main() void {
         return;
     }
 
+    if (std.mem.eql(u8, subcmd, "pack")) {
+        const model_dir = args.get(2) orelse "models/qwen4-35b-a3b-nvfp4";
+        const arch = model_arch.detect(model_dir);
+        if (arch != .qwen4_moe) {
+            tiger.print_stderr("[pack] Pre-packed .squid cache is currently implemented for qwen4_moe models.\n", .{});
+            std.process.exit(2);
+        }
+        var ctx: vk.Context = .{};
+        ctx.init();
+        defer ctx.deinit();
+
+        var qw: qwen4_weights.Qwen4ModelWeights = .{};
+        tiger.assert(qw.load_opts(&ctx, model_dir, null, 256 * 1024 * 1024, false, true));
+        defer qw.deinit();
+        tiger.print_stdout("[pack] Qwen4-35B-A3B .squid cache ready!\n", .{});
+        return;
+    }
+
     if (std.mem.eql(u8, subcmd, "load")) {
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
@@ -269,6 +287,8 @@ pub fn main() void {
         var score_window: u32 = 1024;
         var score_top_k: u32 = 20;
         var draft_model_dir: []const u8 = "";
+        var no_squid_cache: bool = false;
+        var save_squid_cache: bool = false;
 
         var ai: usize = 3;
         while (ai < args.count) : (ai += 1) {
@@ -340,6 +360,10 @@ pub fn main() void {
             } else if (std.mem.eql(u8, flag, "--draft-model") and ai + 1 < args.count) {
                 ai += 1;
                 draft_model_dir = args.slices[ai];
+            } else if (std.mem.eql(u8, flag, "--no-cache")) {
+                no_squid_cache = true;
+            } else if (std.mem.eql(u8, flag, "--save-cache")) {
+                save_squid_cache = true;
             }
         }
 
@@ -370,7 +394,7 @@ pub fn main() void {
             var qw: qwen4_weights.Qwen4ModelWeights = .{};
             const vram_exp_override: ?u32 = if (expert_tier) |hi| (qwen4_constants.expert_count - @min(hi, qwen4_constants.expert_count)) else null;
             const rt_reserve = qwen4_engine.Qwen4Engine.estimate_runtime_vram_bytes(ctx_len, kv_format, want_dflash);
-            tiger.assert(qw.load(&ctx, model_dir, vram_exp_override, rt_reserve));
+            tiger.assert(qw.load_opts(&ctx, model_dir, vram_exp_override, rt_reserve, !no_squid_cache, save_squid_cache));
             defer qw.deinit();
 
             var dflash: qwen4_dflash.DFlash2 = .{};
@@ -645,5 +669,5 @@ pub fn main() void {
         return;
     }
 
-    tiger.print_stderr("Usage: squid7800xt <ceilings|load|generate|bench|profile|longctx|attncheck|score|serve> [model_dir] [--prompt ... --max-tokens N --ctx N --mtp N --host H --port P --expert-tier auto|N]\n", .{});
+    tiger.print_stderr("Usage: squid7800xt <ceilings|pack|load|generate|bench|profile|longctx|attncheck|dflashcheck|score|serve> [model_dir] [--prompt ... --max-tokens N --ctx N --mtp N --host H --port P --expert-tier auto|N --no-cache --save-cache]\n", .{});
 }
