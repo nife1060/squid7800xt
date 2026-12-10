@@ -121,3 +121,58 @@ Key changes kept (logged in `ledger.jsonl` Exps 17–20):
 - **Exp 18 (`qwen4_gdn.comp`):** 512-thread register-resident GDN state (`8 vec4` VGPRs, zero scratch writeback in verify; `B=64 GDN: 33.4 -> 9.86 ms`, **3.39× faster**).
 - **Exp 19 (`qwen4_hc_up_mix.comp`, `qwen4_ops.comp`, `qwen4_route_topk.comp`, `qwen4_moe_prefill_b64.comp`):** Fused HC up+mix + fused `shared_add` into `Vec4Buf` `hc_inject` (202 fewer dispatches/barriers), eliminated `my_slot[8]`/`my_rw[8]` scratch spills (`B=8 route_topk: 7.16 -> 0.84 ms`, **8.5× faster**), parallelized 64-WG `route_b64`.
 - **Exp 20 (`linear_nvfp4.comp`, `linear_bf16.comp`, `qwen4_dflash.comp`, `lm_head_argmax.comp`, `qwen4_dflash.zig`):** Narrow `B=64` `Grid.y` tiling (`hc_read B=64: 36.5 -> 9.65 ms`, **4.0× faster**), vectorized `cols==8192` BF16 path, GQA-4 2-token tiled draft attention (`5.84 ms` at full 2K window), and Coupled Gumbel-Max Speculative Decoding for `T > 0`. Verified Inkling-2-Mini `attncheck` zero regression (`7.654e-4`).
+
+---
+
+## 7. Track 3 Pre-Packed `.squid` Fast-Load Cache (`src/qwen4_weights.zig`, `src/tiger.zig`, `src/main.zig`)
+
+- Added `squid7800xt pack <model_dir>` + automatic `qwen4.squid` detection (with `--no-cache` / `--save-cache` overrides).
+- Binary format (`SquidHeader` + FNV-1a metadata checksum, `19.28 GiB` on disk): stores pre-packed dense VRAM slabs (exact-sized, shrinking dense VRAM `1.50 -> 1.46 GiB`), BF16 embeddings, all `10,240` NVFP4 routed expert slots (`1.77 MiB` each), and per-layer expert scale arrays; PLE shards `00001..00005` stay mmap'd directly from safetensors.
+- Atomic `.tmp` -> `.squid` rename on save (using cached host readback staging) + double-buffered 68 MiB async DMA overlapped with `FILE_FLAG_SEQUENTIAL_SCAN` `ReadFile` on load, dynamically adapting to any `vpl` VRAM budget.
+- **Measured speedup:** load time dropped **`51.46 s -> 10.34 s` (5.0× faster, `1.86 GiB/s`)** with **128/128 bit-exact token parity** vs. `--no-cache`.
+
+---
+
+## 8. Track 2 Multi-Turn Prefix Cache & Full Server Parity (`src/qwen4_engine.zig`, `src/qwen4_dflash.zig`, `src/qwen4_server.zig`, `shaders/qwen4_qsa_attn.comp`)
+
+- **3-Slot Host-RAM + Live-GPU Prefix State Cache (`3 × 73.1 MiB` RAM):**
+  - Moved DFlash2's 10 MiB BF16 sliding-window KV into a dedicated contiguous `kv_buf` `VkBuffer` alongside `state_buf` (`63.1 MiB`: 30L GDN `S` + GDN conv + PLE conv + 10L QSA tails) + PLE `(prev2, prev1)` history.
+  - Supports zero-copy live-GPU reuse (including generated assistant tokens), Slot 0 (leading system prompt + `# Tools` schema), Slot 1 (deepest 2048-token boundary), and Slot 2 (prefill end), plus `--no-prefix-cache`.
+  - Made `qwen4_qsa_attn.comp` Top-512 selection 100% deterministic via a Wave64 prefix-sum tie-breaker + 512-element in-LDS bitonic sort.
+  - **Measured speedups:** Live-GPU `178/202` (`831.8 -> 243.9 ms`, **3.4×**), Slot 0 `1242/1262` (`4591.1 -> 197.8 ms`, **23.2×**), Slot 1 `2048/2564` (`7088.1 -> 1270.1 ms`, **5.6×**, 64/64 exact parity vs. `--no-prefix-cache`).
+- **Full OpenAI + `llama.cpp` Router-Mode + Qwen4 Tool-Calling Server (`src/qwen4_server.zig`):**
+  - Zero-malloc Winsock2 dual-stack IPv4/IPv6 (`127.0.0.1` + `[::1]` via `WSAPoll`), `Transfer-Encoding: chunked`, `Expect: 100-continue`, CORS, optional `--api-key`, `/health`, `/props`, `/slots`, `/models`, `/v1/models`, `/models/load`, `/tokenize`, `/detokenize`, `/v1/chat/completions`, `/v1/completions`, and `/completion`.
+  - Official Qwen4 protocol matching `encoding_qwen4.py` & `qwen4_detector.py`: anti-injection segment-by-segment tokenization (`allow_special=false` on data), `reasoning_effort` / `enable_thinking` / `preserve_thinking` / `chat_template_kwargs`, `<think>` -> `reasoning_content` split, UTF-8 safe SSE streaming, `stop` sequences, schema-aware XML `<tool_call><function=...><parameter=...>...</tool_call>` parsing (JSON & SSE), multi-turn assistant `tool_calls` re-encoding, and `role: "tool"` + `tool_call_id` reordering.
+
+---
+
+## 9. Planned Track 5 — Qwen4 Vision / Multimodal Support (`qwen4_moe_vision`)
+
+Verified directly from `models/qwen4-35b-a3b-nvfp4/config.json` and `model.safetensors.index.json`:
+
+### Verified Vision Encoder Geometry
+- **Weights:** `333` BF16 tensors (`model.visual.*`), all contained in `model-00006-of-00011.safetensors` (`~411M` params ≈ `822 MiB` BF16, or **`~220 MiB` NVFP4**).
+- **Patch & Position Embeddings:**
+  - `patch_embed.proj`: 3D conv (`in_channels = 3`, `temporal_patch_size = 2`, `patch_size = 16`, `out = 1152`, with bias); single images duplicate the frame along time (`T = 2`).
+  - `pos_embed`: `[2304, 1152]` (`48 × 48` learned 2D grid, bilinearly interpolated to target `(grid_h, grid_w)`).
+- **ViT Backbone (`depth = 27`):**
+  - `hidden_size = 1152`, `num_heads = 16` (`head_dim = 72`), `intermediate_size = 4304`, `hidden_act = gelu_pytorch_tanh`.
+  - Pre-LayerNorm (`norm1`, `norm2` with bias), fused `attn.qkv` (`3456 × 1152` + bias) with 2D Vision RoPE, `attn.proj` (`1152 × 1152` + bias), `mlp.linear_fc1` (`4304 × 1152` + bias), `mlp.linear_fc2` (`1152 × 4304` + bias).
+  - `deepstack_visual_indexes = []` (no intermediate deepstack hooks — pure front-end embedding injection!).
+- **Spatial Merger (`spatial_merge_size = 2`):**
+  - `merger.norm` (`1152`), concatenate `2 × 2` patch neighborhoods (`4608`), `merger.linear_fc1` (`4608 → 4608` + bias) → GELU → `merger.linear_fc2` (`4608 → 2048` + bias) producing LLM-width embeddings injected at `<|image_pad|>` (`248056`) inside `<|vision_start|>` (`248053`) … `<|vision_end|>` (`248054`).
+- **Interleaved M-RoPE (`mrope_section = [11, 11, 10]`):**
+  - Sums to `32` rotary pairs (`64` partial RoPE dims = `0.25 × 256`).
+  - Text tokens use `(t, h, w) = (pos, pos, pos)` (identical to 1D RoPE); image tokens use `(t_img, h_idx, w_idx)` across the merged `(grid_h/2, grid_w/2)` grid.
+
+### Planned Implementation Steps
+1. **Zero-Dependency Image Loader (`src/qwen4_vision.zig`):** Decode PNG/JPEG/WebP/BMP from base64 `data:image/...;base64,...` or local file paths via Win32 WIC (`windowscodecs.dll`, built into Windows 11), resize to Qwen4's `factor = 32` (`patch_size × spatial_merge_size`) smart-resize bounds, normalize, and pack `2 × 16 × 16 × 3` patches.
+2. **ViT Weight Loader & Vulkan Compute Shaders (`shaders/qwen4_vision.comp`):**
+   - Load `model.visual.*` from shard 6 (opt-in via `--vision` or automatic lazy/host-backed loading so text-only VRAM budget stays untouched, with optional `.squid` v2 inclusion).
+   - Compute kernels for `patch_embed`, bilinear 2D `pos_embed`, LayerNorm + bias, 2D Vision RoPE + FlashAttention (`head_dim = 72`), GELU-tanh MLP (reusing WMMA/GEMM), and `2 × 2` spatial merger (`→ [N_img, 2048]`).
+3. **LLM Interleaved M-RoPE & Embedding Injection (`src/qwen4_engine.zig`, `shaders/qwen4_ops.comp`, `shaders/qwen4_qsa_prep.comp`):**
+   - Pass per-token `(t, h, w)` M-RoPE position triples (fast-path scalar `pos` when text-only, zero decode overhead!).
+   - Splice precomputed `[N_img, 2048]` visual embeddings into `hyper` at `<|image_pad|>` (`248056`) positions during prefill.
+4. **OpenAI Multimodal Server & CLI Integration (`src/qwen4_server.zig`, `src/main.zig`):**
+   - Parse OpenAI `content: [{"type":"image_url","image_url":{"url":"data:image/...;base64,..."}}]` parts, emit `<|vision_start|>` + `N_img × <|image_pad|>` + `<|vision_end|>`, advertise `"modalities":{"vision":true,"audio":false}` in `/props` when enabled, and add `--image <path>` to `squid7800xt generate`.
+5. **Verification:** Reference parity check against Hugging Face `Qwen4MoeVisionModel` hidden states (`max_err < 1e-2`) plus end-to-end OCR / chart / screenshot visual QA tests over `/v1/chat/completions`.
