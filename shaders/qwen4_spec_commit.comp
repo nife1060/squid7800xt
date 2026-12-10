@@ -1,0 +1,209 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Qwen4-35B-A3B Exact Speculative Verification State Commit (0.17 ms total across all 40 layers!):
+// Reads n_accepted (1..8) from GPU control block and commits ONLY tokens [0 .. n_accepted-1]
+// into persistent recurrent/conv/indexer-tail states, discarding unaccepted draft tokens cleanly!
+//
+// mode 0: GDN S[30][32][128][128] commit — ALL 30 GDN layers x 32 heads in parallel!
+//         Grid: (32, 30, 1), Local: 128 threads.
+// mode 1: GDN conv_state[30][3][8192] shift by n_accepted — ALL 30 layers in parallel!
+//         Grid: (64, 30, 1), Local: 128 threads.
+// mode 2: PLE conv_state[9][8192] shift by n_accepted!
+//         Grid: (128, 1, 1), Local: 64 threads (uses tid < 64 in Local=128 -> Grid=(64,1,1), Local=128!).
+// mode 3: QSA idx_tail[10][4][128] commit + completed 4-tok block write to idx_k_cache!
+//         Grid: (10, 1, 1), Local: 128 threads.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a0; // mode0: gdn_state_base   | mode1: gdn_conv_base    | mode2: ple_conv_state   | mode3: qsa_tail_base
+    uint64_t a1; // mode0: vlog_qkv_conv    | mode1: vlog_qkv_in      | mode2: ple_gvn[8,8192]  | mode3: vlog_idx_k[10,8,128]
+    uint64_t a2; // mode0: vlog_a[30,8,32]  | mode1: d_n_acc          | mode2: d_n_acc          | mode3: qsa_meta[10][2] (k_norm, k_cache)
+    uint64_t a3; // mode0: vlog_b[30,8,32]  |                         |                         | mode3: d_pos_addr (pos0 before commit!)
+    uint64_t a4; // mode0: gdn_meta[30][2]  |                         |                         | mode3: d_n_acc
+    uint64_t a5; // mode0: d_n_acc          |                         |                         |
+    uint mode;
+    uint pad;
+} pc;
+
+const uint GDN_CONV_DIM = 8192u;
+const uint GDN_KEY_W = 2048u;
+const uint GDN_DIM = 128u;
+const uint Q4_HC_DIM = 8192u;
+const uint IDX_HDIM = 128u;
+const uint QSA_ROPE_DIM = 64u;
+const float Q4_ROPE_THETA = 10000000.0;
+
+// Per-layer strides inside contiguous state_buf (GDN S + GDN conv interleaved per layer!)
+const uint64_t GDN_S_BYTES = 32ul * 128ul * 128ul * 4ul; // 2,097,152 B
+const uint64_t GDN_C_BYTES = 3ul * 8192ul * 4ul;         // 98,304 B
+const uint64_t GDN_LAYER_STRIDE = GDN_S_BYTES + GDN_C_BYTES;
+
+shared float s_k[128];
+shared float s_sg[2];
+shared float s_vec[128];
+
+float softplus(float x) {
+    return (x > 20.0) ? x : log(1.0 + exp(x));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint sg = tid >> 6u;               // 0 or 1
+
+    if (pc.mode == 0u) {
+        // Commit 0..n_acc-1 to GDN state S[gs][vh][128][128] in parallel across all 30 layers x 32 heads!
+        uint vh = gl_WorkGroupID.x; // 0..31
+        uint gs = gl_WorkGroupID.y; // 0..29
+        uint kh = vh >> 1u;
+        uint j = tid;
+        uint n_acc = uint(I32Buf(pc.a5).data[0]);
+        if (n_acc == 0u) return;
+
+        U64Buf meta = U64Buf(pc.a4);
+        float a_log_v = F32Buf(meta.data[gs * 2u + 0u]).data[vh];
+        float dt_bias_v = F32Buf(meta.data[gs * 2u + 1u]).data[vh];
+        float neg_A = -exp(a_log_v);
+
+        F32Buf S_buf = F32Buf(pc.a0 + uint64_t(gs) * GDN_LAYER_STRIDE + uint64_t(vh) * 16384ul * 4ul);
+        F32Buf qkv = F32Buf(pc.a1 + uint64_t(gs) * 8ul * uint64_t(GDN_CONV_DIM) * 4ul);
+        F32Buf a_buf = F32Buf(pc.a2 + uint64_t(gs) * 8ul * 32ul * 4ul);
+        F32Buf b_buf = F32Buf(pc.a3 + uint64_t(gs) * 8ul * 32ul * 4ul);
+
+        for (uint b = 0u; b < n_acc; ++b) {
+            uint qkv_base = b * GDN_CONV_DIM;
+            float k_raw = qkv.data[qkv_base + GDN_KEY_W + kh * GDN_DIM + j];
+            float v_j   = qkv.data[qkv_base + 2u * GDN_KEY_W + vh * GDN_DIM + j];
+
+            float ksq = subgroupAdd(k_raw * k_raw);
+            if ((tid & 63u) == 0u) s_sg[sg] = ksq;
+            barrier();
+            float k_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS);
+            s_k[j] = k_raw * k_inv;
+            barrier();
+
+            float beta = fast_sigmoid(b_buf.data[b * 32u + vh]);
+            float decay = exp(neg_A * softplus(a_buf.data[b * 32u + vh] + dt_bias_v));
+
+            float kv_mem = 0.0;
+            for (uint k = 0u; k < GDN_DIM; ++k) {
+                kv_mem = fma(S_buf.data[k * GDN_DIM + j] * decay, s_k[k], kv_mem);
+            }
+            float delta_j = (v_j - kv_mem) * beta;
+            for (uint k = 0u; k < GDN_DIM; ++k) {
+                S_buf.data[k * GDN_DIM + j] = fma(s_k[k], delta_j, S_buf.data[k * GDN_DIM + j] * decay);
+            }
+            barrier();
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // Shift GDN conv_state[gs][3][8192] by n_acc tokens using saved vlog_qkv_in[gs][8][8192].
+        uint c = gl_WorkGroupID.x * 128u + tid;
+        uint gs = gl_WorkGroupID.y;
+        uint n_acc = uint(I32Buf(pc.a2).data[0]);
+        if (c >= GDN_CONV_DIM || n_acc == 0u) return;
+
+        F32Buf st = F32Buf(pc.a0 + uint64_t(gs) * GDN_LAYER_STRIDE);
+        F32Buf qin = F32Buf(pc.a1 + uint64_t(gs) * 8ul * uint64_t(GDN_CONV_DIM) * 4ul);
+
+        float s0 = st.data[0u * GDN_CONV_DIM + c];
+        float s1 = st.data[1u * GDN_CONV_DIM + c];
+        float s2 = st.data[2u * GDN_CONV_DIM + c];
+        for (uint b = 0u; b < n_acc; ++b) {
+            s0 = s1;
+            s1 = s2;
+            s2 = qin.data[b * GDN_CONV_DIM + c];
+        }
+        st.data[0u * GDN_CONV_DIM + c] = s0;
+        st.data[1u * GDN_CONV_DIM + c] = s1;
+        st.data[2u * GDN_CONV_DIM + c] = s2;
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Shift PLE conv_state[9][8192] by n_acc tokens using saved ple_gvn[8][8192].
+        uint c = gl_WorkGroupID.x * 128u + tid;
+        uint n_acc = uint(I32Buf(pc.a2).data[0]);
+        if (c >= Q4_HC_DIM || n_acc == 0u) return;
+
+        F32Buf st = F32Buf(pc.a0);
+        F32Buf gvn = F32Buf(pc.a1);
+
+        float s0 = st.data[0u * Q4_HC_DIM + c];
+        float s1 = st.data[1u * Q4_HC_DIM + c];
+        float s2 = st.data[2u * Q4_HC_DIM + c];
+        float s3 = st.data[3u * Q4_HC_DIM + c];
+        float s4 = st.data[4u * Q4_HC_DIM + c];
+        float s5 = st.data[5u * Q4_HC_DIM + c];
+        float s6 = st.data[6u * Q4_HC_DIM + c];
+        float s7 = st.data[7u * Q4_HC_DIM + c];
+        float s8 = st.data[8u * Q4_HC_DIM + c];
+        for (uint b = 0u; b < n_acc; ++b) {
+            s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; s7 = s8;
+            s8 = gvn.data[b * Q4_HC_DIM + c];
+        }
+        st.data[0u * Q4_HC_DIM + c] = s0;
+        st.data[1u * Q4_HC_DIM + c] = s1;
+        st.data[2u * Q4_HC_DIM + c] = s2;
+        st.data[3u * Q4_HC_DIM + c] = s3;
+        st.data[4u * Q4_HC_DIM + c] = s4;
+        st.data[5u * Q4_HC_DIM + c] = s5;
+        st.data[6u * Q4_HC_DIM + c] = s6;
+        st.data[7u * Q4_HC_DIM + c] = s7;
+        st.data[8u * Q4_HC_DIM + c] = s8;
+        return;
+    }
+
+    // mode == 3: QSA idx_tail[10][4][128] commit + completed 4-tok block write to idx_k_cache!
+    uint qs = gl_WorkGroupID.x; // 0..9
+    uint n_acc = uint(I32Buf(pc.a4).data[0]);
+    if (n_acc == 0u) return;
+
+    uint pos0 = uint(I32Buf(pc.a3).data[0]);
+    F32Buf tail = F32Buf(pc.a0 + uint64_t(qs) * 4ul * uint64_t(IDX_HDIM) * 4ul);
+    F32Buf vk_in = F32Buf(pc.a1 + uint64_t(qs) * 8ul * uint64_t(IDX_HDIM) * 4ul);
+    U64Buf qmeta = U64Buf(pc.a2);
+    float knw = 1.0 + F32Buf(qmeta.data[qs * 2u + 0u]).data[tid];
+    uint64_t k_cache_addr = qmeta.data[qs * 2u + 1u];
+
+    for (uint b = 0u; b < n_acc; ++b) {
+        uint pos = pos0 + b;
+        uint sub = pos & 3u;
+        tail.data[sub * IDX_HDIM + tid] = vk_in.data[b * IDX_HDIM + tid];
+        barrier();
+
+        if (sub == 3u) {
+            float km = 0.25 * (
+                tail.data[0u * IDX_HDIM + tid] +
+                tail.data[1u * IDX_HDIM + tid] +
+                tail.data[2u * IDX_HDIM + tid] +
+                tail.data[3u * IDX_HDIM + tid]
+            );
+            float sq = subgroupAdd(km * km);
+            if ((tid & 63u) == 0u) s_sg[sg] = sq;
+            barrier();
+            float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / 128.0) + RMS_EPS);
+            s_vec[tid] = km * inv * knw;
+            barrier();
+            if (tid < 32u) {
+                uint blk = pos >> 2u;
+                float inv_freq = pow(Q4_ROPE_THETA, -float(2u * tid) / float(QSA_ROPE_DIM));
+                float ang = float(blk * 4u) * inv_freq;
+                float c = cos(ang);
+                float s = sin(ang);
+                float x0 = s_vec[tid];
+                float x1 = s_vec[tid + 32u];
+                s_vec[tid]       = x0 * c - x1 * s;
+                s_vec[tid + 32u] = x1 * c + x0 * s;
+            }
+            barrier();
+            uint blk = pos >> 2u;
+            F16Buf(k_cache_addr + uint64_t(blk) * uint64_t(IDX_HDIM) * 2ul).data[tid] = float16_t(s_vec[tid]);
+            barrier();
+        }
+    }
+}

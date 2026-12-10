@@ -32,6 +32,7 @@ layout(push_constant) uniform PC {
     uint B;
     uint cap;
     uint mode;
+    uint kv_fmt; // 0 = BF16 (512 B/slot), 2 = Q4_1 (160 B/slot = 128 B data + 32 B group-32 scales)
 } pc;
 
 const uint QSA_HEADS = 16u;
@@ -44,6 +45,7 @@ const float Q4_ROPE_THETA = 10000000.0;
 
 shared float s_sg[4];
 shared float s_vec[256];
+shared float s_tail[4][128]; // Used in mode==2 (verify) so tail_buf is never mutated!
 
 void apply_partial_rope_64(uint tid, float pos_f) {
     // s_vec[0..63] holds the rotary prefix; NeoX rotate_half pairs (j, j+32).
@@ -111,26 +113,69 @@ void main() {
             apply_partial_rope_64(tid, pos_f);
             barrier();
 
-            // Head-major BF16 KV cache: [kvh][pos][256] U16
-            uint64_t slot_bytes = (uint64_t(kvh) * uint64_t(pc.cap) + uint64_t(pos)) * uint64_t(QSA_HDIM) * 2ul;
-            U16Buf(pc.a7 + slot_bytes).data[tid] = f32_to_bf16(s_vec[tid]);
-            U16Buf(pc.a8 + slot_bytes).data[tid] = f32_to_bf16(vv);
+            // Head-major KV cache: BF16 (512 B/slot) or asymmetric Q4_1 (160 B/slot: 128 B nibbles + 8x FP16 (lo,sc)).
+            if (pc.kv_fmt == 0u) {
+                uint64_t slot_bytes = (uint64_t(kvh) * uint64_t(pc.cap) + uint64_t(pos)) * uint64_t(QSA_HDIM) * 2ul;
+                U16Buf(pc.a7 + slot_bytes).data[tid] = f32_to_bf16(s_vec[tid]);
+                U16Buf(pc.a8 + slot_bytes).data[tid] = f32_to_bf16(vv);
+            } else {
+                uint64_t slot_bytes = (uint64_t(kvh) * uint64_t(pc.cap) + uint64_t(pos)) * 160ul;
+                uint g = tid >> 5u; // 0..7 (each 32-dim group lives inside half a Wave64 -> zero barriers!)
+                // Quantize K
+                float kval = s_vec[tid];
+                float klo = kval, khi = kval;
+                klo = min(klo, subgroupShuffleXor(klo, 16u)); khi = max(khi, subgroupShuffleXor(khi, 16u));
+                klo = min(klo, subgroupShuffleXor(klo, 8u));  khi = max(khi, subgroupShuffleXor(khi, 8u));
+                klo = min(klo, subgroupShuffleXor(klo, 4u));  khi = max(khi, subgroupShuffleXor(khi, 4u));
+                klo = min(klo, subgroupShuffleXor(klo, 2u));  khi = max(khi, subgroupShuffleXor(khi, 2u));
+                klo = min(klo, subgroupShuffleXor(klo, 1u));  khi = max(khi, subgroupShuffleXor(khi, 1u));
+                float ksc = max((khi - klo) * (1.0 / 15.0), 1e-8);
+                uint k_ls = packHalf2x16(vec2(klo, ksc));
+                if ((tid & 31u) == 0u) U32Buf(pc.a7 + slot_bytes + 128ul + uint64_t(g * 4u)).data[0] = k_ls;
+                vec2 kls = unpackHalf2x16(k_ls);
+                float kinv = (kls.y > 1e-8) ? (1.0 / kls.y) : 0.0;
+                int kq = clamp(int(round((kval - kls.x) * kinv)), 0, 15);
+                int kq_odd = subgroupShuffleXor(kq, 1u);
+                if ((tid & 1u) == 0u) U8Buf(pc.a7 + slot_bytes + uint64_t(tid >> 1u)).data[0] = uint8_t(uint(kq) | (uint(kq_odd) << 4u));
+
+                // Quantize V
+                float vlo = vv, vhi = vv;
+                vlo = min(vlo, subgroupShuffleXor(vlo, 16u)); vhi = max(vhi, subgroupShuffleXor(vhi, 16u));
+                vlo = min(vlo, subgroupShuffleXor(vlo, 8u));  vhi = max(vhi, subgroupShuffleXor(vhi, 8u));
+                vlo = min(vlo, subgroupShuffleXor(vlo, 4u));  vhi = max(vhi, subgroupShuffleXor(vhi, 4u));
+                vlo = min(vlo, subgroupShuffleXor(vlo, 2u));  vhi = max(vhi, subgroupShuffleXor(vhi, 2u));
+                vlo = min(vlo, subgroupShuffleXor(vlo, 1u));  vhi = max(vhi, subgroupShuffleXor(vhi, 1u));
+                float vsc = max((vhi - vlo) * (1.0 / 15.0), 1e-8);
+                uint v_ls = packHalf2x16(vec2(vlo, vsc));
+                if ((tid & 31u) == 0u) U32Buf(pc.a8 + slot_bytes + 128ul + uint64_t(g * 4u)).data[0] = v_ls;
+                vec2 vls = unpackHalf2x16(v_ls);
+                float vinv = (vls.y > 1e-8) ? (1.0 / vls.y) : 0.0;
+                int vq = clamp(int(round((vv - vls.x) * vinv)), 0, 15);
+                int vq_odd = subgroupShuffleXor(vq, 1u);
+                if ((tid & 1u) == 0u) U8Buf(pc.a8 + slot_bytes + uint64_t(tid >> 1u)).data[0] = uint8_t(uint(vq) | (uint(vq_odd) << 4u));
+            }
         }
         return;
     }
 
-    // mode == 1: QSA Indexer Q/K prep + 4-token block mean compression.
+    // mode == 1 (in-place) or mode == 2 (verify: uses LDS s_tail, logs raw K to a7, leaves tail_buf untouched!).
     // Only lanes 0..127 do work (2 Wave64 subgroups).
     F32Buf iqk = F32Buf(pc.a0);
     F32Buf qn_buf = F32Buf(pc.a1);
     F32Buf kn_buf = F32Buf(pc.a2);
     F32Buf iq_out = F32Buf(pc.a3);
     F32Buf tail_buf = F32Buf(pc.a4);
-    F16Buf ik_cache = F16Buf(pc.a5);
     int pos0 = I32Buf(pc.a6).data[0];
 
     float qnw = (tid < IDX_HDIM) ? (1.0 + qn_buf.data[tid]) : 0.0;
     float knw = (tid < IDX_HDIM) ? (1.0 + kn_buf.data[tid]) : 0.0;
+
+    if (pc.mode == 2u) {
+        if (tid < IDX_HDIM) {
+            for (uint s = 0u; s < 4u; ++s) s_tail[s][tid] = tail_buf.data[s * IDX_HDIM + tid];
+        }
+        barrier();
+    }
 
     for (uint b = 0u; b < pc.B; ++b) {
         uint pos = uint(pos0) + b;
@@ -159,19 +204,29 @@ void main() {
         // Indexer K -> append to 4-token tail; on pos % 4 == 3, mean-pool + norm + RoPE(blk*4)!
         uint sub = pos & 3u;
         if (tid < IDX_HDIM) {
-            tail_buf.data[sub * IDX_HDIM + tid] = iqk.data[base + IDX_Q_HEADS * IDX_HDIM + tid];
+            float raw_k = iqk.data[base + IDX_Q_HEADS * IDX_HDIM + tid];
+            if (pc.mode == 2u) {
+                s_tail[sub][tid] = raw_k;
+                if (pc.a7 != 0ul) F32Buf(pc.a7).data[b * IDX_HDIM + tid] = raw_k;
+            } else {
+                tail_buf.data[sub * IDX_HDIM + tid] = raw_k;
+            }
         }
         barrier();
 
         if (sub == 3u) {
             float km = 0.0;
             if (tid < IDX_HDIM) {
-                km = 0.25 * (
-                    tail_buf.data[0u * IDX_HDIM + tid] +
-                    tail_buf.data[1u * IDX_HDIM + tid] +
-                    tail_buf.data[2u * IDX_HDIM + tid] +
-                    tail_buf.data[3u * IDX_HDIM + tid]
-                );
+                if (pc.mode == 2u) {
+                    km = 0.25 * (s_tail[0][tid] + s_tail[1][tid] + s_tail[2][tid] + s_tail[3][tid]);
+                } else {
+                    km = 0.25 * (
+                        tail_buf.data[0u * IDX_HDIM + tid] +
+                        tail_buf.data[1u * IDX_HDIM + tid] +
+                        tail_buf.data[2u * IDX_HDIM + tid] +
+                        tail_buf.data[3u * IDX_HDIM + tid]
+                    );
+                }
             }
             float sq = subgroupAdd(km * km);
             if ((tid & 63u) == 0u) s_sg[sg] = sq;

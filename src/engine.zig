@@ -31,7 +31,7 @@ pub const GenerateStats = struct {
 };
 
 /// Zero-malloc O(1) n-gram prompt-lookup drafter (ported from squid5090).
-const PromptLookupIndex = struct {
+pub const PromptLookupIndex = struct {
     const hist_cap: usize = 8_192;
     const hist_mask: usize = hist_cap - 1;
     const table_cap: usize = 16_384;
@@ -46,7 +46,7 @@ const PromptLookupIndex = struct {
     table_pos1: [table_cap]u32 = @splat(0),
     table_gen: [table_cap]u16 = @splat(0),
 
-    fn reset(self: *PromptLookupIndex) void {
+    pub fn reset(self: *PromptLookupIndex) void {
         self.count = 0;
         self.gen +%= 1;
         if (self.gen == 0) {
@@ -67,7 +67,7 @@ const PromptLookupIndex = struct {
         return self.hist[abs_idx & hist_mask];
     }
 
-    fn push(self: *PromptLookupIndex, tok: i32) void {
+    pub fn push(self: *PromptLookupIndex, tok: i32) void {
         const idx = self.count;
         self.hist[idx & hist_mask] = tok;
         self.count = idx + 1;
@@ -86,7 +86,7 @@ const PromptLookupIndex = struct {
         }
     }
 
-    fn match(self: *const PromptLookupIndex, out_drafts: *[constants.mtp_draft_count_max]i32) bool {
+    pub fn match(self: *const PromptLookupIndex, out_drafts: *[constants.mtp_draft_count_max]i32) bool {
         const n = self.count;
         if (n < min_match_len + constants.mtp_draft_count_max + 1) return false;
         const h = hash4(self.at(n - 4), self.at(n - 3), self.at(n - 2), self.at(n - 1));

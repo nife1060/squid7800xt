@@ -3,7 +3,9 @@ const constants = @import("constants.zig");
 const engine_mod = @import("engine.zig");
 const model_arch = @import("model_arch.zig");
 const qwen4_constants = @import("qwen4_constants.zig");
+const qwen4_dflash = @import("qwen4_dflash.zig");
 const qwen4_engine = @import("qwen4_engine.zig");
+const qwen4_server = @import("qwen4_server.zig");
 const qwen4_tokenizer = @import("qwen4_tokenizer.zig");
 const qwen4_weights = @import("qwen4_weights.zig");
 const safetensors = @import("safetensors.zig");
@@ -240,7 +242,7 @@ pub fn main() void {
         return;
     }
 
-    if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "score")) {
+    if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "dflashcheck") or std.mem.eql(u8, subcmd, "score")) {
         const is_score = std.mem.eql(u8, subcmd, "score");
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
@@ -250,7 +252,7 @@ pub fn main() void {
         var runs: u32 = 3;
         var mtp: u32 = 7;
         var draft_vocab: u32 = 49152;
-        var spec_threshold: f32 = 0.80;
+        var spec_threshold: f32 = if (arch == .qwen4_moe) 0.35 else 0.80;
         var temperature: f32 = 0.0;
         var seed: u32 = 42;
         var debug_mtp: bool = false;
@@ -266,6 +268,7 @@ pub fn main() void {
         var score_out_path: []const u8 = "";
         var score_window: u32 = 1024;
         var score_top_k: u32 = 20;
+        var draft_model_dir: []const u8 = "";
 
         var ai: usize = 3;
         while (ai < args.count) : (ai += 1) {
@@ -334,13 +337,20 @@ pub fn main() void {
             } else if (std.mem.eql(u8, flag, "--effort") and ai + 1 < args.count) {
                 ai += 1;
                 effort = args.slices[ai];
+            } else if (std.mem.eql(u8, flag, "--draft-model") and ai + 1 < args.count) {
+                ai += 1;
+                draft_model_dir = args.slices[ai];
             }
         }
 
         if (arch == .qwen4_moe) {
-            if (!std.mem.eql(u8, subcmd, "generate") and !std.mem.eql(u8, subcmd, "bench")) {
-                tiger.print_stderr("[qwen4] Subcommand '{s}' not yet wired for Qwen4-MoE (use `generate`, `bench`, `load`, or `inspect`).\n", .{subcmd});
-                std.process.exit(2);
+            if (is_score) {
+                if (score_tokens_path.len == 0) {
+                    tiger.print_stderr("Usage: squid7800xt score <qwen4_dir> --tokens in.i32|text.txt [--out out.bin --window 1024 --topk 20]\n", .{});
+                    std.process.exit(2);
+                }
+                mtp = 0;
+                ctx_len = @max(ctx_len, score_window + 64);
             }
             var qtok: qwen4_tokenizer.Qwen4Tokenizer = .{};
             tiger.assert(qtok.load(model_dir));
@@ -350,16 +360,61 @@ pub fn main() void {
             ctx.init();
             defer ctx.deinit();
 
+            var draft_path_buf: [512]u8 = undefined;
+            const resolved_draft = if (mtp > 0 or std.mem.eql(u8, subcmd, "dflashcheck"))
+                qwen4_dflash.DFlash2.resolve_draft_path(model_dir, draft_model_dir, &draft_path_buf)
+            else
+                null;
+            const want_dflash = resolved_draft != null;
+
             var qw: qwen4_weights.Qwen4ModelWeights = .{};
             const vram_exp_override: ?u32 = if (expert_tier) |hi| (qwen4_constants.expert_count - @min(hi, qwen4_constants.expert_count)) else null;
-            const rt_reserve = qwen4_engine.Qwen4Engine.estimate_runtime_vram_bytes(ctx_len);
+            const rt_reserve = qwen4_engine.Qwen4Engine.estimate_runtime_vram_bytes(ctx_len, kv_format, want_dflash);
             tiger.assert(qw.load(&ctx, model_dir, vram_exp_override, rt_reserve));
             defer qw.deinit();
 
+            var dflash: qwen4_dflash.DFlash2 = .{};
+            var dflash_ptr: ?*qwen4_dflash.DFlash2 = null;
+            if (resolved_draft) |ddir| {
+                if (dflash.load(&ctx, ddir)) {
+                    dflash_ptr = &dflash;
+                }
+            }
+            defer dflash.deinit();
+
             var qeng: qwen4_engine.Qwen4Engine = .{};
-            qeng.init(&ctx, &qw, ctx_len);
+            qeng.init(&ctx, &qw, dflash_ptr, ctx_len, kv_format);
+            qeng.spec_threshold = spec_threshold;
             qeng.sample_params = .{ .temperature = temperature, .seed = seed };
+            qeng.debug_mtp = debug_mtp;
             defer qeng.deinit();
+
+            if (std.mem.eql(u8, subcmd, "serve")) {
+                qwen4_server.run(&qeng, &qtok, .{
+                    .host = host,
+                    .port = port,
+                    .model_name = model_name,
+                    .api_key = api_key,
+                    .default_effort = effort,
+                    .default_mtp = mtp,
+                    .default_temperature = temperature,
+                    .context_tokens_max = ctx_len,
+                });
+                return;
+            }
+            if (std.mem.eql(u8, subcmd, "longctx")) {
+                qeng.bench_longctx(&qtok);
+                return;
+            }
+            if (is_score) {
+                score_mod.run_qwen4(&qeng, &qtok, .{
+                    .tokens_path = score_tokens_path,
+                    .out_path = score_out_path,
+                    .window = score_window,
+                    .top_k = score_top_k,
+                });
+                return;
+            }
 
             var scratch = tokenizer_mod.TokenizerScratch.init();
             defer scratch.deinit();
@@ -375,18 +430,29 @@ pub fn main() void {
             for (prompt_ids[0..@min(n_prompt, 32)]) |id| tiger.print_stdout(" {d}", .{id});
             tiger.print_stdout("\n", .{});
 
+            if (std.mem.eql(u8, subcmd, "dflashcheck")) {
+                qeng.probe_dflash_taps(prompt_ids[0..n_prompt]);
+                return;
+            }
+            if (std.mem.eql(u8, subcmd, "profile")) {
+                qeng.profile_stages(prompt_ids[0..n_prompt]);
+                return;
+            }
+
             const out_buf = tiger.alloc_host_zeroed(i32, @max(max_tokens, 64));
             defer tiger.free_host_slice(i32, out_buf);
 
             if (std.mem.eql(u8, subcmd, "generate")) {
                 tiger.print_stdout("\n--- Output ---\n", .{});
-                const st = qeng.generate(prompt_ids[0..n_prompt], max_tokens, out_buf, qwen4_stream_print_cb, @ptrCast(&qtok));
+                const st = qeng.generate(prompt_ids[0..n_prompt], max_tokens, mtp, out_buf, qwen4_stream_print_cb, @ptrCast(&qtok));
                 const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
                 const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
                 const total_e = qw.experts.total_hits + qw.experts.total_misses;
                 const hit_pct: f64 = if (total_e > 0) (100.0 * @as(f64, @floatFromInt(qw.experts.total_hits)) / @as(f64, @floatFromInt(total_e))) else 100.0;
+                const acc_pct: f64 = if (st.total_drafts > 0) (100.0 * @as(f64, @floatFromInt(st.total_accepted)) / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
+                const al: f64 = if (st.spec_steps > 0) (dec_toks / @as(f64, @floatFromInt(st.spec_steps))) else 1.0;
                 tiger.print_stdout(
-                    "\n--- Stats ---\n[qwen4 gen] prompt={d} gen={d} prefill={d:.2}ms ({d:.1} tok/s) decode={d:.2}ms speed={d:.2} tok/s | LRU VRAM hit={d:.1}% (promos={d})\n",
+                    "\n--- Stats ---\n[qwen4 gen] prompt={d} gen={d} prefill={d:.2}ms ({d:.1} tok/s) decode={d:.2}ms speed={d:.2} tok/s | dflash2 AL={d:.2} acc={d:.1}% lookup={d}/{d} | LRU hit={d:.1}% (promos={d})\n",
                     .{
                         st.prompt_tokens,
                         st.generated_tokens,
@@ -394,6 +460,10 @@ pub fn main() void {
                         @as(f64, @floatFromInt(st.prompt_tokens)) * 1000.0 / @max(st.prefill_ms, 0.01),
                         st.decode_ms,
                         tps,
+                        al,
+                        acc_pct,
+                        st.lookup_steps,
+                        st.spec_steps,
                         hit_pct,
                         qw.experts.total_promotions,
                     },
@@ -402,7 +472,7 @@ pub fn main() void {
             }
 
             // bench: 1 warmup + N runs median (shows warm LRU expert cache hit rate!)
-            _ = qeng.generate(prompt_ids[0..n_prompt], @min(64, max_tokens), out_buf, null, null);
+            _ = qeng.generate(prompt_ids[0..n_prompt], @min(64, max_tokens), mtp, out_buf, null, null);
             var speeds: [64]f64 = undefined;
             const n_runs: usize = @min(@max(runs, 1), 64);
             var r: usize = 0;
@@ -410,14 +480,16 @@ pub fn main() void {
                 qw.experts.total_hits = 0;
                 qw.experts.total_misses = 0;
                 qw.experts.total_promotions = 0;
-                const st = qeng.generate(prompt_ids[0..n_prompt], max_tokens, out_buf, null, null);
+                const st = qeng.generate(prompt_ids[0..n_prompt], max_tokens, mtp, out_buf, null, null);
                 const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
                 const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
                 const total_e = qw.experts.total_hits + qw.experts.total_misses;
                 const hit_pct: f64 = if (total_e > 0) (100.0 * @as(f64, @floatFromInt(qw.experts.total_hits)) / @as(f64, @floatFromInt(total_e))) else 100.0;
+                const acc_pct: f64 = if (st.total_drafts > 0) (100.0 * @as(f64, @floatFromInt(st.total_accepted)) / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
+                const al: f64 = if (st.spec_steps > 0) (dec_toks / @as(f64, @floatFromInt(st.spec_steps))) else 1.0;
                 speeds[r] = tps;
-                tiger.print_stdout("  run {d}: gen={d} prefill={d:.2}ms decode={d:.2}ms -> {d:.2} tok/s | LRU VRAM hit={d:.1}% (promos={d})\n", .{
-                    r + 1, st.generated_tokens, st.prefill_ms, st.decode_ms, tps, hit_pct, qw.experts.total_promotions,
+                tiger.print_stdout("  run {d}: gen={d} prefill={d:.2}ms decode={d:.2}ms -> {d:.2} tok/s | AL={d:.2} acc={d:.1}% lookup={d}/{d} | LRU hit={d:.1}% (promos={d})\n", .{
+                    r + 1, st.generated_tokens, st.prefill_ms, st.decode_ms, tps, al, acc_pct, st.lookup_steps, st.spec_steps, hit_pct, qw.experts.total_promotions,
                 });
             }
             var ii: usize = 1;
@@ -427,7 +499,7 @@ pub fn main() void {
                 while (jj > 0 and speeds[jj - 1] > k) : (jj -= 1) speeds[jj] = speeds[jj - 1];
                 speeds[jj] = k;
             }
-            tiger.print_stdout("[qwen4 bench] MEDIAN decode: {d:.2} tok/s\n", .{speeds[n_runs / 2]});
+            tiger.print_stdout("[qwen4 bench] MEDIAN decode (mtp={d}): {d:.2} tok/s\n", .{ mtp, speeds[n_runs / 2] });
             return;
         }
 

@@ -1,0 +1,302 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Qwen4-35B-A3B Batched B=64 MoE Prefill Shader (3 modes, Wave64, indirect LRU table):
+// Reads every active routed expert matrix AT MOST ONCE across all 64 tokens!
+// ExpertTable64 layout in groups_addr (197,632 bytes total):
+//   [0..255]:            u32 exp_count[256]
+//   [256..16639]:        u32 exp_tok[256 * 64]
+//   [16640..33023]:      u32 exp_slot[256 * 64]
+//   [33024..49407]:      f32 exp_rw[256 * 64]
+//
+// mode == 0: route_b64   (Grid=(1,1,1), Local=256)   -> 256-expert softmax top-8 + ExpertTable64 + LRU log
+// mode == 1: moe_up_b64  (Grid=(240,1,1), Local=256) -> persistent SwiGLU over active experts x 64 tiles (4 toks/pass)
+// mode == 2: moe_down_b64(Grid=(128,1,1), Local=256) -> zero-atomic LDS s_out[64][16] reduction across active experts
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a0; // mode0: logits[64,256] | mode1/2: w_table[256] U64
+    uint64_t a1; // mode0: out_ids[64,8]  | mode1/2: s_table[256] U64
+    uint64_t a2; // mode0: groups_addr    | mode1/2: exp_sc_addr ([256,2] or [256] F32)
+    uint64_t a3; // mode1: x_h[64,2048]   | mode2: act_h[64,8,512]
+    uint64_t a4; // mode1/2: groups_addr
+    uint64_t a5; // mode1: out_act_h      | mode2: out_down[64,2048]
+    uint mode;
+    uint pad;
+} pc;
+
+const uint B64 = 64u;
+const uint Q4_EXPERTS = 256u;
+const uint Q4_TOPK = 8u;
+const uint Q4_HIDDEN = 2048u;
+const uint Q4_INTER = 512u;
+
+const uint OFF_COUNT = 0u;
+const uint OFF_TOK   = Q4_EXPERTS;
+const uint OFF_SLOT  = Q4_EXPERTS + Q4_EXPERTS * B64;
+const uint OFF_RW    = Q4_EXPERTS + 2u * Q4_EXPERTS * B64;
+
+shared f16vec2 s_e2m1x2[256];
+shared float s_e4m3[256];
+shared float s_out[64][16]; // 4096 B for moe_down_b64
+shared float s_sg_val[4];
+shared float s_win_p;
+
+float dot16_h2(
+    f16vec2 wh0, f16vec2 wh1, f16vec2 wh2, f16vec2 wh3,
+    f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
+    F16Vec2Buf x_buf, uint xo
+) {
+    f16vec2 p0 = wh0 * x_buf.data[xo + 0u];
+    f16vec2 p1 = wh1 * x_buf.data[xo + 1u];
+    p0 = fma(wh2, x_buf.data[xo + 2u], p0);
+    p1 = fma(wh3, x_buf.data[xo + 3u], p1);
+    p0 = fma(wh4, x_buf.data[xo + 4u], p0);
+    p1 = fma(wh5, x_buf.data[xo + 5u], p1);
+    p0 = fma(wh6, x_buf.data[xo + 6u], p0);
+    p1 = fma(wh7, x_buf.data[xo + 7u], p1);
+    f16vec2 s2 = p0 + p1;
+    return float(s2.x) + float(s2.y);
+}
+
+void swiglu_store64(F16Buf out_act, uint b, uint k_slot, uint tile, uint row_in_wg, uint lane16, float v, float es) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    float scaled = v * es;
+    float up = subgroupShuffleXor(scaled, 16u);
+    if (lane16 == 0u && (row_in_wg & 1u) == 0u) {
+        uint p = row_in_wg >> 1u;
+        float act = (scaled * fast_sigmoid(scaled)) * up;
+        out_act.data[(b * Q4_TOPK + k_slot) * Q4_INTER + tile * 8u + p] = float16_t(act);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // route_b64: 256 threads own experts 0..255 (4 Wave64 subgroups).
+        U32Buf g_u32 = U32Buf(pc.a2);
+        F32Buf g_f32 = F32Buf(pc.a2);
+        I32Buf ids_out = I32Buf(pc.a1);
+        uint sg = tid >> 6u;
+        uint my_cnt = 0u;
+
+        for (uint b = 0u; b < B64; ++b) {
+            F32Buf lg_buf = F32Buf(pc.a0 + uint64_t(b * Q4_EXPERTS) * 4ul);
+            float z = lg_buf.data[tid];
+
+            float sm = subgroupMax(z);
+            if (subgroupElect()) s_sg_val[sg] = sm;
+            barrier();
+            float gmax = max(max(s_sg_val[0], s_sg_val[1]), max(s_sg_val[2], s_sg_val[3]));
+            float ex = exp(z - gmax);
+            float ss = subgroupAdd(ex);
+            if (subgroupElect()) s_sg_val[sg] = ss;
+            barrier();
+            float gsum = (s_sg_val[0] + s_sg_val[1]) + (s_sg_val[2] + s_sg_val[3]);
+            float prob = ex / gsum;
+
+            bool alive = true;
+            float chosen_sum = 0.0;
+            bool picked = false;
+            uint my_slot = 0u;
+
+            for (uint k = 0u; k < Q4_TOPK; ++k) {
+                float cur = alive ? prob : -1e30;
+                float km = subgroupMax(cur);
+                if (subgroupElect()) s_sg_val[sg] = km;
+                barrier();
+
+                float best = s_sg_val[0];
+                uint win_sg = 0u;
+                if (s_sg_val[1] > best) { best = s_sg_val[1]; win_sg = 1u; }
+                if (s_sg_val[2] > best) { best = s_sg_val[2]; win_sg = 2u; }
+                if (s_sg_val[3] > best) { best = s_sg_val[3]; win_sg = 3u; }
+
+                uvec4 bal = subgroupBallot(alive && (prob == best));
+                if (sg == win_sg) {
+                    uint win_lane = subgroupBallotFindLSB(bal);
+                    if ((tid & 63u) == win_lane) {
+                        s_win_p = prob;
+                        alive = false;
+                        picked = true;
+                        my_slot = k;
+                        if (pc.a1 != 0ul) ids_out.data[b * Q4_TOPK + k] = int(tid);
+                    }
+                }
+                barrier();
+                chosen_sum += s_win_p;
+                barrier();
+            }
+
+            if (picked) {
+                float inv = 1.0 / (chosen_sum + 1e-20);
+                uint idx = tid * B64 + my_cnt;
+                g_u32.data[OFF_TOK + idx] = b;
+                g_u32.data[OFF_SLOT + idx] = my_slot;
+                g_f32.data[OFF_RW + idx] = prob * inv;
+                my_cnt += 1u;
+            }
+        }
+        g_u32.data[OFF_COUNT + tid] = my_cnt;
+        return;
+    }
+
+    s_e2m1x2[tid] = f16vec2(E2M1_LUT[tid & 0xFu], E2M1_LUT[(tid >> 4u) & 0xFu]);
+    s_e4m3[tid] = decode_e4m3(tid);
+
+    uint row_in_wg = tid >> 4u;
+    uint lane16 = tid & 15u;
+
+    if (pc.mode == 1u) {
+        barrier();
+        U64Buf w_tab = U64Buf(pc.a0);
+        U64Buf s_tab = U64Buf(pc.a1);
+        F32Buf exp_sc = F32Buf(pc.a2);
+        F16Vec2Buf x_buf = F16Vec2Buf(pc.a3);
+        U32Buf g_u32 = U32Buf(pc.a4);
+        F16Buf out_act = F16Buf(pc.a5);
+
+        const uint N_TILES = Q4_INTER >> 3u;   // 64
+        const uint N_BLK16 = Q4_HIDDEN >> 4u;  // 128
+        const uint cols_h2 = Q4_HIDDEN >> 1u;  // 1024
+
+        const uint total_tasks = Q4_EXPERTS * N_TILES;
+        for (uint task = gl_WorkGroupID.x; task < total_tasks; task += gl_NumWorkGroups.x) {
+            uint e = task / N_TILES;
+            uint cnt = g_u32.data[OFF_COUNT + e];
+            if (cnt == 0u) continue;
+            uint tile = task - e * N_TILES;
+            uint row = tile * 16u + row_in_wg;
+
+            Uvec2Buf w_buf = Uvec2Buf(w_tab.data[e] + uint64_t(row) * uint64_t(N_BLK16) * 8ul);
+            U8Buf s_buf = U8Buf(s_tab.data[e] + uint64_t(row) * uint64_t(N_BLK16));
+            float es = exp_sc.data[2u * e + (row_in_wg & 1u)];
+
+            for (uint t0 = 0u; t0 < cnt; t0 += 4u) {
+                uint n4 = min(4u, cnt - t0);
+                uint b0 = g_u32.data[OFF_TOK + e * B64 + t0 + 0u];
+                uint b1 = (n4 >= 2u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 1u] : 0u;
+                uint b2 = (n4 >= 3u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 2u] : 0u;
+                uint b3 = (n4 >= 4u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 3u] : 0u;
+
+                float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                for (uint iter = 0u; iter < 8u; ++iter) {
+                    uint blk = lane16 + iter * 16u;
+                    uvec2 w8 = w_buf.data[blk];
+                    float sc = s_e4m3[uint(s_buf.data[blk])];
+
+                    f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
+                    f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
+                    f16vec2 wh2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu];
+                    f16vec2 wh3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu];
+                    f16vec2 wh4 = s_e2m1x2[w8.y & 0xFFu];
+                    f16vec2 wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
+                    f16vec2 wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
+                    f16vec2 wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+
+                    uint xb = blk * 8u;
+                    a0 = fma(dot16_h2(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, b0 * cols_h2 + xb), sc, a0);
+                    if (n4 >= 2u) a1 = fma(dot16_h2(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, b1 * cols_h2 + xb), sc, a1);
+                    if (n4 >= 3u) a2 = fma(dot16_h2(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, b2 * cols_h2 + xb), sc, a2);
+                    if (n4 >= 4u) a3 = fma(dot16_h2(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, b3 * cols_h2 + xb), sc, a3);
+                }
+
+                swiglu_store64(out_act, b0, g_u32.data[OFF_SLOT + e * B64 + t0 + 0u], tile, row_in_wg, lane16, a0, es);
+                if (n4 >= 2u) swiglu_store64(out_act, b1, g_u32.data[OFF_SLOT + e * B64 + t0 + 1u], tile, row_in_wg, lane16, a1, es);
+                if (n4 >= 3u) swiglu_store64(out_act, b2, g_u32.data[OFF_SLOT + e * B64 + t0 + 2u], tile, row_in_wg, lane16, a2, es);
+                if (n4 >= 4u) swiglu_store64(out_act, b3, g_u32.data[OFF_SLOT + e * B64 + t0 + 3u], tile, row_in_wg, lane16, a3, es);
+            }
+        }
+        return;
+    }
+
+    // mode == 2: moe_down_b64 (Grid = (128, 1, 1), zero-atomic LDS s_out[64][16])
+    for (uint i = tid; i < 64u * 16u; i += 256u) {
+        s_out[i >> 4u][i & 15u] = 0.0;
+    }
+    barrier();
+
+    uint row = gl_WorkGroupID.x * 16u + row_in_wg;
+    if (row >= Q4_HIDDEN) return;
+
+    U64Buf w_tab = U64Buf(pc.a0);
+    U64Buf s_tab = U64Buf(pc.a1);
+    F32Buf exp_sc = F32Buf(pc.a2);
+    F16Vec2Buf act_buf = F16Vec2Buf(pc.a3);
+    U32Buf g_u32 = U32Buf(pc.a4);
+    F32Buf g_f32 = F32Buf(pc.a4);
+
+    const uint N_BLK16 = Q4_INTER >> 4u; // 32
+    const uint K_H2 = Q4_INTER >> 1u;    // 256
+
+    for (uint e = 0u; e < Q4_EXPERTS; ++e) {
+        uint cnt = g_u32.data[OFF_COUNT + e];
+        if (cnt == 0u) continue;
+        float es = exp_sc.data[e];
+        Uvec2Buf w_buf = Uvec2Buf(w_tab.data[e] + uint64_t(row) * uint64_t(N_BLK16) * 8ul);
+        U8Buf s_buf = U8Buf(s_tab.data[e] + uint64_t(row) * uint64_t(N_BLK16));
+
+        for (uint t0 = 0u; t0 < cnt; t0 += 4u) {
+            uint n4 = min(4u, cnt - t0);
+            uint b0 = g_u32.data[OFF_TOK + e * B64 + t0 + 0u];
+            uint b1 = (n4 >= 2u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 1u] : 0u;
+            uint b2 = (n4 >= 3u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 2u] : 0u;
+            uint b3 = (n4 >= 4u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 3u] : 0u;
+
+            uint s0 = (b0 * Q4_TOPK + g_u32.data[OFF_SLOT + e * B64 + t0 + 0u]) * K_H2;
+            uint s1 = (n4 >= 2u) ? (b1 * Q4_TOPK + g_u32.data[OFF_SLOT + e * B64 + t0 + 1u]) * K_H2 : 0u;
+            uint s2 = (n4 >= 3u) ? (b2 * Q4_TOPK + g_u32.data[OFF_SLOT + e * B64 + t0 + 2u]) * K_H2 : 0u;
+            uint s3 = (n4 >= 4u) ? (b3 * Q4_TOPK + g_u32.data[OFF_SLOT + e * B64 + t0 + 3u]) * K_H2 : 0u;
+
+            float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+            for (uint blk = lane16; blk < N_BLK16; blk += 16u) {
+                uvec2 w8 = w_buf.data[blk];
+                float sc = s_e4m3[uint(s_buf.data[blk])];
+
+                f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
+                f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
+                f16vec2 wh2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu];
+                f16vec2 wh3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu];
+                f16vec2 wh4 = s_e2m1x2[w8.y & 0xFFu];
+                f16vec2 wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
+                f16vec2 wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
+                f16vec2 wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+
+                uint xb = blk * 8u;
+                a0 = fma(dot16_h2(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s0 + xb), sc, a0);
+                if (n4 >= 2u) a1 = fma(dot16_h2(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s1 + xb), sc, a1);
+                if (n4 >= 3u) a2 = fma(dot16_h2(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s2 + xb), sc, a2);
+                if (n4 >= 4u) a3 = fma(dot16_h2(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s3 + xb), sc, a3);
+            }
+
+            a0 += subgroupShuffleXor(a0, 8u); a0 += subgroupShuffleXor(a0, 4u); a0 += subgroupShuffleXor(a0, 2u); a0 += subgroupShuffleXor(a0, 1u);
+            if (lane16 == 0u) s_out[b0][row_in_wg] += a0 * es * g_f32.data[OFF_RW + e * B64 + t0 + 0u];
+            if (n4 >= 2u) {
+                a1 += subgroupShuffleXor(a1, 8u); a1 += subgroupShuffleXor(a1, 4u); a1 += subgroupShuffleXor(a1, 2u); a1 += subgroupShuffleXor(a1, 1u);
+                if (lane16 == 0u) s_out[b1][row_in_wg] += a1 * es * g_f32.data[OFF_RW + e * B64 + t0 + 1u];
+            }
+            if (n4 >= 3u) {
+                a2 += subgroupShuffleXor(a2, 8u); a2 += subgroupShuffleXor(a2, 4u); a2 += subgroupShuffleXor(a2, 2u); a2 += subgroupShuffleXor(a2, 1u);
+                if (lane16 == 0u) s_out[b2][row_in_wg] += a2 * es * g_f32.data[OFF_RW + e * B64 + t0 + 2u];
+            }
+            if (n4 >= 4u) {
+                a3 += subgroupShuffleXor(a3, 8u); a3 += subgroupShuffleXor(a3, 4u); a3 += subgroupShuffleXor(a3, 2u); a3 += subgroupShuffleXor(a3, 1u);
+                if (lane16 == 0u) s_out[b3][row_in_wg] += a3 * es * g_f32.data[OFF_RW + e * B64 + t0 + 3u];
+            }
+        }
+    }
+    barrier();
+
+    F32Buf out_d = F32Buf(pc.a5);
+    for (uint i = tid; i < 64u * 16u; i += 256u) {
+        uint b = i >> 4u;
+        uint r = i & 15u;
+        out_d.data[b * Q4_HIDDEN + gl_WorkGroupID.x * 16u + r] = s_out[b][r];
+    }
+}

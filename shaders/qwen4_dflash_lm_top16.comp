@@ -1,0 +1,242 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// DFlash2 Top-16 Unary LM Head over Target's Per-Row FP8 E4M3 LM Head (V=248,320, HIDDEN=2048)!
+// Scans the 508 MB FP8 LM head ONCE for all 7 draft slots (b = 1..7) simultaneously (~1.1 ms on RX 7800 XT).
+//
+// stage == 0: Grid=(512, 1, 1), Local=256 (4 Wave64 subgroups).
+//             16 rows/WG-step, 16 lanes/row (each lane handles 128 dims = 32 u32 FP8 loads).
+//             Wait: for exact Top-16 across ~485 vocab rows/WG, each WG tracks top-16 per slot b=0..6
+//             using a tiny 256-slot LDS array (each thread keeps its best? Even simpler: each of the 16
+//             row-groups processes 1 row at a time and inserts into a per-WG top-16 heap? No, 16 rows in parallel!).
+//             Better: 16 rows/iter x 31 iters = 496 rows per WG. Every row's 7 logits are written into
+//             LDS s_logits[b][row_in_wg] (7 * 512? No: 16 rows at a time -> merge 16 new rows with 16 best = 32!).
+//             YES! Each thread t=0..15 holds current top-16, threads 16..31 hold the 16 new rows ->
+//             wait: across 7 slots, we only need 7 * 16 = 112 floats in LDS per WG!
+//             For each batch of 16 rows, store the 16 new logits into s_new[7][16] (448 B), then 7 subgroups?
+//             Even simpler & ZERO divergence: 16 threads per row reduce dot product -> store s_new[b][row_in_wg],
+//             then for each b=0..6, 32 lanes (lanes 0..15 = current top16, lanes 16..31 = 16 new rows) run
+//             bitonic sort / 16-way max select? Wait: 16 iterations of max over 32 lanes is just 16*5 = 80
+//             subgroupShuffleXor ops, ZERO barriers, 100% registers!
+//             Actually: 7 slots can be split across 4 Wave64 subgroups (each Wave64 owns 2 slots in its two
+//             32-lane halves -> ALL 7 slots update their top-16 in PARALLEL in ONE pass!).
+//             Let's check that: 4 Wave64 = 8 half-waves of 32 lanes! Half-waves 0..6 own slots b = 0..6!
+//             In each half-wave (32 lanes): lanes 0..15 hold current top-16 (val, idx), lanes 16..31 load
+//             the 16 newly computed row logits (s_new[b][0..15])! Then a 5-stage bitonic merge (15 compare-swaps
+//             via subgroupShuffleXor!) puts the exact new Top-16 into lanes 0..15 in ~30 cycles!
+//
+// stage == 1: Grid=(7, 1, 1), Local=256.
+//             Reduces 512 * 16 = 8,192 candidates for slot b into exact global Top-16 (sorted descending!)
+//             -> out_ids[7, 16] I32 + out_vals[7, 16] F32!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;        // [V, 2048] FP8 E4M3 (U8)
+    uint64_t s_addr;        // [V] F32 row scales
+    uint64_t x_h_addr;      // [8, 2048] F16 (reads rows 1..7!)
+    uint64_t blk_val_addr;  // [7, 512, 16] F32
+    uint64_t blk_idx_addr;  // [7, 512, 16] I32
+    uint64_t out_val_addr;  // [7, 16] F32
+    uint64_t out_idx_addr;  // [7, 16] I32
+    uint V;
+    uint stage;
+} pc;
+
+const uint Q4_HIDDEN = 2048u;
+const uint N_SLOTS = 7u;
+const uint TOPK = 16u;
+
+shared float s_e4m3[256];
+shared f16vec2 s_x[N_SLOTS][Q4_HIDDEN >> 1u]; // 7 * 1024 * 4 = 28 KiB (fits cleanly in 64 KiB LDS!)
+shared float s_new_val[N_SLOTS][16];
+shared int s_new_idx[N_SLOTS][16];
+
+// Stage 1 reduction scratch
+shared float s_sg_v[4];
+shared int s_sg_i[4];
+shared float s_best_v;
+shared int s_best_i;
+
+void compare_swap_32(inout float val, inout int idx, uint mask, bool dir) {
+    float ov = subgroupShuffleXor(val, mask);
+    int oi = subgroupShuffleXor(idx, mask);
+    bool take_other = dir ? (ov > val || (ov == val && oi < idx)) : (ov < val || (ov == val && oi > idx));
+    if (take_other) {
+        val = ov;
+        idx = oi;
+    }
+}
+
+void bitonic_sort_32_desc(inout float v, inout int idx, uint lane32) {
+    // Full 32-element bitonic sort in descending order inside a 32-lane half-wave (15 shuffles, ZERO barriers!).
+    for (uint k = 2u; k <= 32u; k <<= 1u) {
+        bool asc_half = ((lane32 & k) != 0u);
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            bool is_hi = ((lane32 & j) != 0u);
+            // We want descending order in [0..31]: lane with smaller index gets larger value when !asc_half.
+            bool want_larger = (asc_half == is_hi);
+            compare_swap_32(v, idx, j, want_larger);
+        }
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint sg = tid >> 6u;               // 0..3
+
+    if (pc.stage == 0u) {
+        // pack_bf16_nvfp4 mode 2 stores per-row scale pre-multiplied by 64.0, so LUT scales by 1/64
+        // to stay in [-7, +7] with zero FP16 overflow AND exact 1.0x logit scale for CandidateSelector!
+        s_e4m3[tid] = decode_e4m3(tid) * (1.0 / 64.0);
+        // Load x_h rows 1..7 into LDS once (7 * 2048 F16 = 28 KiB)!
+        F16Vec2Buf x_buf = F16Vec2Buf(pc.x_h_addr);
+        const uint cols_h2 = Q4_HIDDEN >> 1u; // 1024
+        for (uint s = 0u; s < N_SLOTS; ++s) {
+            uint src_off = (s + 1u) * cols_h2;
+            for (uint c = tid; c < cols_h2; c += 256u) {
+                s_x[s][c] = x_buf.data[src_off + c];
+            }
+        }
+        barrier();
+
+        uint row_in_wg = tid >> 4u; // 0..15
+        uint lane16 = tid & 15u;    // 0..15
+        uint half_id = tid >> 5u;   // 0..7 (half_id 0..6 owns top-16 state for slot b = 0..6!)
+        uint lane32 = tid & 31u;    // 0..31
+
+        float top_v = -1e30;
+        int top_i = 2147483647;
+
+        F32Buf sc_buf = F32Buf(pc.s_addr);
+        uint row_step = gl_NumWorkGroups.x * 16u;
+
+        for (uint r0 = gl_WorkGroupID.x * 16u; r0 < pc.V; r0 += row_step) {
+            uint row = r0 + row_in_wg;
+            float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0;
+
+            if (row < pc.V) {
+                U32Buf w_row = U32Buf(pc.w_addr + uint64_t(row) * uint64_t(Q4_HIDDEN));
+                // 2048 bytes / 4 = 512 u32s -> 16 lanes x 32 u32s each!
+                for (uint iter = 0u; iter < 32u; ++iter) {
+                    uint u = lane16 + iter * 16u;
+                    uint w4 = w_row.data[u];
+                    f16vec2 w01 = f16vec2(float16_t(s_e4m3[w4 & 0xFFu]), float16_t(s_e4m3[(w4 >> 8u) & 0xFFu]));
+                    f16vec2 w23 = f16vec2(float16_t(s_e4m3[(w4 >> 16u) & 0xFFu]), float16_t(s_e4m3[(w4 >> 24u) & 0xFFu]));
+                    uint c2 = u * 2u;
+
+                    f16vec2 p0 = w01 * s_x[0][c2] + w23 * s_x[0][c2 + 1u]; a0 += float(p0.x) + float(p0.y);
+                    f16vec2 p1 = w01 * s_x[1][c2] + w23 * s_x[1][c2 + 1u]; a1 += float(p1.x) + float(p1.y);
+                    f16vec2 p2 = w01 * s_x[2][c2] + w23 * s_x[2][c2 + 1u]; a2 += float(p2.x) + float(p2.y);
+                    f16vec2 p3 = w01 * s_x[3][c2] + w23 * s_x[3][c2 + 1u]; a3 += float(p3.x) + float(p3.y);
+                    f16vec2 p4 = w01 * s_x[4][c2] + w23 * s_x[4][c2 + 1u]; a4 += float(p4.x) + float(p4.y);
+                    f16vec2 p5 = w01 * s_x[5][c2] + w23 * s_x[5][c2 + 1u]; a5 += float(p5.x) + float(p5.y);
+                    f16vec2 p6 = w01 * s_x[6][c2] + w23 * s_x[6][c2 + 1u]; a6 += float(p6.x) + float(p6.y);
+                }
+            }
+
+            // Reduce each of the 7 dot products across 16 lanes
+            a0 += subgroupShuffleXor(a0, 8u); a0 += subgroupShuffleXor(a0, 4u); a0 += subgroupShuffleXor(a0, 2u); a0 += subgroupShuffleXor(a0, 1u);
+            a1 += subgroupShuffleXor(a1, 8u); a1 += subgroupShuffleXor(a1, 4u); a1 += subgroupShuffleXor(a1, 2u); a1 += subgroupShuffleXor(a1, 1u);
+            a2 += subgroupShuffleXor(a2, 8u); a2 += subgroupShuffleXor(a2, 4u); a2 += subgroupShuffleXor(a2, 2u); a2 += subgroupShuffleXor(a2, 1u);
+            a3 += subgroupShuffleXor(a3, 8u); a3 += subgroupShuffleXor(a3, 4u); a3 += subgroupShuffleXor(a3, 2u); a3 += subgroupShuffleXor(a3, 1u);
+            a4 += subgroupShuffleXor(a4, 8u); a4 += subgroupShuffleXor(a4, 4u); a4 += subgroupShuffleXor(a4, 2u); a4 += subgroupShuffleXor(a4, 1u);
+            a5 += subgroupShuffleXor(a5, 8u); a5 += subgroupShuffleXor(a5, 4u); a5 += subgroupShuffleXor(a5, 2u); a5 += subgroupShuffleXor(a5, 1u);
+            a6 += subgroupShuffleXor(a6, 8u); a6 += subgroupShuffleXor(a6, 4u); a6 += subgroupShuffleXor(a6, 2u); a6 += subgroupShuffleXor(a6, 1u);
+
+            if (lane16 == 0u) {
+                float rsc = (row < pc.V) ? sc_buf.data[row] : 0.0;
+                int ridx = (row < pc.V) ? int(row) : 2147483647;
+                s_new_val[0][row_in_wg] = (row < pc.V) ? (a0 * rsc) : -1e30; s_new_idx[0][row_in_wg] = ridx;
+                s_new_val[1][row_in_wg] = (row < pc.V) ? (a1 * rsc) : -1e30; s_new_idx[1][row_in_wg] = ridx;
+                s_new_val[2][row_in_wg] = (row < pc.V) ? (a2 * rsc) : -1e30; s_new_idx[2][row_in_wg] = ridx;
+                s_new_val[3][row_in_wg] = (row < pc.V) ? (a3 * rsc) : -1e30; s_new_idx[3][row_in_wg] = ridx;
+                s_new_val[4][row_in_wg] = (row < pc.V) ? (a4 * rsc) : -1e30; s_new_idx[4][row_in_wg] = ridx;
+                s_new_val[5][row_in_wg] = (row < pc.V) ? (a5 * rsc) : -1e30; s_new_idx[5][row_in_wg] = ridx;
+                s_new_val[6][row_in_wg] = (row < pc.V) ? (a6 * rsc) : -1e30; s_new_idx[6][row_in_wg] = ridx;
+            }
+            barrier();
+
+            // Merge 16 new rows into each slot's running Top-16 via 32-lane bitonic sort (all 7 slots in parallel!)
+            if (half_id < N_SLOTS) {
+                if (lane32 >= 16u) {
+                    top_v = s_new_val[half_id][lane32 - 16u];
+                    top_i = s_new_idx[half_id][lane32 - 16u];
+                }
+                bitonic_sort_32_desc(top_v, top_i, lane32);
+            }
+            barrier();
+        }
+
+        // Write each slot's WG Top-16 to blk_val / blk_idx
+        if (half_id < N_SLOTS && lane32 < TOPK) {
+            uint out_off = (half_id * gl_NumWorkGroups.x + gl_WorkGroupID.x) * TOPK + lane32;
+            F32Buf(pc.blk_val_addr).data[out_off] = top_v;
+            I32Buf(pc.blk_idx_addr).data[out_off] = top_i;
+        }
+        return;
+    }
+
+    // stage == 1: Reduce 512 * 16 = 8,192 candidates per slot into exact sorted Top-16!
+    // Grid: (7, 1, 1), Local: 256 threads.
+    uint slot = gl_WorkGroupID.x;
+    if (slot >= N_SLOTS) return;
+    const uint N_CANDS = 512u * TOPK; // 8192
+    uint base = slot * N_CANDS;
+    F32Buf bv = F32Buf(pc.blk_val_addr);
+    I32Buf bi = I32Buf(pc.blk_idx_addr);
+
+    for (uint k = 0u; k < TOPK; ++k) {
+        float lmax = -1e30;
+        int lidx = 2147483647;
+        uint lpos = 0u;
+        for (uint p = tid; p < N_CANDS; p += 256u) {
+            float v = bv.data[base + p];
+            int id = bi.data[base + p];
+            if (v > lmax || (v == lmax && id < lidx)) {
+                lmax = v;
+                lidx = id;
+                lpos = p;
+            }
+        }
+        // Wave64 subgroup reduce
+        for (uint off = 32u; off > 0u; off >>= 1u) {
+            float ov = subgroupShuffleXor(lmax, off);
+            int oi = subgroupShuffleXor(lidx, off);
+            uint op = subgroupShuffleXor(lpos, off);
+            if (ov > lmax || (ov == lmax && oi < lidx)) {
+                lmax = ov;
+                lidx = oi;
+                lpos = op;
+            }
+        }
+        if ((tid & 63u) == 0u) {
+            s_sg_v[sg] = lmax;
+            s_sg_i[sg] = lidx;
+        }
+        barrier();
+
+        uint win_sg = 0u;
+        float best_v = s_sg_v[0];
+        int best_i = s_sg_i[0];
+        for (uint s = 1u; s < 4u; ++s) {
+            if (s_sg_v[s] > best_v || (s_sg_v[s] == best_v && s_sg_i[s] < best_i)) {
+                best_v = s_sg_v[s];
+                best_i = s_sg_i[s];
+                win_sg = s;
+            }
+        }
+        if (tid == win_sg * 64u) {
+            s_best_v = lmax;
+            s_best_i = lidx;
+            bv.data[base + lpos] = -1e30;
+        }
+        barrier();
+        if (tid == 0u) {
+            F32Buf(pc.out_val_addr).data[slot * TOPK + k] = s_best_v;
+            I32Buf(pc.out_idx_addr).data[slot * TOPK + k] = s_best_i;
+        }
+        barrier();
+    }
+}

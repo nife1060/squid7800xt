@@ -1,0 +1,335 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Qwen4-35B-A3B DFlash2 Block-Diffusion Drafter Ops (5 causal GQA layers, block_size=8, sliding_window=2048):
+//   mode 0: Plain RMSNorm (use_gemma_norm=false!): out_h[b,d] = f16(x[b,d] * inv_rms * w[d]). Grid=(B,1,1), Local=64
+//   mode 1: Grouped Causal Conv (k=2, group_size=16, block_size=8):
+//           side=0 -> out_h[t,c] = f16(conv(in, delta[0], base[0]))
+//           side=1 -> res[t,c] += conv(in, delta[1], base[1])
+//           Grid=(32, 1, 1), Local=64
+//   mode 2: Target-Context KV Store (k_norm + full RoPE 128 dims + store BF16 into ring [2][2048][128]).
+//           Grid=(2, n_max, 1), Local=128
+//   mode 3: Draft Block Q/K Prep (q_norm / k_norm + full RoPE 128 dims at anchor_pos + b).
+//           Grid=(18, 8, 1), Local=128
+//   mode 4: Draft Sliding-Window Attention (ctx ring [win_start..anchor_pos) + draft block [0..blk_end]).
+//           Grid=(16, 8, 1), Local=128
+//   mode 5: Draft MLP SwiGLU (intermediate=6144): act_h[b,i] = f16(silu(gate[b,i]) * up[b,i]).
+//           Grid=(96, 8, 1), Local=64
+//   mode 6: Embed Lookup for Draft Block (BF16 DDR5 -> draft_x[8, 2048] F32).
+//           Grid=(8, 1, 1), Local=64
+//   mode 7: Target Aux Hidden Tap into aux_h[b, tap_idx*2048 + d] (F16).
+//           Grid=(32, B, 1), Local=64
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a0;
+    uint64_t a1;
+    uint64_t a2;
+    uint64_t a3;
+    uint64_t a4;
+    uint64_t a5;
+    uint64_t a6;
+    uint p0; // B / side / causal / tap_idx
+    uint p1; // tap_mode / count_override
+    uint mode;
+} pc;
+
+const uint DF_HIDDEN = 2048u;
+const uint DF_INTER = 6144u;
+const uint DF_HEADS = 16u;
+const uint DF_KV_HEADS = 2u;
+const uint DF_HDIM = 128u;
+const uint DF_WIN = 2048u;
+const uint DF_BLOCK = 8u;
+const uint DF_NUM_GROUPS = 128u; // 2048 / 16
+const float DF_ROPE_THETA = 10000000.0;
+const float DF_INV_SQRT_128 = 0.08838834764831845;
+
+shared float s_sg[2];
+shared float s_vec[128];
+
+void apply_full_rope_128(uint tid, float pos_f) {
+    // NeoX rotate_half over full 128 dims: pairs (j, j+64)
+    if (tid < 64u) {
+        float inv_freq = pow(DF_ROPE_THETA, -float(2u * tid) / float(DF_HDIM));
+        float ang = pos_f * inv_freq;
+        float c = cos(ang);
+        float s = sin(ang);
+        float x0 = s_vec[tid];
+        float x1 = s_vec[tid + 64u];
+        s_vec[tid]       = x0 * c - x1 * s;
+        s_vec[tid + 64u] = x1 * c + x0 * s;
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint sg = tid >> 6u;               // 0 or 1
+
+    if (pc.mode == 0u) {
+        // Plain RMSNorm (128 threads over 2048 dims = 16 elems/thread).
+        // a0 = x [B, 2048] F32, a1 = w [2048] F32, a2 = out_h [B, 2048] F16, a3 = optional out_f [B, 2048] F32
+        // p0 = B (or if a4 != 0: reads n_tok from I32Buf(a4).data[0]!)
+        uint b = gl_WorkGroupID.x;
+        uint B_eff = (pc.a4 != 0ul) ? uint(I32Buf(pc.a4).data[0]) : pc.p0;
+        if (b >= B_eff) return;
+
+        F32Buf src = F32Buf(pc.a0);
+        F32Buf nw = F32Buf(pc.a1);
+        F16Buf oh = F16Buf(pc.a2);
+        uint base = b * DF_HIDDEN;
+
+        float sq = 0.0;
+        for (uint d = tid; d < DF_HIDDEN; d += 128u) {
+            float v = src.data[base + d];
+            sq = fma(v, v, sq);
+        }
+        float psum = subgroupAdd(sq);
+        if ((tid & 63u) == 0u) s_sg[sg] = psum;
+        barrier();
+        float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(DF_HIDDEN)) + RMS_EPS);
+
+        for (uint d = tid; d < DF_HIDDEN; d += 128u) {
+            float y = src.data[base + d] * inv * nw.data[d];
+            oh.data[base + d] = float16_t(y);
+            if (pc.a3 != 0ul) F32Buf(pc.a3).data[base + d] = y;
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // Grouped Dynamic Causal Conv (k=2, group_size=16, block_size=8).
+        // Grid: (2048 / 128 = 16, 1, 1), Local: 128 threads (1 thread per channel c).
+        // a0 = in_f [8, 2048] F32, a1 = delta [8, 512] F32, a2 = base_kernel [2, 2, 2048] F32,
+        // a3 = out_h [8, 2048] F16 (side=0) OR residual [8, 2048] F32 in-place (side=1).
+        // p0 = side (0 or 1).
+        uint c = gl_WorkGroupID.x * 128u + tid;
+        if (c >= DF_HIDDEN) return;
+        uint g = c >> 4u; // c / 16 (0..127)
+        uint side = pc.p0;
+
+        F32Buf inp = F32Buf(pc.a0);
+        F32Buf dlt = F32Buf(pc.a1);
+        F32Buf bk  = F32Buf(pc.a2);
+
+        float b0 = bk.data[(side * 2u + 0u) * DF_HIDDEN + c];
+        float b1 = bk.data[(side * 2u + 1u) * DF_HIDDEN + c];
+
+        float prev = 0.0;
+        for (uint t = 0u; t < DF_BLOCK; ++t) {
+            float cur = inp.data[t * DF_HIDDEN + c];
+            uint d_base = t * 512u + side * 256u;
+            float c0 = b0 + dlt.data[d_base + 0u * DF_NUM_GROUPS + g];
+            float c1 = b1 + dlt.data[d_base + 1u * DF_NUM_GROUPS + g];
+            float y = fma(c0, cur, c1 * prev);
+            prev = cur;
+            if (side == 0u) {
+                F16Buf(pc.a3).data[t * DF_HIDDEN + c] = float16_t(y);
+            } else {
+                F32Buf(pc.a3).data[t * DF_HIDDEN + c] += y;
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Target-Context KV Store into Draft BF16 Sliding-Window Ring Cache [2][2048][128].
+        // Grid: (2, n_max, 1), Local: 128 threads.
+        // a0 = k_in [n_max, 256] F32, a1 = v_in [n_max, 256] F32, a2 = k_norm [128] F32,
+        // a3 = k_cache [2, 2048, 128] U16, a4 = v_cache [2, 2048, 128] U16,
+        // a5 = d_pos_addr [1] I32, a6 = optional d_count_addr [1] I32 (if 0, uses p0).
+        uint kvh = gl_WorkGroupID.x; // 0 or 1
+        uint b = gl_WorkGroupID.y;
+        uint n_tok = (pc.a6 != 0ul) ? uint(I32Buf(pc.a6).data[0]) : pc.p0;
+        if (kvh >= DF_KV_HEADS || b >= n_tok) return;
+
+        uint pos = uint(I32Buf(pc.a5).data[0]) + b;
+        uint src_idx = (b * DF_KV_HEADS + kvh) * DF_HDIM + tid;
+        float kv = F32Buf(pc.a0).data[src_idx];
+        float vv = F32Buf(pc.a1).data[src_idx];
+
+        float sq = subgroupAdd(kv * kv);
+        if ((tid & 63u) == 0u) s_sg[sg] = sq;
+        barrier();
+        float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(DF_HDIM)) + RMS_EPS);
+        s_vec[tid] = kv * inv * F32Buf(pc.a2).data[tid];
+        barrier();
+
+        apply_full_rope_128(tid, float(pos));
+        barrier();
+
+        uint slot = pos & (DF_WIN - 1u);
+        uint64_t dst_off = (uint64_t(kvh) * uint64_t(DF_WIN) + uint64_t(slot)) * uint64_t(DF_HDIM) * 2ul;
+        U16Buf(pc.a3 + dst_off).data[tid] = f32_to_bf16(s_vec[tid]);
+        U16Buf(pc.a4 + dst_off).data[tid] = f32_to_bf16(vv);
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // Draft Block Q/K Prep (q_norm / k_norm + full RoPE 128 dims at anchor_pos + b).
+        // Grid: (18, 8, 1), Local: 128 threads.
+        // a0 = q_in [8, 2048] F32, a1 = k_in [8, 256] F32, a2 = q_norm [128] F32, a3 = k_norm [128] F32,
+        // a4 = q_out [8, 16, 128] F32, a5 = k_out [8, 2, 128] F32, a6 = d_anchor_pos_addr [1] I32.
+        uint h = gl_WorkGroupID.x;
+        uint b = gl_WorkGroupID.y;
+        if (b >= DF_BLOCK) return;
+        uint pos = uint(I32Buf(pc.a6).data[0]) + b;
+
+        if (h < DF_HEADS) {
+            uint idx = (b * DF_HEADS + h) * DF_HDIM + tid;
+            float qv = F32Buf(pc.a0).data[idx];
+            float sq = subgroupAdd(qv * qv);
+            if ((tid & 63u) == 0u) s_sg[sg] = sq;
+            barrier();
+            float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(DF_HDIM)) + RMS_EPS);
+            s_vec[tid] = qv * inv * F32Buf(pc.a2).data[tid];
+            barrier();
+            apply_full_rope_128(tid, float(pos));
+            barrier();
+            F32Buf(pc.a4).data[idx] = s_vec[tid];
+        } else {
+            uint kvh = h - DF_HEADS;
+            if (kvh >= DF_KV_HEADS) return;
+            uint idx = (b * DF_KV_HEADS + kvh) * DF_HDIM + tid;
+            float kv = F32Buf(pc.a1).data[idx];
+            float sq = subgroupAdd(kv * kv);
+            if ((tid & 63u) == 0u) s_sg[sg] = sq;
+            barrier();
+            float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(DF_HDIM)) + RMS_EPS);
+            s_vec[tid] = kv * inv * F32Buf(pc.a3).data[tid];
+            barrier();
+            apply_full_rope_128(tid, float(pos));
+            barrier();
+            F32Buf(pc.a5).data[idx] = s_vec[tid];
+        }
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        // Draft Sliding-Window Attention over cached target context + ephemeral draft block KV!
+        // Grid: (16, 8, 1), Local: 128 threads.
+        // a0 = q [8, 16, 128] F32, a1 = k_cache [2, 2048, 128] U16, a2 = v_cache [2, 2048, 128] U16,
+        // a3 = k_blk [8, 2, 128] F32, a4 = v_blk [8, 2, 128] F32, a5 = out_h [8, 2048] F16,
+        // a6 = d_anchor_pos_addr [1] I32. p0 = is_causal (1 = causal within block, 0 = bidirectional within block).
+        uint h = gl_WorkGroupID.x;
+        uint b = gl_WorkGroupID.y;
+        if (h >= DF_HEADS || b >= DF_BLOCK) return;
+
+        uint kvh = h >> 3u;
+        uint anchor_pos = uint(I32Buf(pc.a6).data[0]);
+        uint q_pos = anchor_pos + b;
+        uint win_start = (q_pos + 1u > DF_WIN) ? (q_pos + 1u - DF_WIN) : 0u;
+        uint blk_end = (pc.p0 != 0u) ? (b + 1u) : DF_BLOCK;
+
+        float q_d = F32Buf(pc.a0).data[(b * DF_HEADS + h) * DF_HDIM + tid] * DF_INV_SQRT_128;
+        uint64_t kv_head_bytes = uint64_t(kvh) * uint64_t(DF_WIN) * uint64_t(DF_HDIM) * 2ul;
+
+        float m = -1e30;
+        float l = 0.0;
+        float o = 0.0;
+
+        // 1. Target context KV in [win_start .. anchor_pos)
+        for (uint t = win_start; t < anchor_pos; ++t) {
+            uint slot = t & (DF_WIN - 1u);
+            uint64_t off_b = kv_head_bytes + uint64_t(slot) * uint64_t(DF_HDIM) * 2ul;
+            float k_d = bf16_to_f32(U16Buf(pc.a1 + off_b).data[tid]);
+            float v_d = bf16_to_f32(U16Buf(pc.a2 + off_b).data[tid]);
+
+            float psum = subgroupAdd(q_d * k_d);
+            if ((tid & 63u) == 0u) s_sg[sg] = psum;
+            barrier();
+            float score = s_sg[0] + s_sg[1];
+
+            float m_new = max(m, score);
+            float alpha = exp(m - m_new);
+            float p = exp(score - m_new);
+            l = fma(l, alpha, p);
+            o = fma(o, alpha, p * v_d);
+            m = m_new;
+            barrier();
+        }
+
+        // 2. Ephemeral draft block KV [0 .. blk_end)
+        F32Buf kb = F32Buf(pc.a3);
+        F32Buf vb = F32Buf(pc.a4);
+        for (uint j = 0u; j < blk_end; ++j) {
+            uint idx = (j * DF_KV_HEADS + kvh) * DF_HDIM + tid;
+            float k_d = kb.data[idx];
+            float v_d = vb.data[idx];
+
+            float psum = subgroupAdd(q_d * k_d);
+            if ((tid & 63u) == 0u) s_sg[sg] = psum;
+            barrier();
+            float score = s_sg[0] + s_sg[1];
+
+            float m_new = max(m, score);
+            float alpha = exp(m - m_new);
+            float p = exp(score - m_new);
+            l = fma(l, alpha, p);
+            o = fma(o, alpha, p * v_d);
+            m = m_new;
+            barrier();
+        }
+
+        float attn_out = (l > 0.0) ? (o / l) : 0.0;
+        F16Buf(pc.a5).data[(b * DF_HEADS + h) * DF_HDIM + tid] = float16_t(attn_out);
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        // Draft MLP SwiGLU (intermediate=6144): act_h[b, i] = f16(silu(gate[b, i]) * up[b, i]).
+        // Grid: (6144 / 128 = 48, 8, 1), Local: 128 threads.
+        // a0 = gate [8, 6144] F32, a1 = up [8, 6144] F32, a2 = act_h [8, 6144] F16.
+        uint i = gl_WorkGroupID.x * 128u + tid;
+        uint b = gl_WorkGroupID.y;
+        if (i >= DF_INTER || b >= DF_BLOCK) return;
+        uint idx = b * DF_INTER + i;
+        float g = F32Buf(pc.a0).data[idx];
+        float u = F32Buf(pc.a1).data[idx];
+        F16Buf(pc.a2).data[idx] = float16_t((g * fast_sigmoid(g)) * u);
+        return;
+    }
+
+    if (pc.mode == 6u) {
+        // Draft Block Embed Lookup (target's embed_tokens BF16 DDR5 -> draft_x [8, 2048] F32).
+        // Grid: (8, 1, 1), Local: 128 threads.
+        // a0 = embed_tokens [V, 2048] BF16, a1 = draft_tokens [8] I32, a2 = draft_x [8, 2048] F32.
+        uint b = gl_WorkGroupID.x;
+        if (b >= DF_BLOCK) return;
+        int tok = I32Buf(pc.a1).data[b];
+        U16Buf emb = U16Buf(pc.a0 + uint64_t(tok) * uint64_t(DF_HIDDEN) * 2ul);
+        F32Buf dst = F32Buf(pc.a2 + uint64_t(b) * uint64_t(DF_HIDDEN) * 4ul);
+        for (uint d = tid; d < DF_HIDDEN; d += 128u) {
+            dst.data[d] = bf16_to_f32(emb.data[d]);
+        }
+        return;
+    }
+
+    if (pc.mode == 7u) {
+        // Target Aux Hidden State Tap -> aux_h [B, 5 * 2048] F16!
+        // Grid: (2048 / 128 = 16, B, 1), Local: 128 threads.
+        // a0 = hyper [B, 4, 2048] F32 (or sub_in_h [B, 2048] F16 when p1 == 2),
+        // a1 = aux_h [B, 10240] F16.
+        // p0 = tap_idx (0..4), p1 = tap_mode (0=mean4, 1=stream0, 2=copy_f16, 3=sum4).
+        uint d = gl_WorkGroupID.x * 128u + tid;
+        uint b = gl_WorkGroupID.y;
+        if (d >= DF_HIDDEN) return;
+        float v;
+        if (pc.p1 == 2u) {
+            v = float(F16Buf(pc.a0).data[b * DF_HIDDEN + d]);
+        } else {
+            F32Buf hyp = F32Buf(pc.a0);
+            uint base = b * (4u * DF_HIDDEN);
+            if (pc.p1 == 1u) {
+                v = hyp.data[base + d];
+            } else {
+                float s = (hyp.data[base + 0u * DF_HIDDEN + d] + hyp.data[base + 1u * DF_HIDDEN + d])
+                        + (hyp.data[base + 2u * DF_HIDDEN + d] + hyp.data[base + 3u * DF_HIDDEN + d]);
+                v = (pc.p1 == 3u) ? s : (s * 0.25);
+            }
+        }
+        F16Buf(pc.a1).data[b * (5u * DF_HIDDEN) + pc.p0 * DF_HIDDEN + d] = float16_t(v);
+    }
+}

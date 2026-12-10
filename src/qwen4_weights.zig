@@ -144,6 +144,8 @@ const SlotLoc = struct {
 };
 
 pub const ExpertLruCache = struct {
+    pub const spare_pool_slots: u32 = 32;
+
     vram_per_layer: u32 = 0,
     host_per_layer: u32 = 0,
 
@@ -152,7 +154,8 @@ pub const ExpertLruCache = struct {
     vram_slab_count: u32 = 0,
     host_slabs: [16]vk.GpuBuffer = @splat(.{}),
     host_slab_count: u32 = 0,
-    spare_host_slot: vk.GpuBuffer = .{}, // 1.6875 MiB spare slot for zero-memcpy swaps
+    spare_host_pool: vk.GpuBuffer = .{}, // 32 x 1.6875 MiB = 54 MiB spare slots for parallel 1-barrier DMA swaps!
+    spare_locs: [spare_pool_slots]SlotLoc = @splat(.{}),
 
     // Per-layer physical slot locations (host-side arrays)
     vram_slots: []SlotLoc = &.{}, // [layer_count * vram_per_layer]
@@ -161,11 +164,11 @@ pub const ExpertLruCache = struct {
     vram_owner: []u16 = &.{}, // [layer_count * vram_per_layer]
     vram_last_tick: []u64 = &.{}, // [layer_count * vram_per_layer]
 
-    // Per-expert residence tracking
+    // Per-expert residence & 2-hit admission tracking (eliminates 1-off cold thrashing!)
     is_in_vram: [q4c.layer_count][q4c.expert_count]bool = @splat(@splat(false)),
     slot_of_expert: [q4c.layer_count][q4c.expert_count]u16 = @splat(@splat(0)),
-    // Host-side address of each cold expert's current SlotLoc (updated on swap)
-    spare_loc: SlotLoc = .{},
+    cold_hits: [q4c.layer_count][q4c.expert_count]u16 = @splat(@splat(0)),
+    pending_ready: u32 = 0,
 
     // Coherent GPU-readable indirection tables (one contiguous ReBAR/host-visible buffer):
     //   [layer][256] u64 x 4 tables: w13_w, w13_s, w2_w, w2_s
@@ -209,12 +212,16 @@ pub const ExpertLruCache = struct {
         }
         if (total_host_slots > 0) {
             self.host_slots = tiger.alloc_host_zeroed(SlotLoc, total_host_slots);
-            self.spare_host_slot = ctx.create_host_buffer(q4c.expert_slot_bytes, false, true);
-            self.spare_loc = .{
-                .buf = self.spare_host_slot.buffer,
-                .offset = 0,
-                .addr = self.spare_host_slot.address,
-            };
+            self.spare_host_pool = ctx.create_host_buffer(@as(u64, spare_pool_slots) * q4c.expert_slot_bytes, false, true);
+            var sp: u32 = 0;
+            while (sp < spare_pool_slots) : (sp += 1) {
+                const off = @as(u64, sp) * q4c.expert_slot_bytes;
+                self.spare_locs[sp] = .{
+                    .buf = self.spare_host_pool.buffer,
+                    .offset = off,
+                    .addr = self.spare_host_pool.address + off,
+                };
+            }
         }
 
         // Pack VRAM slots into <= 1.5 GiB slabs (~900 experts/slab) so WDDM never rejects a huge alloc.
@@ -280,7 +287,7 @@ pub const ExpertLruCache = struct {
         while (i < self.vram_slab_count) : (i += 1) ctx.destroy_buffer(&self.vram_slabs[i]);
         i = 0;
         while (i < self.host_slab_count) : (i += 1) ctx.destroy_buffer(&self.host_slabs[i]);
-        ctx.destroy_buffer(&self.spare_host_slot);
+        ctx.destroy_buffer(&self.spare_host_pool);
         ctx.destroy_buffer(&self.table_buf);
         if (self.vram_slots.len > 0) tiger.free_host_slice(SlotLoc, self.vram_slots);
         if (self.host_slots.len > 0) tiger.free_host_slice(SlotLoc, self.host_slots);
@@ -320,31 +327,27 @@ pub const ExpertLruCache = struct {
         }
     }
 
-    /// Scans the 40x8 routed expert IDs from the completed step, updates LRU timestamps,
-    /// and promotes up to `max_swaps` cold misses into VRAM via zero-memcpy 1-spare-slot DMA.
-    pub fn record_and_promote(
-        self: *ExpertLruCache,
-        ctx: *const vk.Context,
-        routed_ids: []const i32, // [layer_count * B * top_k]
-        B: u32,
-        max_swaps: u32,
-    ) void {
-        if (self.host_per_layer == 0 or self.vram_per_layer == 0) return;
+    /// Records routed expert IDs from a completed step without issuing any GPU DMA.
+    /// Increments cold-expert hit counters so only genuinely hot experts (2+ hits) get promoted.
+    pub fn record_hits(self: *ExpertLruCache, routed_ids: []const i32, B: u32) void {
+        self.record_hits_prefix(routed_ids, B, B);
+    }
+
+    /// Records only the first `valid_B` tokens out of a `stride_B` verify batch so rejected
+    /// speculative draft tokens never pollute LRU timestamps or trigger thrashing swaps!
+    pub fn record_hits_prefix(self: *ExpertLruCache, routed_ids: []const i32, stride_B: u32, valid_B: u32) void {
+        if (self.host_per_layer == 0 or self.vram_per_layer == 0 or valid_B == 0) return;
         self.tick += 1;
         const cur_tick = self.tick;
-
-        const SwapReq = struct { l: u32, cold_e: u32, vram_slot: u32, victim_e: u32, host_slot: u32 };
-        var swaps: [64]SwapReq = undefined;
-        var n_swaps: u32 = 0;
-        const cap_swaps: u32 = @min(max_swaps, 64);
+        const row_stride = @as(usize, stride_B) * q4c.top_k_experts;
+        const n_valid = @as(usize, @min(valid_B, stride_B)) * q4c.top_k_experts;
 
         var l: u32 = 0;
         while (l < q4c.layer_count) : (l += 1) {
             const v_base = @as(usize, l) * self.vram_per_layer;
-            const row_base = @as(usize, l) * B * q4c.top_k_experts;
+            const row_base = @as(usize, l) * row_stride;
             var idx: usize = 0;
-            const n_ids = @as(usize, B) * q4c.top_k_experts;
-            while (idx < n_ids) : (idx += 1) {
+            while (idx < n_valid) : (idx += 1) {
                 const eid_i = routed_ids[row_base + idx];
                 if (eid_i < 0 or eid_i >= q4c.expert_count) continue;
                 const e: u32 = @intCast(eid_i);
@@ -353,79 +356,158 @@ pub const ExpertLruCache = struct {
                     self.vram_last_tick[v_base + self.slot_of_expert[l][e]] = cur_tick;
                 } else {
                     self.total_misses += 1;
-                    if (n_swaps < cap_swaps) {
-                        // Pick least-recently-used VRAM slot in this layer (never one used this tick!).
-                        var best_s: u32 = 0;
-                        var best_t: u64 = std.math.maxInt(u64);
-                        var s: u32 = 0;
-                        while (s < self.vram_per_layer) : (s += 1) {
-                            const lt = self.vram_last_tick[v_base + s];
-                            if (lt < best_t) {
-                                best_t = lt;
-                                best_s = s;
-                            }
-                        }
-                        if (best_t < cur_tick) {
-                            const victim_e: u32 = self.vram_owner[v_base + best_s];
-                            const host_slot: u32 = self.slot_of_expert[l][e];
-                            // Reserve slot immediately so two misses in the same layer don't collide.
-                            self.vram_last_tick[v_base + best_s] = cur_tick;
-                            self.vram_owner[v_base + best_s] = @intCast(e);
-                            self.is_in_vram[l][e] = true;
-                            self.slot_of_expert[l][e] = @intCast(best_s);
-                            self.is_in_vram[l][victim_e] = false;
-                            self.slot_of_expert[l][victim_e] = @intCast(host_slot);
-                            swaps[n_swaps] = .{
-                                .l = l,
-                                .cold_e = e,
-                                .vram_slot = best_s,
-                                .victim_e = victim_e,
-                                .host_slot = host_slot,
-                            };
-                            n_swaps += 1;
-                        }
+                    const prev = self.cold_hits[l][e];
+                    if (prev < 65535) self.cold_hits[l][e] = prev + 1;
+                    if (prev == 1) self.pending_ready += 1;
+                }
+            }
+        }
+    }
+
+    /// Promotes up to `max_swaps` cold experts with `cold_hits >= min_cold_hits` into VRAM,
+    /// prioritized by hit count, using parallel multi-spare-slot 1-barrier DMA bursts!
+    pub fn flush_promotions(
+        self: *ExpertLruCache,
+        ctx: *const vk.Context,
+        min_cold_hits: u16,
+        max_swaps: u32,
+    ) void {
+        if (self.host_per_layer == 0 or self.vram_per_layer == 0 or max_swaps == 0) return;
+
+        const Cand = struct { l: u16, e: u16, hits: u16 };
+        var cands: [256]Cand = undefined;
+        var n_cands: usize = 0;
+        const cap_total: usize = @min(max_swaps, 256);
+
+        var l: u32 = 0;
+        while (l < q4c.layer_count) : (l += 1) {
+            var e: u32 = 0;
+            while (e < q4c.expert_count) : (e += 1) {
+                if (self.is_in_vram[l][e]) continue;
+                const h = self.cold_hits[l][e];
+                if (h < min_cold_hits) continue;
+                if (n_cands < cap_total) {
+                    cands[n_cands] = .{ .l = @intCast(l), .e = @intCast(e), .hits = h };
+                    n_cands += 1;
+                } else {
+                    // Replace weakest candidate if this one is hotter
+                    var min_i: usize = 0;
+                    for (1..cap_total) |ci| {
+                        if (cands[ci].hits < cands[min_i].hits) min_i = ci;
+                    }
+                    if (h > cands[min_i].hits) {
+                        cands[min_i] = .{ .l = @intCast(l), .e = @intCast(e), .hits = h };
                     }
                 }
             }
         }
+        self.pending_ready = 0;
+        if (n_cands == 0) return;
 
-        if (n_swaps == 0) return;
-
-        // Execute all swaps sequentially in a single command buffer using the 1 spare pinned slot!
-        const cmd = ctx.imm_cmd;
-        const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-        tiger.assert_vk(ctx.vkResetCommandBuffer(cmd, 0));
-        tiger.assert_vk(ctx.vkBeginCommandBuffer(cmd, &bi));
-
-        var i: u32 = 0;
-        while (i < n_swaps) : (i += 1) {
-            const sw = swaps[i];
-            const v_loc = self.vram_slots[@as(usize, sw.l) * self.vram_per_layer + sw.vram_slot];
-            const h_idx = @as(usize, sw.l) * self.host_per_layer + sw.host_slot;
-            const c_loc = self.host_slots[h_idx];
-            const sp_loc = self.spare_loc;
-
-            // Step 1: D2H victim from VRAM -> spare pinned slot.
-            const r1 = [_]vk.VkBufferCopy{.{ .srcOffset = v_loc.offset, .dstOffset = sp_loc.offset, .size = q4c.expert_slot_bytes }};
-            ctx.vkCmdCopyBuffer(cmd, v_loc.buf, sp_loc.buf, 1, &r1);
-            ctx.cmd_full_barrier(cmd);
-
-            // Step 2: H2D cold expert from c_loc -> VRAM v_loc.
-            const r2 = [_]vk.VkBufferCopy{.{ .srcOffset = c_loc.offset, .dstOffset = v_loc.offset, .size = q4c.expert_slot_bytes }};
-            ctx.vkCmdCopyBuffer(cmd, c_loc.buf, v_loc.buf, 1, &r2);
-            ctx.cmd_full_barrier(cmd);
-
-            // Rotate spare_loc <-> c_loc: victim now lives at sp_loc, c_loc is the new spare!
-            self.host_slots[h_idx] = sp_loc;
-            self.spare_loc = c_loc;
-
-            self.set_table_entry(sw.l, sw.cold_e, v_loc.addr);
-            self.set_table_entry(sw.l, sw.victim_e, sp_loc.addr);
-            self.total_promotions += 1;
+        // Sort candidates descending by hit count so hottest experts always promote first.
+        var ci: usize = 1;
+        while (ci < n_cands) : (ci += 1) {
+            const key = cands[ci];
+            var cj = ci;
+            while (cj > 0 and cands[cj - 1].hits < key.hits) : (cj -= 1) cands[cj] = cands[cj - 1];
+            cands[cj] = key;
         }
 
-        tiger.assert_vk(ctx.vkEndCommandBuffer(cmd));
-        ctx.submit_and_wait(cmd);
+        const cur_tick = self.tick;
+        const SwapReq = struct { l: u32, cold_e: u32, vram_slot: u32, victim_e: u32, host_slot: u32 };
+        var wave: [spare_pool_slots]SwapReq = undefined;
+
+        var done: usize = 0;
+        while (done < n_cands) {
+            var wn: u32 = 0;
+            while (done < n_cands and wn < spare_pool_slots) : (done += 1) {
+                const c = cands[done];
+                const layer: u32 = c.l;
+                const e: u32 = c.e;
+                if (self.is_in_vram[layer][e]) continue;
+                const v_base = @as(usize, layer) * self.vram_per_layer;
+
+                // Pick least-recently-used VRAM slot in this layer (never evict a slot used this tick!).
+                var best_s: u32 = 0;
+                var best_t: u64 = std.math.maxInt(u64);
+                var s: u32 = 0;
+                while (s < self.vram_per_layer) : (s += 1) {
+                    const lt = self.vram_last_tick[v_base + s];
+                    if (lt < best_t) {
+                        best_t = lt;
+                        best_s = s;
+                    }
+                }
+                if (best_t >= cur_tick) continue;
+
+                const victim_e: u32 = self.vram_owner[v_base + best_s];
+                const host_slot: u32 = self.slot_of_expert[layer][e];
+                self.vram_last_tick[v_base + best_s] = cur_tick;
+                self.vram_owner[v_base + best_s] = @intCast(e);
+                self.is_in_vram[layer][e] = true;
+                self.slot_of_expert[layer][e] = @intCast(best_s);
+                self.is_in_vram[layer][victim_e] = false;
+                self.slot_of_expert[layer][victim_e] = @intCast(host_slot);
+                self.cold_hits[layer][e] = 0;
+                self.cold_hits[layer][victim_e] = 0;
+
+                wave[wn] = .{
+                    .l = layer,
+                    .cold_e = e,
+                    .vram_slot = best_s,
+                    .victim_e = victim_e,
+                    .host_slot = host_slot,
+                };
+                wn += 1;
+            }
+            if (wn == 0) break;
+
+            // Execute entire wave of up to 32 swaps in TWO parallel bursts with ONE single barrier!
+            const cmd = ctx.imm_cmd;
+            const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+            tiger.assert_vk(ctx.vkResetCommandBuffer(cmd, 0));
+            tiger.assert_vk(ctx.vkBeginCommandBuffer(cmd, &bi));
+
+            // Burst 1: ALL D2H victims -> spare_locs[0..wn) in parallel!
+            var k: u32 = 0;
+            while (k < wn) : (k += 1) {
+                const sw = wave[k];
+                const v_loc = self.vram_slots[@as(usize, sw.l) * self.vram_per_layer + sw.vram_slot];
+                const sp_loc = self.spare_locs[k];
+                const r1 = [_]vk.VkBufferCopy{.{ .srcOffset = v_loc.offset, .dstOffset = sp_loc.offset, .size = q4c.expert_slot_bytes }};
+                ctx.vkCmdCopyBuffer(cmd, v_loc.buf, sp_loc.buf, 1, &r1);
+            }
+            ctx.cmd_full_barrier(cmd);
+
+            // Burst 2: ALL H2D cold experts -> VRAM slots in parallel!
+            k = 0;
+            while (k < wn) : (k += 1) {
+                const sw = wave[k];
+                const v_loc = self.vram_slots[@as(usize, sw.l) * self.vram_per_layer + sw.vram_slot];
+                const h_idx = @as(usize, sw.l) * self.host_per_layer + sw.host_slot;
+                const c_loc = self.host_slots[h_idx];
+                const sp_loc = self.spare_locs[k];
+                const r2 = [_]vk.VkBufferCopy{.{ .srcOffset = c_loc.offset, .dstOffset = v_loc.offset, .size = q4c.expert_slot_bytes }};
+                ctx.vkCmdCopyBuffer(cmd, c_loc.buf, v_loc.buf, 1, &r2);
+
+                // Rotate spare_locs[k] <-> host_slots[h_idx]
+                self.host_slots[h_idx] = sp_loc;
+                self.spare_locs[k] = c_loc;
+                self.set_table_entry(sw.l, sw.cold_e, v_loc.addr);
+                self.set_table_entry(sw.l, sw.victim_e, sp_loc.addr);
+                self.total_promotions += 1;
+            }
+
+            tiger.assert_vk(ctx.vkEndCommandBuffer(cmd));
+            ctx.submit_and_wait(cmd);
+        }
+    }
+
+    pub fn decay_cold_hits(self: *ExpertLruCache) void {
+        for (&self.cold_hits) |*row| {
+            for (row) |*v| v.* >>= 1;
+        }
+        self.pending_ready = 0;
     }
 };
 
@@ -485,8 +567,8 @@ pub const Qwen4ModelWeights = struct {
 
         // Probe available VRAM BEFORE allocating slabs so we size the LRU expert pool cleanly!
         const free_vram = ctx.probe_vram_allocatable();
-        const dense_est: u64 = 1_750 * 1024 * 1024; // ~1.55 GiB dense + FP8 LM head + alignment slack
-        const safety_margin: u64 = 384 * 1024 * 1024;
+        const dense_est: u64 = 1_550 * 1024 * 1024; // ~1.50 GiB dense + FP8 LM head + alignment slack
+        const safety_margin: u64 = 192 * 1024 * 1024;
         const avail_for_experts: u64 = if (free_vram > dense_est + runtime_reserve_bytes + safety_margin)
             free_vram - dense_est - runtime_reserve_bytes - safety_margin
         else

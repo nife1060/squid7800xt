@@ -54,6 +54,18 @@ void main() {
             acc = subgroupAdd(acc);
             if (subgroupElect()) s_part[gl_SubgroupID][b] = acc;
         }
+    } else if (pc.cols == 2048u) {
+        Uvec2Buf w = Uvec2Buf(pc.w_addr + uint64_t(row) * 4096ul);
+        vec4 w0 = unpack_bf16x4(w.data[tid]);
+        vec4 w1 = unpack_bf16x4(w.data[tid + 256u]);
+
+        for (uint b = 0u; b < pc.B; ++b) {
+            Uvec2Buf x = Uvec2Buf(pc.x_h_addr + uint64_t(b * 2048u) * 2ul);
+            float acc = dot(w0, unpack_f16x4(x.data[tid]))
+                      + dot(w1, unpack_f16x4(x.data[tid + 256u]));
+            acc = subgroupAdd(acc);
+            if (subgroupElect()) s_part[gl_SubgroupID][b] = acc;
+        }
     } else {
         U16Buf w = U16Buf(pc.w_addr + uint64_t(row) * uint64_t(pc.cols) * 2ul);
         F16Buf x = F16Buf(pc.x_h_addr);

@@ -121,13 +121,15 @@ void main() {
         s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; s7 = s8; s8 = x;
     }
 
-    st.data[0u * Q4_HC_DIM + c] = s0;
-    st.data[1u * Q4_HC_DIM + c] = s1;
-    st.data[2u * Q4_HC_DIM + c] = s2;
-    st.data[3u * Q4_HC_DIM + c] = s3;
-    st.data[4u * Q4_HC_DIM + c] = s4;
-    st.data[5u * Q4_HC_DIM + c] = s5;
-    st.data[6u * Q4_HC_DIM + c] = s6;
-    st.data[7u * Q4_HC_DIM + c] = s7;
-    st.data[8u * Q4_HC_DIM + c] = s8;
+    if (pc.mode == 1u) {
+        st.data[0u * Q4_HC_DIM + c] = s0;
+        st.data[1u * Q4_HC_DIM + c] = s1;
+        st.data[2u * Q4_HC_DIM + c] = s2;
+        st.data[3u * Q4_HC_DIM + c] = s3;
+        st.data[4u * Q4_HC_DIM + c] = s4;
+        st.data[5u * Q4_HC_DIM + c] = s5;
+        st.data[6u * Q4_HC_DIM + c] = s6;
+        st.data[7u * Q4_HC_DIM + c] = s7;
+        st.data[8u * Q4_HC_DIM + c] = s8;
+    }
 }
