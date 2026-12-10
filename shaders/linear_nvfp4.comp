@@ -87,8 +87,9 @@ void main() {
 
     uint n_blocks16 = pc.cols >> 4u;
     uint cols_h2 = pc.cols >> 1u;
-    F16Vec2Buf x_buf = F16Vec2Buf(pc.x_h_addr);
-    F32Buf y_buf = F32Buf(pc.y_addr);
+    uint b_base = gl_WorkGroupID.y * SPEC_B;
+    F16Vec2Buf x_buf = F16Vec2Buf(pc.x_h_addr + uint64_t(b_base) * uint64_t(pc.cols) * 2ul);
+    F32Buf y_buf = F32Buf(pc.y_addr + uint64_t(b_base) * uint64_t(pc.rows) * 4ul);
 
     Uvec2Buf w_buf = Uvec2Buf(pc.w_addr + uint64_t(row) * uint64_t(n_blocks16) * 8ul);
     U8Buf s_buf = U8Buf(pc.s_addr + uint64_t(row) * uint64_t(n_blocks16));

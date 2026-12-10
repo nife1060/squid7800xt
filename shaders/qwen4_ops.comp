@@ -2,15 +2,13 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// Qwen4-35B-A3B glue & Hyper-Connection ops (Wave64, zero LDS, BDA):
+// Qwen4-35B-A3B glue & Hyper-Connection ops (Wave64, zero LDS, BDA, 16-byte Vec4Buf I/O):
 //   mode 0: Embed lookup (BF16 DDR5) -> 4x repeat into hyper[B, 4, 2048] F32.  Grid: (B, 1, 1)
-//   mode 1: Grouped Gemma (1+w) RMSNorm on hyper[B, 4, 2048] -> out_h (F16) + out_f (F32). Grid: (4, B, 1)
-//   mode 2: HC mix-down act: silu(in[B, 256] / 4.0) -> out_h[B, 256] F16.      Grid: (B, 1, 1)
-//   mode 3: HC stream mix: mean_s(sigmoid(up[b,s,d]) * h_norm[b,s,d]) -> sub_in_h[b,d] F16. Grid: (32, B, 1)
-//   mode 4: HC residual inject: hyper[b,s,d] += sub_out[b,d] * (2*sigmoid(inj[b,s]/4)).     Grid: (32, B, 1)
+//   mode 1: Grouped Gemma (1+w) RMSNorm on hyper[B, 4, 2048] -> out_h (F16).   Grid: (4, B, 1)
+//   mode 4: HC residual inject (with optional fused gated shared-expert add!):
+//           y = sub_out[b,d] (+ gate_s[b] * shared_down[b,d] if a3 != 0)
+//           hyper[b,s,d] += y * (2*sigmoid(inj[b,s]/4)).                       Grid: (8, B, 1)
 //   mode 5: Shared expert SwiGLU + gate: gate_s[b] = sigmoid(dot(x_h, g_w)); act_h[b,i] = silu(gu[i])*gu[512+i]. Grid: (B, 1, 1)
-//   mode 6: MoE + gated shared add: moe_out[b,d] += gate_s[b] * shared_out[b,d]. Grid: (32, B, 1)
-//   mode 7: F32 -> F16 cast [B * N].                                            Grid: ((B*N+63)/64, 1, 1)
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -19,6 +17,7 @@ layout(push_constant) uniform PC {
     uint64_t a1;
     uint64_t a2;
     uint64_t a3;
+    uint64_t a4;
     uint B;
     uint N;
     uint mode;
@@ -26,9 +25,10 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint Q4_HIDDEN = 2048u;
+const uint Q4_HIDDEN_V4 = 512u;
 const uint Q4_HC = 4u;
 const uint Q4_HC_DIM = 8192u;
-const uint Q4_HC_LOW = 256u;
+const uint Q4_HC_DIM_V4 = 2048u;
 const uint Q4_SHARED_FF = 512u;
 
 void main() {
@@ -36,118 +36,109 @@ void main() {
 
     if (pc.mode == 0u) {
         // Embed + 4x repeat into hyper[B, 4, 2048] F32.
-        // a0 = embed_tokens [V, 2048] BF16, a1 = tokens [B] I32, a2 = hyper_out [B, 8192] F32
         uint b = gl_WorkGroupID.x;
         if (b >= pc.B) return;
         int tok = I32Buf(pc.a1).data[b];
-        U16Buf emb = U16Buf(pc.a0 + uint64_t(tok) * uint64_t(Q4_HIDDEN) * 2ul);
-        F32Buf dst = F32Buf(pc.a2 + uint64_t(b) * uint64_t(Q4_HC_DIM) * 4ul);
-        for (uint d = tid; d < Q4_HIDDEN; d += 64u) {
-            float v = bf16_to_f32(emb.data[d]);
-            dst.data[0u * Q4_HIDDEN + d] = v;
-            dst.data[1u * Q4_HIDDEN + d] = v;
-            dst.data[2u * Q4_HIDDEN + d] = v;
-            dst.data[3u * Q4_HIDDEN + d] = v;
+        Uvec2Buf emb = Uvec2Buf(pc.a0 + uint64_t(tok) * uint64_t(Q4_HIDDEN) * 2ul);
+        Vec4Buf dst = Vec4Buf(pc.a2 + uint64_t(b) * uint64_t(Q4_HC_DIM) * 4ul);
+        for (uint dv = tid; dv < Q4_HIDDEN_V4; dv += 64u) {
+            uvec2 raw = emb.data[dv];
+            vec4 v = vec4(
+                uintBitsToFloat((raw.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(raw.x & 0xFFFF0000u),
+                uintBitsToFloat((raw.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(raw.y & 0xFFFF0000u)
+            );
+            dst.data[0u * Q4_HIDDEN_V4 + dv] = v;
+            dst.data[1u * Q4_HIDDEN_V4 + dv] = v;
+            dst.data[2u * Q4_HIDDEN_V4 + dv] = v;
+            dst.data[3u * Q4_HIDDEN_V4 + dv] = v;
         }
         return;
     }
 
     if (pc.mode == 1u) {
-        // Grouped Gemma (1+w) RMSNorm on [B, 4, 2048].
-        // a0 = hyper [B, 8192] F32, a1 = hc_norm [8192] BF16, a2 = out_h [B, 8192] F16, a3 = out_f [B, 8192] F32
+        // Vectorized 16-byte Grouped Gemma (1+w) RMSNorm on [B, 4, 2048] -> out_h [B, 8192] F16.
+        // a0 = hyper [B, 8192] F32, a1 = hc_norm [8192] BF16, a2 = out_h [B, 8192] F16
         uint s = gl_WorkGroupID.x; // 0..3
         uint b = gl_WorkGroupID.y;
         if (s >= Q4_HC || b >= pc.B) return;
-        uint base = b * Q4_HC_DIM + s * Q4_HIDDEN;
-        F32Buf src = F32Buf(pc.a0);
-        U16Buf nw = U16Buf(pc.a1);
-        F16Buf oh = F16Buf(pc.a2);
-        F32Buf of = F32Buf(pc.a3);
+        uint base_v4 = b * Q4_HC_DIM_V4 + s * Q4_HIDDEN_V4;
+        uint w_base_v4 = s * Q4_HIDDEN_V4;
+        Vec4Buf src = Vec4Buf(pc.a0);
+        Uvec2Buf nw = Uvec2Buf(pc.a1);
+        F16Vec2Buf oh = F16Vec2Buf(pc.a2);
 
         float sum_sq = 0.0;
-        for (uint d = tid; d < Q4_HIDDEN; d += 64u) {
-            float v = src.data[base + d];
-            sum_sq = fma(v, v, sum_sq);
+        for (uint dv = tid; dv < Q4_HIDDEN_V4; dv += 64u) {
+            vec4 v = src.data[base_v4 + dv];
+            sum_sq += dot(v, v);
         }
         sum_sq = subgroupAdd(sum_sq);
         float inv = inversesqrt(sum_sq * (1.0 / float(Q4_HIDDEN)) + RMS_EPS);
 
-        for (uint d = tid; d < Q4_HIDDEN; d += 64u) {
-            float w = 1.0 + bf16_to_f32(nw.data[s * Q4_HIDDEN + d]);
-            float y = src.data[base + d] * inv * w;
-            oh.data[base + d] = float16_t(y);
-            if (pc.a3 != 0ul) of.data[base + d] = y;
+        for (uint dv = tid; dv < Q4_HIDDEN_V4; dv += 64u) {
+            vec4 v = src.data[base_v4 + dv];
+            uvec2 wraw = nw.data[w_base_v4 + dv];
+            vec4 w = vec4(1.0) + vec4(
+                uintBitsToFloat((wraw.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(wraw.x & 0xFFFF0000u),
+                uintBitsToFloat((wraw.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(wraw.y & 0xFFFF0000u)
+            );
+            vec4 y = (v * inv) * w;
+            uint o2 = (base_v4 + dv) * 2u;
+            oh.data[o2 + 0u] = f16vec2(float16_t(y.x), float16_t(y.y));
+            oh.data[o2 + 1u] = f16vec2(float16_t(y.z), float16_t(y.w));
         }
-        return;
-    }
-
-    if (pc.mode == 2u) {
-        // HC low-rank silu(x / 4.0) -> F16.
-        // a0 = in [B, 256] F32, a1 = out_h [B, 256] F16
-        uint b = gl_WorkGroupID.x;
-        if (b >= pc.B) return;
-        F32Buf src = F32Buf(pc.a0);
-        F16Buf dst = F16Buf(pc.a1);
-        for (uint i = tid; i < Q4_HC_LOW; i += 64u) {
-            float v = src.data[b * Q4_HC_LOW + i] * 0.25;
-            dst.data[b * Q4_HC_LOW + i] = float16_t(v * fast_sigmoid(v));
-        }
-        return;
-    }
-
-    if (pc.mode == 3u) {
-        // HC stream mix: sub_in_h[b, d] = mean_s(sigmoid(up[b, s, d]) * h_norm[b, s, d]).
-        // a0 = mix_up [B, 8192] F32, a1 = h_norm_f32 [B, 8192] F32, a2 = sub_in_h [B, 2048] F16, a3 = optional sub_in_f32 [B, 2048]
-        uint d = gl_WorkGroupID.x * 64u + tid;
-        uint b = gl_WorkGroupID.y;
-        if (d >= Q4_HIDDEN || b >= pc.B) return;
-        F32Buf up = F32Buf(pc.a0);
-        F32Buf hn = F32Buf(pc.a1);
-        F16Buf oh = F16Buf(pc.a2);
-        uint base = b * Q4_HC_DIM;
-        float acc = 0.0;
-        for (uint s = 0u; s < Q4_HC; ++s) {
-            uint idx = base + s * Q4_HIDDEN + d;
-            acc = fma(fast_sigmoid(up.data[idx]), hn.data[idx], acc);
-        }
-        float res = acc * 0.25;
-        oh.data[b * Q4_HIDDEN + d] = float16_t(res);
-        if (pc.a3 != 0ul) F32Buf(pc.a3).data[b * Q4_HIDDEN + d] = res;
         return;
     }
 
     if (pc.mode == 4u) {
-        // HC residual inject: hyper[b, s, d] += sub_out[b, d] * (2 * sigmoid(inj_logits[b, s] / 4)).
-        // a0 = hyper [B, 8192] F32 (in-place), a1 = sub_out [B, 2048] F32, a2 = inj_logits [B, 4] F32
-        uint d = gl_WorkGroupID.x * 64u + tid;
+        // Vectorized 16-byte HC residual inject (+ optional fused gated shared-expert add when a3 != 0!).
+        // Grid: (8, B, 1), Local: 64 -> 512 vec4s = 2048 floats!
+        // a0 = hyper [B, 8192] F32 (in-place), a1 = sub_out [B, 2048] F32, a2 = inj_logits [B, 4] F32,
+        // a3 = optional shared_down [B, 2048] F32, a4 = optional shared_gu (gate_s at + B*1024).
+        uint dv = gl_WorkGroupID.x * 64u + tid;
         uint b = gl_WorkGroupID.y;
-        if (d >= Q4_HIDDEN || b >= pc.B) return;
-        F32Buf hyp = F32Buf(pc.a0);
-        F32Buf sub = F32Buf(pc.a1);
-        F32Buf inj = F32Buf(pc.a2);
-        float y = sub.data[b * Q4_HIDDEN + d];
-        uint base = b * Q4_HC_DIM;
-        for (uint s = 0u; s < Q4_HC; ++s) {
-            float w = 2.0 * fast_sigmoid(inj.data[b * Q4_HC + s] * 0.25);
-            hyp.data[base + s * Q4_HIDDEN + d] = fma(y, w, hyp.data[base + s * Q4_HIDDEN + d]);
+        if (dv >= Q4_HIDDEN_V4 || b >= pc.B) return;
+
+        Vec4Buf hyp = Vec4Buf(pc.a0);
+        vec4 y = Vec4Buf(pc.a1).data[b * Q4_HIDDEN_V4 + dv];
+        if (pc.a3 != 0ul) {
+            float gs = F32Buf(pc.a4).data[pc.B * (2u * Q4_SHARED_FF) + b];
+            y = fma(vec4(gs), Vec4Buf(pc.a3).data[b * Q4_HIDDEN_V4 + dv], y);
         }
+
+        F32Buf inj = F32Buf(pc.a2);
+        float w0 = 2.0 * fast_sigmoid(inj.data[b * Q4_HC + 0u] * 0.25);
+        float w1 = 2.0 * fast_sigmoid(inj.data[b * Q4_HC + 1u] * 0.25);
+        float w2 = 2.0 * fast_sigmoid(inj.data[b * Q4_HC + 2u] * 0.25);
+        float w3 = 2.0 * fast_sigmoid(inj.data[b * Q4_HC + 3u] * 0.25);
+
+        uint base_v4 = b * Q4_HC_DIM_V4 + dv;
+        hyp.data[base_v4 + 0u * Q4_HIDDEN_V4] = fma(y, vec4(w0), hyp.data[base_v4 + 0u * Q4_HIDDEN_V4]);
+        hyp.data[base_v4 + 1u * Q4_HIDDEN_V4] = fma(y, vec4(w1), hyp.data[base_v4 + 1u * Q4_HIDDEN_V4]);
+        hyp.data[base_v4 + 2u * Q4_HIDDEN_V4] = fma(y, vec4(w2), hyp.data[base_v4 + 2u * Q4_HIDDEN_V4]);
+        hyp.data[base_v4 + 3u * Q4_HIDDEN_V4] = fma(y, vec4(w3), hyp.data[base_v4 + 3u * Q4_HIDDEN_V4]);
         return;
     }
 
     if (pc.mode == 5u) {
         // Shared expert SwiGLU + scalar sigmoid gate.
-        // a0 = sub_in_h [B, 2048] F16, a1 = shared_expert_gate [2048] F32, a2 = shared_gu [B, 1024] F32,
-        // a3 = shared_act_h [B, 512] F16 (plus gate_s[B] stored in a1_out? No: pass gate_s at end of a2: a2 + B*1024*4!)
         uint b = gl_WorkGroupID.x;
         if (b >= pc.B) return;
-        F16Buf xh = F16Buf(pc.a0);
-        F32Buf gw = F32Buf(pc.a1);
+        F16Vec2Buf xh = F16Vec2Buf(pc.a0);
+        Vec4Buf gw = Vec4Buf(pc.a1);
         F32Buf gu = F32Buf(pc.a2);
         F16Buf ah = F16Buf(pc.a3);
 
         float dot_g = 0.0;
-        for (uint d = tid; d < Q4_HIDDEN; d += 64u) {
-            dot_g = fma(float(xh.data[b * Q4_HIDDEN + d]), gw.data[d], dot_g);
+        uint xb = b * (Q4_HIDDEN >> 1u);
+        for (uint dv = tid; dv < Q4_HIDDEN_V4; dv += 64u) {
+            f16vec2 x01 = xh.data[xb + dv * 2u + 0u];
+            f16vec2 x23 = xh.data[xb + dv * 2u + 1u];
+            dot_g += dot(vec4(float(x01.x), float(x01.y), float(x23.x), float(x23.y)), gw.data[dv]);
         }
         dot_g = subgroupAdd(dot_g);
         if (tid == 0u) {
@@ -157,28 +148,6 @@ void main() {
             float g = gu.data[b * (2u * Q4_SHARED_FF) + i];
             float u = gu.data[b * (2u * Q4_SHARED_FF) + Q4_SHARED_FF + i];
             ah.data[b * Q4_SHARED_FF + i] = float16_t((g * fast_sigmoid(g)) * u);
-        }
-        return;
-    }
-
-    if (pc.mode == 6u) {
-        // Add gated shared expert output into MoE output: moe_out[b,d] += gate_s[b] * shared_down[b,d].
-        // a0 = moe_out [B, 2048] F32 (in-place), a1 = shared_down [B, 2048] F32, a2 = shared_gu (gate_s at + B*1024)
-        uint d = gl_WorkGroupID.x * 64u + tid;
-        uint b = gl_WorkGroupID.y;
-        if (d >= Q4_HIDDEN || b >= pc.B) return;
-        F32Buf mo = F32Buf(pc.a0);
-        F32Buf sd = F32Buf(pc.a1);
-        float gs = F32Buf(pc.a2).data[pc.B * (2u * Q4_SHARED_FF) + b];
-        mo.data[b * Q4_HIDDEN + d] = fma(gs, sd.data[b * Q4_HIDDEN + d], mo.data[b * Q4_HIDDEN + d]);
-        return;
-    }
-
-    if (pc.mode == 7u) {
-        // F32 -> F16 cast [B * N]. a0 = src F32, a1 = dst F16
-        uint idx = gl_GlobalInvocationID.x;
-        if (idx < pc.B * pc.N) {
-            F16Buf(pc.a1).data[idx] = float16_t(F32Buf(pc.a0).data[idx]);
         }
     }
 }

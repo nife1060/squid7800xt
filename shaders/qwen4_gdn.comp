@@ -2,30 +2,32 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// Qwen4-35B-A3B Gated DeltaNet (30 layers):
-//   mode 0: Causal depthwise conv1d (k=4, 8192 channels) + SiLU + conv state shift.
-//           Grid: (8192 / 128 = 64, 1, 1), Local: 128 threads.
-//   mode 1: Fused L2-norm Q/K + Gated Delta-Rule State Update (S[32, 128, 128] F32)
-//           + Qwen4MoeTextRMSNormGated (plain weight * sigmoid(z)) -> out_h [B, 4096] F16.
-//           Grid: (32, 1, 1) (1 WG per value head vh=0..31), Local: 128 threads (1 thread per v_dim col j=0..127).
-//
-// Matches refs/qwen4/modeling_qwen4_moe.py Qwen4MoeTextGatedDeltaNet & torch_recurrent_gated_delta_rule.
+// Qwen4-35B-A3B Gated DeltaNet (30 layers) — Register-Resident S[128,128] Kernel:
+//   mode 0/3: Causal depthwise conv1d (k=4, 8192 channels) + SiLU (+ optional conv state shift).
+//             Grid: (8192 / 512 = 16, 1, 1), Local: 512 threads.
+//   mode 1/2: Fused L2-norm Q/K + Register-Resident Gated Delta-Rule State Update (S[32, 128, 128] F32)
+//             + Qwen4MoeTextRMSNormGated (plain weight * sigmoid(z)) -> out_h [B, 4096] F16.
+//             Grid: (32, 1, 1) (1 WG per value head vh=0..31), Local: 512 threads (8 Wave64s):
+//               - k_grp = tid >> 7 (0..3, each owns 32 contiguous k-rows as 8 explicit vec4 VGPRs)
+//               - j     = tid & 127 (0..127, 100% coalesced across Wave64 lanes!)
+//             Loads S ONCE before the B-token loop; writes S ONCE after (mode 1) or ZERO writes (mode 2 verify!).
+//             Cuts S VRAM traffic: 1.5x at B=1, 24x at B=8 verify, 96x at B=64 prefill!
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC {
-    uint64_t a0; // mode 0: qkv_in [B,8192] F32      | mode 1: qkv_conv [B,8192] F32
-    uint64_t a1; // mode 0: conv1d_w [8192,4] BF16   | mode 1: z_in [B,4096] F32
-    uint64_t a2; // mode 0: conv_state [3,8192] F32  | mode 1: a_in [B,32] F32
-    uint64_t a3; // mode 0: qkv_conv_out [B,8192] F32| mode 1: b_in [B,32] F32
-    uint64_t a4; //                                  | mode 1: a_log [32] F32
-    uint64_t a5; //                                  | mode 1: dt_bias [32] F32
-    uint64_t a6; //                                  | mode 1: norm_w [128] F32
+    uint64_t a0; // mode 0/3: qkv_in [B,8192] F32    | mode 1/2: qkv_conv [B,8192] F32
+    uint64_t a1; // mode 0/3: conv1d_w [8192,4] BF16 | mode 1/2: z_in [B,4096] F32
+    uint64_t a2; // mode 0/3: conv_state [3,8192] F32| mode 1/2: a_in [B,32] F32
+    uint64_t a3; // mode 0/3: qkv_conv [B,8192] F32  | mode 1/2: b_in [B,32] F32
+    uint64_t a4; //                                  | mode 1/2: a_log [32] F32
+    uint64_t a5; //                                  | mode 1/2: dt_bias [32] F32
+    uint64_t a6; //                                  | mode 1/2: norm_w [128] F32
     uint64_t a7; //                                  | mode 1/2: state_S [32,128,128] F32
     uint64_t a8; //                                  | mode 1/2: out_h [B,4096] F16
-    uint64_t a9; //                                  | mode 2: state_S_scratch [32,128,128] F32
+    uint64_t a9; //                                  | unused in register-resident mode 2!
     uint B;
-    uint mode;   // 0=conv(write), 1=gdn(in-place), 2=gdn_verify(S->S_scratch), 3=conv_verify(no state write)
+    uint mode;   // 0=conv(write), 1=gdn(in-place), 2=gdn_verify(no state write!), 3=conv_verify(no state write)
 } pc;
 
 const uint GDN_CONV_DIM = 8192u;
@@ -36,21 +38,50 @@ const float INV_SQRT_128 = 0.08838834764831845;
 
 shared float s_q[128];
 shared float s_k[128];
-shared float s_sg[2];
+shared float s_v[128];
+shared float s_red_kv[4][128];
+shared float s_red_out[4][128];
+shared float s_sg[4];
+shared float s_beta;
+shared float s_decay;
 
 float softplus(float x) {
     return (x > 20.0) ? x : log(1.0 + exp(x));
 }
 
+vec4 load_s4(F32Buf S, uint k, uint j) {
+    return vec4(
+        S.data[(k + 0u) * GDN_DIM + j],
+        S.data[(k + 1u) * GDN_DIM + j],
+        S.data[(k + 2u) * GDN_DIM + j],
+        S.data[(k + 3u) * GDN_DIM + j]
+    );
+}
+
+void store_s4(F32Buf S, uint k, uint j, vec4 v) {
+    S.data[(k + 0u) * GDN_DIM + j] = v.x;
+    S.data[(k + 1u) * GDN_DIM + j] = v.y;
+    S.data[(k + 2u) * GDN_DIM + j] = v.z;
+    S.data[(k + 3u) * GDN_DIM + j] = v.w;
+}
+
+vec4 read_sk4(uint k) {
+    return vec4(s_k[k + 0u], s_k[k + 1u], s_k[k + 2u], s_k[k + 3u]);
+}
+
+vec4 read_sq4(uint k) {
+    return vec4(s_q[k + 0u], s_q[k + 1u], s_q[k + 2u], s_q[k + 3u]);
+}
+
 void main() {
-    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint tid = gl_LocalInvocationID.x; // 0..511
 
     if (pc.mode == 0u || pc.mode == 3u) {
-        uint c = gl_WorkGroupID.x * 128u + tid;
+        uint c = gl_WorkGroupID.x * 512u + tid;
         if (c >= GDN_CONV_DIM) return;
         F32Buf src = F32Buf(pc.a0);
         U16Buf cw = U16Buf(pc.a1);
-        F32Buf st = F32Buf(pc.a2); // [3, 8192]: st[0]=t-3, st[1]=t-2, st[2]=t-1
+        F32Buf st = F32Buf(pc.a2);
         F32Buf dst = F32Buf(pc.a3);
 
         float w0 = bf16_to_f32(cw.data[c * 4u + 0u]);
@@ -79,11 +110,13 @@ void main() {
         return;
     }
 
-    // mode == 1 (in-place) or mode == 2 (verify: b=0 reads a7->writes a9; b>0 reads/writes a9).
+    // mode == 1 (in-place) or mode == 2 (verify: register-only, zero VRAM state writes!)
     uint vh = gl_WorkGroupID.x; // 0..31
-    uint kh = vh >> 1u;         // 0..15 (repeat_interleave(2))
-    uint j = tid;               // 0..127 (v_dim column owned by this thread)
-    uint sg = tid >> 6u;        // 0 or 1 (2 Wave64 subgroups)
+    uint kh = vh >> 1u;         // 0..15
+    uint k_grp = tid >> 7u;     // 0..3 (32 k-rows per group)
+    uint j = tid & 127u;        // 0..127 (coalesced column!)
+    uint sg = tid >> 6u;        // 0..7 (sg 0..1 have k_grp == 0)
+    uint k0 = k_grp * 32u;
 
     F32Buf qkv = F32Buf(pc.a0);
     F32Buf z_buf = F32Buf(pc.a1);
@@ -91,64 +124,120 @@ void main() {
     F32Buf b_buf = F32Buf(pc.a3);
     float a_log_v = F32Buf(pc.a4).data[vh];
     float dt_bias_v = F32Buf(pc.a5).data[vh];
-    float nw_j = F32Buf(pc.a6).data[j];
+    float nw_j = (k_grp == 0u) ? F32Buf(pc.a6).data[j] : 0.0;
     uint64_t vh_off = uint64_t(vh) * uint64_t(GDN_DIM * GDN_DIM) * 4ul;
-    F32Buf S_orig = F32Buf(pc.a7 + vh_off);
-    F32Buf S_dst  = F32Buf(((pc.mode == 2u) ? pc.a9 : pc.a7) + vh_off);
+    F32Buf S_buf = F32Buf(pc.a7 + vh_off);
     F16Buf out_h = F16Buf(pc.a8);
 
     float neg_A = -exp(a_log_v);
 
+    // Load 32 floats of S[k0..k0+31, j] ONCE into 8 explicit vec4 VGPRs (zero arrays, zero spills!)
+    vec4 s0 = load_s4(S_buf, k0 + 0u,  j);
+    vec4 s1 = load_s4(S_buf, k0 + 4u,  j);
+    vec4 s2 = load_s4(S_buf, k0 + 8u,  j);
+    vec4 s3 = load_s4(S_buf, k0 + 12u, j);
+    vec4 s4 = load_s4(S_buf, k0 + 16u, j);
+    vec4 s5 = load_s4(S_buf, k0 + 20u, j);
+    vec4 s6 = load_s4(S_buf, k0 + 24u, j);
+    vec4 s7 = load_s4(S_buf, k0 + 28u, j);
+
     for (uint b = 0u; b < pc.B; ++b) {
-        F32Buf S_rd = (pc.mode == 2u && b == 0u) ? S_orig : S_dst;
-        uint qkv_base = b * GDN_CONV_DIM;
-        float q_raw = qkv.data[qkv_base + kh * GDN_DIM + j];
-        float k_raw = qkv.data[qkv_base + GDN_KEY_W + kh * GDN_DIM + j];
-        float v_j   = qkv.data[qkv_base + 2u * GDN_KEY_W + vh * GDN_DIM + j];
+        float q_raw = 0.0;
+        float k_raw = 0.0;
+        float v_j = 0.0;
+        if (k_grp == 0u) {
+            uint qkv_base = b * GDN_CONV_DIM;
+            q_raw = qkv.data[qkv_base + kh * GDN_DIM + j];
+            k_raw = qkv.data[qkv_base + GDN_KEY_W + kh * GDN_DIM + j];
+            v_j   = qkv.data[qkv_base + 2u * GDN_KEY_W + vh * GDN_DIM + j];
 
-        // L2-norm q and k across 128 dims (2 Wave64 subgroups)
-        float qsq = subgroupAdd(q_raw * q_raw);
-        if ((tid & 63u) == 0u) s_sg[sg] = qsq;
-        barrier();
-        float q_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS) * INV_SQRT_128;
-        s_q[j] = q_raw * q_inv;
-
-        float ksq = subgroupAdd(k_raw * k_raw);
-        if ((tid & 63u) == 0u) s_sg[sg] = ksq;
-        barrier();
-        float k_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS);
-        s_k[j] = k_raw * k_inv;
-        barrier();
-
-        float beta = fast_sigmoid(b_buf.data[b * 32u + vh]);
-        float g_val = neg_A * softplus(a_buf.data[b * 32u + vh] + dt_bias_v);
-        float decay = exp(g_val);
-
-        // Pass 1: kv_mem[j] = sum_k (S[k, j] * decay) * k[k]
-        float kv_mem = 0.0;
-        for (uint k = 0u; k < GDN_DIM; ++k) {
-            float s_kj = S_rd.data[k * GDN_DIM + j] * decay;
-            kv_mem = fma(s_kj, s_k[k], kv_mem);
+            float qsq = subgroupAdd(q_raw * q_raw);
+            float ksq = subgroupAdd(k_raw * k_raw);
+            if ((tid & 63u) == 0u) {
+                s_sg[sg]      = qsq;
+                s_sg[2u + sg] = ksq;
+            }
+            if (tid == 0u) {
+                s_beta  = fast_sigmoid(b_buf.data[b * 32u + vh]);
+                s_decay = exp(neg_A * softplus(a_buf.data[b * 32u + vh] + dt_bias_v));
+            }
         }
-        float delta_j = (v_j - kv_mem) * beta;
+        barrier();
 
-        // Pass 2: S[k, j] = S[k, j]*decay + k[k]*delta_j; out[j] = sum_k S_new[k, j] * q[k]
+        if (k_grp == 0u) {
+            float q_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS) * INV_SQRT_128;
+            float k_inv = inversesqrt(s_sg[2] + s_sg[3] + RMS_EPS);
+            s_q[j] = q_raw * q_inv;
+            s_k[j] = k_raw * k_inv;
+            s_v[j] = v_j;
+        }
+        barrier();
+
+        float decay = s_decay;
+        float beta = s_beta;
+
+        // Pass 1 (in registers!): partial kv_mem = sum_{k=k0..k0+31} (S[k,j] * decay) * k[k]
+        float kv_p = (
+            (dot(s0, read_sk4(k0 + 0u))  + dot(s1, read_sk4(k0 + 4u))) +
+            (dot(s2, read_sk4(k0 + 8u))  + dot(s3, read_sk4(k0 + 12u)))
+        ) + (
+            (dot(s4, read_sk4(k0 + 16u)) + dot(s5, read_sk4(k0 + 20u))) +
+            (dot(s6, read_sk4(k0 + 24u)) + dot(s7, read_sk4(k0 + 28u)))
+        );
+        s_red_kv[k_grp][j] = kv_p * decay;
+        barrier();
+
+        float kv_mem = (s_red_kv[0][j] + s_red_kv[1][j]) + (s_red_kv[2][j] + s_red_kv[3][j]);
+        float delta_j = (s_v[j] - kv_mem) * beta;
+
+        // Pass 2 (in registers!): update s0..s7 AND accumulate partial out_j = sum_k S_new[k,j] * q[k]
+        vec4 dvec = vec4(delta_j);
+        vec4 decv = vec4(decay);
+        s0 = fma(read_sk4(k0 + 0u),  dvec, s0 * decv);
+        s1 = fma(read_sk4(k0 + 4u),  dvec, s1 * decv);
+        s2 = fma(read_sk4(k0 + 8u),  dvec, s2 * decv);
+        s3 = fma(read_sk4(k0 + 12u), dvec, s3 * decv);
+        s4 = fma(read_sk4(k0 + 16u), dvec, s4 * decv);
+        s5 = fma(read_sk4(k0 + 20u), dvec, s5 * decv);
+        s6 = fma(read_sk4(k0 + 24u), dvec, s6 * decv);
+        s7 = fma(read_sk4(k0 + 28u), dvec, s7 * decv);
+
+        float out_p = (
+            (dot(s0, read_sq4(k0 + 0u))  + dot(s1, read_sq4(k0 + 4u))) +
+            (dot(s2, read_sq4(k0 + 8u))  + dot(s3, read_sq4(k0 + 12u)))
+        ) + (
+            (dot(s4, read_sq4(k0 + 16u)) + dot(s5, read_sq4(k0 + 20u))) +
+            (dot(s6, read_sq4(k0 + 24u)) + dot(s7, read_sq4(k0 + 28u)))
+        );
+        s_red_out[k_grp][j] = out_p;
+        barrier();
+
         float out_j = 0.0;
-        for (uint k = 0u; k < GDN_DIM; ++k) {
-            float s_new = fma(s_k[k], delta_j, S_rd.data[k * GDN_DIM + j] * decay);
-            S_dst.data[k * GDN_DIM + j] = s_new;
-            out_j = fma(s_new, s_q[k], out_j);
+        if (k_grp == 0u) {
+            out_j = (s_red_out[0][j] + s_red_out[1][j]) + (s_red_out[2][j] + s_red_out[3][j]);
+            float osq = subgroupAdd(out_j * out_j);
+            if ((tid & 63u) == 0u) s_sg[sg] = osq;
         }
+        barrier();
 
-        // Qwen4MoeTextRMSNormGated (plain weight * sigmoid(z))
-        float osq = subgroupAdd(out_j * out_j);
-        if ((tid & 63u) == 0u) s_sg[sg] = osq;
-        barrier();
-        float o_inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(GDN_DIM)) + RMS_EPS);
-        float z_j = z_buf.data[b * GDN_VAL_W + vh * GDN_DIM + j];
-        // Note: Qwen4-35B-A3B config.output_gate_type == "sigmoid" -> norm uses sigmoid(z)!
-        float y_j = (out_j * o_inv * nw_j) * fast_sigmoid(z_j);
-        out_h.data[b * GDN_VAL_W + vh * GDN_DIM + j] = float16_t(y_j);
-        barrier();
+        if (k_grp == 0u) {
+            float o_inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(GDN_DIM)) + RMS_EPS);
+            float z_j = z_buf.data[b * GDN_VAL_W + vh * GDN_DIM + j];
+            float y_j = (out_j * o_inv * nw_j) * fast_sigmoid(z_j);
+            out_h.data[b * GDN_VAL_W + vh * GDN_DIM + j] = float16_t(y_j);
+        }
+        if (b + 1u < pc.B) barrier();
+    }
+
+    // Write final S back to VRAM ONCE (mode == 1 only; verify mode == 2 leaves S untouched!)
+    if (pc.mode == 1u) {
+        store_s4(S_buf, k0 + 0u,  j, s0);
+        store_s4(S_buf, k0 + 4u,  j, s1);
+        store_s4(S_buf, k0 + 8u,  j, s2);
+        store_s4(S_buf, k0 + 12u, j, s3);
+        store_s4(S_buf, k0 + 16u, j, s4);
+        store_s4(S_buf, k0 + 20u, j, s5);
+        store_s4(S_buf, k0 + 24u, j, s6);
+        store_s4(S_buf, k0 + 28u, j, s7);
     }
 }

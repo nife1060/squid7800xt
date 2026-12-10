@@ -2,12 +2,12 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// Exact BF16-weight GEMV for small, accuracy-critical matrices (the MoE router):
+// Exact BF16-weight GEMV for small, accuracy-critical matrices (MoE router, HC block_inject, GDN a/b):
 //   y[b, row] = W[row, :] . x[b, :]     W: [rows, cols] BF16, x: [B, cols] F16, y: [B, rows] F32
 // 4 Wave64 subgroups (256 threads) per output row -> fills all 4 RDNA 3 SIMDs/CU cleanly!
-// Fast path for cols == HIDDEN (2304 = 576 uvec2s = 2*256 + 64): at most 3 coalesced 8-byte uvec2
-// loads per thread (12 VGPRs, zero scratch spills) reused across all B rows; F32 accumulation.
-// Grid: (rows, 1, 1), Local: 256.
+// Supports optional Grid.y batch splitting (when gl_NumWorkGroups.y > 1) so narrow-row matrices like
+// hc.block_inject [4, 8192] saturate all 60 CUs at B=4/8/64 with vectorized 8-byte uvec2 loads!
+// Grid: (rows, gy, 1), Local: 256.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -39,6 +39,12 @@ vec4 unpack_f16x4(uvec2 u) {
 void main() {
     uint row = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
+    uint gy  = gl_NumWorkGroups.y;
+    uint b_chunk = (pc.B + gy - 1u) / gy;
+    uint b_start = gl_WorkGroupID.y * b_chunk;
+    uint b_end   = min(b_start + b_chunk, pc.B);
+    if (b_start >= b_end) return;
+    uint b_len = b_end - b_start;
 
     if (pc.cols == HIDDEN) {
         Uvec2Buf w = Uvec2Buf(pc.w_addr + uint64_t(row) * uint64_t(HIDDEN) * 2ul);
@@ -46,43 +52,66 @@ void main() {
         vec4 w1 = unpack_bf16x4(w.data[tid + 256u]);
         vec4 w2 = (tid < 64u) ? unpack_bf16x4(w.data[tid + 512u]) : vec4(0.0);
 
-        for (uint b = 0u; b < pc.B; ++b) {
+        for (uint b = b_start; b < b_end; ++b) {
             Uvec2Buf x = Uvec2Buf(pc.x_h_addr + uint64_t(b * HIDDEN) * 2ul);
             float acc = dot(w0, unpack_f16x4(x.data[tid]))
                       + dot(w1, unpack_f16x4(x.data[tid + 256u]));
             if (tid < 64u) acc += dot(w2, unpack_f16x4(x.data[tid + 512u]));
             acc = subgroupAdd(acc);
-            if (subgroupElect()) s_part[gl_SubgroupID][b] = acc;
+            if (subgroupElect()) s_part[gl_SubgroupID][b - b_start] = acc;
         }
     } else if (pc.cols == 2048u) {
         Uvec2Buf w = Uvec2Buf(pc.w_addr + uint64_t(row) * 4096ul);
         vec4 w0 = unpack_bf16x4(w.data[tid]);
         vec4 w1 = unpack_bf16x4(w.data[tid + 256u]);
 
-        for (uint b = 0u; b < pc.B; ++b) {
+        for (uint b = b_start; b < b_end; ++b) {
             Uvec2Buf x = Uvec2Buf(pc.x_h_addr + uint64_t(b * 2048u) * 2ul);
             float acc = dot(w0, unpack_f16x4(x.data[tid]))
                       + dot(w1, unpack_f16x4(x.data[tid + 256u]));
             acc = subgroupAdd(acc);
-            if (subgroupElect()) s_part[gl_SubgroupID][b] = acc;
+            if (subgroupElect()) s_part[gl_SubgroupID][b - b_start] = acc;
+        }
+    } else if (pc.cols == 8192u) {
+        // Vectorized 8-byte uvec2 fast path for Qwen4 hc.block_inject [4, 8192]!
+        // Loads W row ONCE into 8 vec4 VGPRs (32 floats/thread x 256 = 8192) reused across b_start..b_end!
+        Uvec2Buf w = Uvec2Buf(pc.w_addr + uint64_t(row) * 16384ul);
+        vec4 w0 = unpack_bf16x4(w.data[tid + 0u]);
+        vec4 w1 = unpack_bf16x4(w.data[tid + 256u]);
+        vec4 w2 = unpack_bf16x4(w.data[tid + 512u]);
+        vec4 w3 = unpack_bf16x4(w.data[tid + 768u]);
+        vec4 w4 = unpack_bf16x4(w.data[tid + 1024u]);
+        vec4 w5 = unpack_bf16x4(w.data[tid + 1280u]);
+        vec4 w6 = unpack_bf16x4(w.data[tid + 1536u]);
+        vec4 w7 = unpack_bf16x4(w.data[tid + 1792u]);
+
+        for (uint b = b_start; b < b_end; ++b) {
+            Uvec2Buf x = Uvec2Buf(pc.x_h_addr + uint64_t(b * 8192u) * 2ul);
+            float acc = (dot(w0, unpack_f16x4(x.data[tid + 0u]))    + dot(w1, unpack_f16x4(x.data[tid + 256u])))
+                      + (dot(w2, unpack_f16x4(x.data[tid + 512u]))  + dot(w3, unpack_f16x4(x.data[tid + 768u])))
+                      + (dot(w4, unpack_f16x4(x.data[tid + 1024u])) + dot(w5, unpack_f16x4(x.data[tid + 1280u])))
+                      + (dot(w6, unpack_f16x4(x.data[tid + 1536u])) + dot(w7, unpack_f16x4(x.data[tid + 1792u])));
+            acc = subgroupAdd(acc);
+            if (subgroupElect()) s_part[gl_SubgroupID][b - b_start] = acc;
         }
     } else {
         U16Buf w = U16Buf(pc.w_addr + uint64_t(row) * uint64_t(pc.cols) * 2ul);
         F16Buf x = F16Buf(pc.x_h_addr);
-        for (uint b = 0u; b < pc.B; ++b) {
+        for (uint b = b_start; b < b_end; ++b) {
             uint xo = b * pc.cols;
             float acc = 0.0;
             for (uint k = tid; k < pc.cols; k += 256u) {
                 acc = fma(bf16_to_f32(w.data[k]), float(x.data[xo + k]), acc);
             }
             acc = subgroupAdd(acc);
-            if (subgroupElect()) s_part[gl_SubgroupID][b] = acc;
+            if (subgroupElect()) s_part[gl_SubgroupID][b - b_start] = acc;
         }
     }
     barrier();
 
-    if (tid < pc.B) {
-        F32Buf(pc.y_addr).data[tid * pc.rows + row] =
+    if (tid < b_len) {
+        uint b = b_start + tid;
+        F32Buf(pc.y_addr).data[b * pc.rows + row] =
             (s_part[0][tid] + s_part[1][tid]) + (s_part[2][tid] + s_part[3][tid]);
     }
 }

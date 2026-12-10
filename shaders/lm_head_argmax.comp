@@ -40,7 +40,8 @@ shared float s_mv[8][16];
 shared int s_mi[8][16];
 
 float gumbel_noise(uint seed, uint pos, uint b, uint row) {
-    uint h = row * 0x9E3779B1u ^ (pos * 0x85EBCA77u) ^ (b * 0xC2B2AE3Du) ^ seed;
+    // Position-coupled hash (pos + b): B=2/4/8 speculative verify gets bit-identical Gumbel draws to B=1!
+    uint h = row * 0x9E3779B1u ^ ((pos + b) * 0x85EBCA77u) ^ seed;
     h ^= h >> 16u;
     h *= 0x7FEB352Du;
     h ^= h >> 15u;

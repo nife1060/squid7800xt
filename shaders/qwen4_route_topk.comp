@@ -3,8 +3,8 @@
 #include "common.glsl"
 
 // Qwen4-35B-A3B Parallel 256-Expert Softmax Top-8 Router + Sorted ExpertGroups Compaction.
-// Exact match to Qwen4MoeTextTopKRouter (softmax -> top-8 -> norm_topk_prob=True).
-// Outputs the EXACT ExpertGroups layout consumed by moe_up.comp & moe_down.comp!
+// Zero local arrays (eliminates RDNA 3 scratch VRAM spills!): packs 8x 3-bit slots into one uint
+// and reads normalized weights straight from LDS s_ws[8][8]!
 // Grid: (1, 1, 1), Local: 256 threads (4 Wave64 subgroups, 1 thread per expert 0..255).
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -35,9 +35,7 @@ void main() {
     F32Buf w_out = F32Buf(pc.out_w_addr);
 
     uint my_tmask = 0u;
-    uint my_slot[8];
-    float my_rw[8];
-    for (uint b = 0u; b < 8u; ++b) { my_slot[b] = 0u; my_rw[b] = 0.0; }
+    uint my_slots_packed = 0u; // 8 x 3-bit slot indices in ONE scalar register (zero scratch spill!)
 
     for (uint b = 0u; b < pc.B; ++b) {
         F32Buf lg = F32Buf(pc.logits_addr + uint64_t(b * Q4_EXPERTS) * 4ul);
@@ -52,7 +50,7 @@ void main() {
         float ss = subgroupAdd(ex);
         if (subgroupElect()) s_sg_val[sg] = ss;
         barrier();
-        float gsum = s_sg_val[0] + s_sg_val[1] + s_sg_val[2] + s_sg_val[3];
+        float gsum = (s_sg_val[0] + s_sg_val[1]) + (s_sg_val[2] + s_sg_val[3]);
         float prob = ex / gsum;
 
         bool alive = true;
@@ -89,19 +87,20 @@ void main() {
             }
             if (int(tid) == we) {
                 my_tmask |= (1u << b);
-                my_slot[b] = k;
-                my_rw[b] = wp;
+                my_slots_packed |= (k << (b * 3u));
             }
             barrier();
         }
 
-        // norm_topk_prob = True (no ROUTE_SCALE!)
+        // norm_topk_prob = True: normalize s_ws[b][0..7] in-place!
         float inv = 1.0 / (chosen_sum + 1e-20);
-        if ((my_tmask & (1u << b)) != 0u) my_rw[b] *= inv;
         if (tid < Q4_TOPK) {
+            float nw = s_ws[b][tid] * inv;
+            s_ws[b][tid] = nw;
             ids_out.data[b * Q4_TOPK + tid] = s_ids[b][tid];
-            w_out.data[b * Q4_TOPK + tid] = s_ws[b][tid] * inv;
+            w_out.data[b * Q4_TOPK + tid] = nw;
         }
+        barrier();
     }
 
     if (pc.groups_addr == 0ul) return;
@@ -126,8 +125,9 @@ void main() {
         g_u32.data[65u + u] = my_tmask;
         for (uint b = 0u; b < pc.B; ++b) {
             if ((my_tmask & (1u << b)) != 0u) {
-                g_u32.data[129u + u * 8u + b] = my_slot[b];
-                g_f32.data[641u + u * 8u + b] = my_rw[b];
+                uint k_slot = (my_slots_packed >> (b * 3u)) & 7u;
+                g_u32.data[129u + u * 8u + b] = k_slot;
+                g_f32.data[641u + u * 8u + b] = s_ws[b][k_slot];
             }
         }
     }

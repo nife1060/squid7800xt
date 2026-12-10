@@ -530,7 +530,7 @@ pub const DFlash2 = struct {
             }, q4c.dflash_head_count + q4c.dflash_kv_head_count, B, 1);
             self.ctx.cmd_compute_barrier(cmd);
 
-            // Sliding-window attention (cached target ctx KV + ephemeral block KV)
+            // GQA-4 Shared Sliding-Window Attention (cached target ctx KV + ephemeral block KV)
             self.dispatch(cmd, self.pipe_ops, Q4DFlashPC{
                 .a0 = self.draft_q,
                 .a1 = self.k_cache[dl],
@@ -542,7 +542,7 @@ pub const DFlash2 = struct {
                 .p0 = if (self.is_causal) 1 else 0,
                 .p1 = 0,
                 .mode = 4,
-            }, q4c.dflash_head_count, B, 1);
+            }, q4c.dflash_kv_head_count * 2, B, 1);
             self.ctx.cmd_compute_barrier(cmd);
 
             // o_proj -> draft_sub_out [8, 2048] F32
@@ -689,22 +689,48 @@ pub const DFlash2 = struct {
         tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
     }
 
-    /// Runs DFlash2 parallel block forward + bilinear CandidateSelector greedy path walk (~3.4 ms total).
-    /// Populates `out_drafts[0..7]` and per-slot softmax confidence `out_probs[0..7]` for Adaptive {2,4,8} verify!
-    pub fn draft_block(self: *DFlash2, anchor_pos: i32, anchor_tok: i32, out_drafts: *[7]i32, out_probs: *[7]f32) void {
+    /// Exact match to lm_head_argmax.comp gumbel_noise(seed, pos, 0, row) for Coupled Gumbel-Max Speculative Decoding!
+    inline fn gumbel_noise_cpu(seed: u32, pos: u32, row: u32) f32 {
+        var h: u32 = (row *% 0x9E3779B1) ^ (pos *% 0x85EBCA77) ^ seed;
+        h ^= h >> 16;
+        h *%= 0x7FEB352D;
+        h ^= h >> 15;
+        h *%= 0x846CA68B;
+        h ^= h >> 16;
+        const u: f32 = std.math.clamp((@as(f32, @floatFromInt(h >> 8)) + 0.5) * (1.0 / 16777216.0), 1e-7, 1.0 - 1e-7);
+        return -@log(-@log(u));
+    }
+
+    /// Runs DFlash2 parallel block forward + bilinear CandidateSelector path walk.
+    /// When `inv_temp > 0`, applies Coupled Gumbel-Max noise matching `lm_head_argmax.comp` bit-for-bit
+    /// so speculative verification at T > 0 is bit-identical to B=1 Gumbel-Max sampling!
+    pub fn draft_block(self: *DFlash2, anchor_pos: i32, anchor_tok: i32, inv_temp: f32, seed: u32, out_drafts: *[7]i32, out_probs: *[7]f32) void {
         self.ctrl.anchor_pos = anchor_pos;
         self.ctrl.draft_tokens[0] = anchor_tok;
         for (1..q4c.dflash_block_size) |i| self.ctrl.draft_tokens[i] = q4c.dflash_mask_token_id;
 
         self.ctx.submit_and_wait(self.cmd_draft);
 
+        const do_gumbel = inv_temp > 0.0;
+
         if (!self.use_selector) {
             for (0..7) |s| {
-                out_drafts[s] = self.ctrl.cand_ids[s][0];
+                const pos_u: u32 = @intCast(anchor_pos + @as(i32, @intCast(s)));
+                var best_k: usize = 0;
+                var best_g: f32 = -std.math.inf(f32);
                 const m = self.ctrl.cand_vals[s][0];
                 var denom: f32 = 0.0;
-                for (0..q4c.dflash_selector_top_k) |k| denom += @exp(self.ctrl.cand_vals[s][k] - m);
-                out_probs[s] = 1.0 / @max(denom, 1.0);
+                for (0..q4c.dflash_selector_top_k) |k| {
+                    const v = self.ctrl.cand_vals[s][k];
+                    denom += @exp((v - m) * (if (do_gumbel) inv_temp else 1.0));
+                    const g = if (do_gumbel) (v * inv_temp + gumbel_noise_cpu(seed, pos_u, @intCast(@max(self.ctrl.cand_ids[s][k], 0)))) else v;
+                    if (g > best_g) {
+                        best_g = g;
+                        best_k = k;
+                    }
+                }
+                out_drafts[s] = self.ctrl.cand_ids[s][best_k];
+                out_probs[s] = @exp((self.ctrl.cand_vals[s][best_k] - m) * (if (do_gumbel) inv_temp else 1.0)) / @max(denom, 1.0);
             }
             return;
         }
@@ -715,6 +741,7 @@ pub const DFlash2 = struct {
         var ctx_vec: [q4c.dflash_selector_rank]f32 = undefined;
         var scores: [q4c.dflash_selector_top_k]f32 = undefined;
         for (0..7) |s| {
+            const pos_u: u32 = @intCast(anchor_pos + @as(i32, @intCast(s)));
             const pred_row = self.pred_cb + @as(usize, @intCast(pred_id)) * q4c.dflash_selector_rank;
             const hp = &self.ctrl.h_proj[s];
             for (0..q4c.dflash_selector_rank) |r| {
@@ -723,6 +750,7 @@ pub const DFlash2 = struct {
 
             var best_k: usize = 0;
             var best_score: f32 = -std.math.inf(f32);
+            var max_raw: f32 = -std.math.inf(f32);
             for (0..q4c.dflash_selector_top_k) |k| {
                 const cid = self.ctrl.cand_ids[s][k];
                 if (cid < 0 or cid >= q4c.vocab_size) {
@@ -740,14 +768,17 @@ pub const DFlash2 = struct {
                 }
                 const sc = self.ctrl.cand_vals[s][k] + dot;
                 scores[k] = sc;
-                if (sc > best_score) {
-                    best_score = sc;
+                if (sc > max_raw) max_raw = sc;
+                const sel_sc = if (do_gumbel) (sc * inv_temp + gumbel_noise_cpu(seed, pos_u, @intCast(cid))) else sc;
+                if (sel_sc > best_score) {
+                    best_score = sel_sc;
                     best_k = k;
                 }
             }
             var denom: f32 = 0.0;
-            for (0..q4c.dflash_selector_top_k) |k| denom += @exp(scores[k] - best_score);
-            out_probs[s] = 1.0 / @max(denom, 1.0);
+            const temp_s = if (do_gumbel) inv_temp else 1.0;
+            for (0..q4c.dflash_selector_top_k) |k| denom += @exp((scores[k] - max_raw) * temp_s);
+            out_probs[s] = @exp((scores[best_k] - max_raw) * temp_s) / @max(denom, 1.0);
             pred_id = self.ctrl.cand_ids[s][best_k];
             out_drafts[s] = pred_id;
             if (self.debug_selector and s < 3) {

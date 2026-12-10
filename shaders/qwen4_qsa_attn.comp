@@ -2,99 +2,232 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// Qwen4-35B-A3B QSA Indexer Scoring + Sparse Attention (16 Q heads, 2 KV heads, head_dim=256)
-// + Sigmoid Output Gate -> attn_out_h [B, 4096] F16!
+// Qwen4-35B-A3B QSA Indexer Scoring + O(N) Radix Top-512 + GQA-8 Shared Split-K Sparse Attention
+// (16 Q heads, 2 KV heads, GQA=8, head_dim=256) + Sigmoid Output Gate -> attn_out_h [B, 4096] F16!
 //
-// mode 0: Indexer block scoring (only needed when complete_blocks > 512).
-//         Computes scores[b, blk] = sum_{h=0..3} relu(dot(q_idx[b,h], k_idx[blk])) / sqrt(128).
-//         Grid: ((max_blocks + 63) / 64, B, 1), Local: 64 threads (1 thread per block? No: 1 WG per 4 blocks
-//         or 1 Wave64 per block -> fast coalesced dot over 128 dims!).
-//         Let's use Grid: (num_blocks, B, 1) capped via loop: Grid: (min(cap/4, 2048), B, 1), Local: 128 threads.
-// mode 1: Select top-512 block indices from scores[b, 0..n_complete-1] into sel_blocks[b, 512] I32.
-//         (When n_complete <= 512, immediately writes 0..n_complete-1 without scoring!)
+// mode 0: Indexer block scoring (only runs when max n_complete > 512).
+//         4 rows share each 128-dim FP16 idx_k load (F16Vec2Buf 4-byte coalesced).
+//         Grid: (score_wgs, (B + 3) / 4, 1), Local: 256 threads (4 Wave64s).
+// mode 1: Exact O(N) 2-pass MSB-first 11-bit Radix Select for top-512 block indices.
+//         Replaces 512 serial full scans with 3 linear scans (~170x less work at 64K/128K!).
 //         Grid: (B, 1, 1), Local: 256 threads.
-// mode 2: Sparse FlashAttention over selected blocks (<= 512 blocks = 2048 tokens) + tail (<= 3 tokens)
-//         + sigmoid output gate -> out_h [B, 4096] F16.
-//         Grid: (16, B, 1) (1 WG per (q_head, b)), Local: 256 threads (1 thread per head_dim element d=0..255).
+// mode 2: GQA-8 Shared Split-K Sparse FlashAttention over <=512 selected 4-token blocks + tail.
+//         4 Wave64s = 8 Q heads (2 Q heads/Wave64, 4 dims/lane) share every 4-token KV block via LDS!
+//         Zero barriers inside QK dot (hardware Wave64 subgroupAdd); 32-bit coalesced Q4_1/BF16 loads.
+//         When n_splits == 1: writes gated F16 output directly to a5 (qsa_attn_h).
+//         When n_splits > 1:  writes partial (o[256], m, l) to a5 (qsa_split_buf).
+//         Grid: (2 * n_splits, B, 1), Local: 256 threads.
+// mode 3: Split-K Merge + Sigmoid Output Gate (only when n_splits > 1).
+//         Grid: (16, B, 1), Local: 256 threads (1 dim/thread).
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC {
-    uint64_t a0; // mode 0: idx_q [B,4,128] F32   | mode 1: scores [B,cap/4] F32  | mode 2: q_in [B,16,256] F32
-    uint64_t a1; // mode 0: idx_k [cap/4,128] F16 | mode 1: sel_blk [B,512] I32   | mode 2: gate [B,16,256] F32
-    uint64_t a2; // mode 0: scores [B,cap/4] F32  | mode 1: d_pos_addr [1] I32    | mode 2: k_cache [2,cap,256] U16
-    uint64_t a3; // mode 0: d_pos_addr [1] I32    |                               | mode 2: v_cache [2,cap,256] U16
-    uint64_t a4; //                                                               | mode 2: sel_blk [B,512] I32
-    uint64_t a5; //                                                               | mode 2: out_h [B,4096] F16
-    uint64_t a6; //                                                               | mode 2: d_pos_addr [1] I32
+    uint64_t a0; // mode0: idx_q   | mode1: scores  | mode2: q_in      | mode3: split_buf
+    uint64_t a1; // mode0: idx_k   | mode1: sel_blk | mode2: gate      | mode3: gate
+    uint64_t a2; // mode0: scores  | mode1: d_pos   | mode2: k_cache   | mode3: out_h
+    uint64_t a3; // mode0: d_pos   |                | mode2: v_cache
+    uint64_t a4; //                                 | mode2: sel_blk
+    uint64_t a5; //                                 | mode2: out_h (n_splits==1) or split_buf (n_splits>1)
+    uint64_t a6; //                                 | mode2: d_pos
     uint B;
     uint cap;
     uint mode;
-    uint kv_fmt; // 0 = BF16, 2 = Q4_1
+    uint kv_fmt;   // 0 = BF16, 2 = Q4_1
+    uint n_splits; // 1, 4, 8, or 16
+    uint pad;
 } pc;
 
 const uint QSA_HEADS = 16u;
 const uint QSA_HDIM = 256u;
 const uint IDX_BUDGET_BLKS = 512u;
+const uint SPLIT_STRIDE = 260u; // o[256] + m + l + 2 pad floats
 const float INV_SQRT_256 = 0.0625;
 const float INV_SQRT_128 = 0.08838834764831845;
 
-shared float s_sg[4];
-shared float s_q[256];
-shared float s_best_v;
-shared int s_best_i;
+// LDS budget: mode 0 uses s_iq (8 KiB); mode 1 uses s_hist (8 KiB); mode 2 uses s_k + s_v (8 KiB).
+// Total static LDS = 16 KiB (well within 64 KiB RDNA 3 CU -> full 4 WGs/CU occupancy!).
+shared uint s_hist[2048];
+shared vec4 s_k[4][64];
+shared vec4 s_v[4][64];
+shared uint s_sg_u[4];
+shared uint s_pivot;
+shared uint s_above;
+shared uint s_out_cnt;
+
+void find_hist_pivot(uint tid, uint sg, uint target) {
+    // Parallel descending suffix-sum over 2048 histogram buckets (256 threads x 8 buckets/thread).
+    uint grp = 255u - tid; // tid=0 -> buckets 2047..2040, tid=255 -> buckets 7..0
+    uint b0 = grp * 8u;
+    uint g_sum = (s_hist[b0 + 7u] + s_hist[b0 + 6u]) + (s_hist[b0 + 5u] + s_hist[b0 + 4u])
+               + (s_hist[b0 + 3u] + s_hist[b0 + 2u]) + (s_hist[b0 + 1u] + s_hist[b0 + 0u]);
+
+    uint sg_inc = subgroupInclusiveAdd(g_sum);
+    if ((tid & 63u) == 63u) s_sg_u[sg] = sg_inc;
+    barrier();
+
+    uint sg_off = 0u;
+    if (sg > 0u) sg_off += s_sg_u[0];
+    if (sg > 1u) sg_off += s_sg_u[1];
+    if (sg > 2u) sg_off += s_sg_u[2];
+
+    uint pref_after = sg_off + sg_inc;
+    uint pref_before = pref_after - g_sum;
+    if (pref_before < target && pref_after >= target) {
+        uint acc = pref_before;
+        for (int j = 7; j >= 0; --j) {
+            uint c = s_hist[b0 + uint(j)];
+            if (acc + c >= target) {
+                s_pivot = b0 + uint(j);
+                s_above = acc;
+                break;
+            }
+            acc += c;
+        }
+    }
+    barrier();
+}
+
+vec4 load_kv_vec4(uint64_t base_addr, uint lane, uint kv_fmt) {
+    if (kv_fmt == 0u) {
+        uvec2 raw = Uvec2Buf(base_addr).data[lane];
+        return vec4(
+            uintBitsToFloat((raw.x & 0xFFFFu) << 16u),
+            uintBitsToFloat(raw.x & 0xFFFF0000u),
+            uintBitsToFloat((raw.y & 0xFFFFu) << 16u),
+            uintBitsToFloat(raw.y & 0xFFFF0000u)
+        );
+    } else {
+        uint g = lane >> 3u; // 0..7 (32-dim group)
+        vec2 ls = unpackHalf2x16(U32Buf(base_addr + 128ul).data[g]);
+        uint w32 = U32Buf(base_addr).data[lane >> 1u];
+        uint p16 = (w32 >> ((lane & 1u) << 4u)) & 0xFFFFu;
+        vec4 q = vec4(
+            float( p16         & 0xFu),
+            float((p16 >> 4u)  & 0xFu),
+            float((p16 >> 8u)  & 0xFu),
+            float((p16 >> 12u) & 0xFu)
+        );
+        return fma(q, vec4(ls.y), vec4(ls.x));
+    }
+}
+
+void store_gated_head(uint64_t gate_addr, uint64_t out_addr, uint b, uint h, uint lane, vec4 o, float l) {
+    float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+    uint base_v4 = (b * QSA_HEADS + h) * 64u + lane;
+    vec4 gv = Vec4Buf(gate_addr).data[base_v4];
+    vec4 y = (o * inv_l) * vec4(
+        fast_sigmoid(gv.x),
+        fast_sigmoid(gv.y),
+        fast_sigmoid(gv.z),
+        fast_sigmoid(gv.w)
+    );
+    uint base_h2 = (b * QSA_HEADS + h) * 128u + lane * 2u;
+    F16Vec2Buf(out_addr).data[base_h2 + 0u] = f16vec2(float16_t(y.x), float16_t(y.y));
+    F16Vec2Buf(out_addr).data[base_h2 + 1u] = f16vec2(float16_t(y.z), float16_t(y.w));
+}
 
 void main() {
     uint tid = gl_LocalInvocationID.x; // 0..255
     uint sg = tid >> 6u;               // 0..3
+    uint lane = tid & 63u;             // 0..63
 
     if (pc.mode == 0u) {
-        // Score all complete blocks [0 .. n_complete) for row b.
-        // Only runs when n_complete > 512 (otherwise mode 1 selects all blocks directly!).
-        uint b = gl_WorkGroupID.y;
-        if (b >= pc.B) return;
-        uint pos = uint(I32Buf(pc.a3).data[0]) + b;
-        uint n_complete = (pos + 1u) >> 2u;
-        if (n_complete <= IDX_BUDGET_BLKS) return;
+        // Score all complete blocks [0 .. n_complete) for up to 4 rows [b0 .. b0+n_rows-1].
+        uint b0 = gl_WorkGroupID.y * 4u;
+        if (b0 >= pc.B) return;
+        uint n_rows = min(4u, pc.B - b0);
+        uint pos0 = uint(I32Buf(pc.a3).data[0]) + b0;
+        uint n_max = (pos0 + n_rows) >> 2u;
+        if (n_max <= IDX_BUDGET_BLKS) return;
 
-        // 4 subgroups in this WG each score 1 block per iteration (64 lanes x 2 elems = 128 dims!).
-        uint lane = tid & 63u;
+        // Preload up to 4 rows x 4 Q heads x 2 floats/lane into registers (<= 32 floats) or LDS.
+        // Using registers for r=0..3: 4 rows * 4 heads * 2 = 32 floats (zero LDS, zero barriers!).
         F32Buf iq = F32Buf(pc.a0);
-        F16Buf ik = F16Buf(pc.a1);
-        F32Buf sc = F32Buf(pc.a2);
         uint max_blks = pc.cap >> 2u;
 
-        // Cache this row's 4 Q heads (4 x 128 = 512 floats) -> load per lane (2 elems per head = 8 regs!).
-        float q0a = iq.data[(b * 4u + 0u) * 128u + lane];
-        float q0b = iq.data[(b * 4u + 0u) * 128u + lane + 64u];
-        float q1a = iq.data[(b * 4u + 1u) * 128u + lane];
-        float q1b = iq.data[(b * 4u + 1u) * 128u + lane + 64u];
-        float q2a = iq.data[(b * 4u + 2u) * 128u + lane];
-        float q2b = iq.data[(b * 4u + 2u) * 128u + lane + 64u];
-        float q3a = iq.data[(b * 4u + 3u) * 128u + lane];
-        float q3b = iq.data[(b * 4u + 3u) * 128u + lane + 64u];
+        uint nc0 = (pos0 + 1u) >> 2u;
+        uint nc1 = (n_rows >= 2u) ? ((pos0 + 2u) >> 2u) : 0u;
+        uint nc2 = (n_rows >= 3u) ? ((pos0 + 3u) >> 2u) : 0u;
+        uint nc3 = (n_rows >= 4u) ? ((pos0 + 4u) >> 2u) : 0u;
+
+        // Load row 0 (always active)
+        uint r0b = (b0 + 0u) * 512u + lane * 2u;
+        vec2 q0_0 = vec2(iq.data[r0b + 0u],   iq.data[r0b + 1u]);
+        vec2 q0_1 = vec2(iq.data[r0b + 128u], iq.data[r0b + 129u]);
+        vec2 q0_2 = vec2(iq.data[r0b + 256u], iq.data[r0b + 257u]);
+        vec2 q0_3 = vec2(iq.data[r0b + 384u], iq.data[r0b + 385u]);
+
+        vec2 q1_0 = vec2(0.0), q1_1 = vec2(0.0), q1_2 = vec2(0.0), q1_3 = vec2(0.0);
+        vec2 q2_0 = vec2(0.0), q2_1 = vec2(0.0), q2_2 = vec2(0.0), q2_3 = vec2(0.0);
+        vec2 q3_0 = vec2(0.0), q3_1 = vec2(0.0), q3_2 = vec2(0.0), q3_3 = vec2(0.0);
+        if (n_rows >= 2u) {
+            uint r1b = (b0 + 1u) * 512u + lane * 2u;
+            q1_0 = vec2(iq.data[r1b + 0u],   iq.data[r1b + 1u]);
+            q1_1 = vec2(iq.data[r1b + 128u], iq.data[r1b + 129u]);
+            q1_2 = vec2(iq.data[r1b + 256u], iq.data[r1b + 257u]);
+            q1_3 = vec2(iq.data[r1b + 384u], iq.data[r1b + 385u]);
+        }
+        if (n_rows >= 3u) {
+            uint r2b = (b0 + 2u) * 512u + lane * 2u;
+            q2_0 = vec2(iq.data[r2b + 0u],   iq.data[r2b + 1u]);
+            q2_1 = vec2(iq.data[r2b + 128u], iq.data[r2b + 129u]);
+            q2_2 = vec2(iq.data[r2b + 256u], iq.data[r2b + 257u]);
+            q2_3 = vec2(iq.data[r2b + 384u], iq.data[r2b + 385u]);
+        }
+        if (n_rows >= 4u) {
+            uint r3b = (b0 + 3u) * 512u + lane * 2u;
+            q3_0 = vec2(iq.data[r3b + 0u],   iq.data[r3b + 1u]);
+            q3_1 = vec2(iq.data[r3b + 128u], iq.data[r3b + 129u]);
+            q3_2 = vec2(iq.data[r3b + 256u], iq.data[r3b + 257u]);
+            q3_3 = vec2(iq.data[r3b + 384u], iq.data[r3b + 385u]);
+        }
+
+        F32Buf sc0 = F32Buf(pc.a2 + uint64_t(b0 + 0u) * uint64_t(max_blks) * 4ul);
+        F32Buf sc1 = F32Buf(pc.a2 + uint64_t(b0 + 1u) * uint64_t(max_blks) * 4ul);
+        F32Buf sc2 = F32Buf(pc.a2 + uint64_t(b0 + 2u) * uint64_t(max_blks) * 4ul);
+        F32Buf sc3 = F32Buf(pc.a2 + uint64_t(b0 + 3u) * uint64_t(max_blks) * 4ul);
 
         uint blk_start = gl_WorkGroupID.x * 4u + sg;
         uint blk_stride = gl_NumWorkGroups.x * 4u;
-        for (uint blk = blk_start; blk < n_complete; blk += blk_stride) {
-            F16Buf ik_blk = F16Buf(pc.a1 + uint64_t(blk) * 128ul * 2ul);
-            float ka = float(ik_blk.data[lane]);
-            float kbv = float(ik_blk.data[lane + 64u]);
+        for (uint blk = blk_start; blk < n_max; blk += blk_stride) {
+            f16vec2 kh = F16Vec2Buf(pc.a1 + uint64_t(blk) * 256ul).data[lane];
+            vec2 kv = vec2(float(kh.x), float(kh.y));
 
-            float d0 = subgroupAdd(fma(q0a, ka, q0b * kbv));
-            float d1 = subgroupAdd(fma(q1a, ka, q1b * kbv));
-            float d2 = subgroupAdd(fma(q2a, ka, q2b * kbv));
-            float d3 = subgroupAdd(fma(q3a, ka, q3b * kbv));
-            if (lane == 0u) {
-                float s = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * INV_SQRT_128;
-                F32Buf(pc.a2 + uint64_t(b) * uint64_t(max_blks) * 4ul).data[blk] = s;
+            if (nc0 > IDX_BUDGET_BLKS && blk < nc0) {
+                float d0 = subgroupAdd(fma(q0_0.x, kv.x, q0_0.y * kv.y));
+                float d1 = subgroupAdd(fma(q0_1.x, kv.x, q0_1.y * kv.y));
+                float d2 = subgroupAdd(fma(q0_2.x, kv.x, q0_2.y * kv.y));
+                float d3 = subgroupAdd(fma(q0_3.x, kv.x, q0_3.y * kv.y));
+                if (lane == 0u) sc0.data[blk] = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * INV_SQRT_128;
+            }
+            if (nc1 > IDX_BUDGET_BLKS && blk < nc1) {
+                float d0 = subgroupAdd(fma(q1_0.x, kv.x, q1_0.y * kv.y));
+                float d1 = subgroupAdd(fma(q1_1.x, kv.x, q1_1.y * kv.y));
+                float d2 = subgroupAdd(fma(q1_2.x, kv.x, q1_2.y * kv.y));
+                float d3 = subgroupAdd(fma(q1_3.x, kv.x, q1_3.y * kv.y));
+                if (lane == 0u) sc1.data[blk] = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * INV_SQRT_128;
+            }
+            if (nc2 > IDX_BUDGET_BLKS && blk < nc2) {
+                float d0 = subgroupAdd(fma(q2_0.x, kv.x, q2_0.y * kv.y));
+                float d1 = subgroupAdd(fma(q2_1.x, kv.x, q2_1.y * kv.y));
+                float d2 = subgroupAdd(fma(q2_2.x, kv.x, q2_2.y * kv.y));
+                float d3 = subgroupAdd(fma(q2_3.x, kv.x, q2_3.y * kv.y));
+                if (lane == 0u) sc2.data[blk] = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * INV_SQRT_128;
+            }
+            if (nc3 > IDX_BUDGET_BLKS && blk < nc3) {
+                float d0 = subgroupAdd(fma(q3_0.x, kv.x, q3_0.y * kv.y));
+                float d1 = subgroupAdd(fma(q3_1.x, kv.x, q3_1.y * kv.y));
+                float d2 = subgroupAdd(fma(q3_2.x, kv.x, q3_2.y * kv.y));
+                float d3 = subgroupAdd(fma(q3_3.x, kv.x, q3_3.y * kv.y));
+                if (lane == 0u) sc3.data[blk] = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * INV_SQRT_128;
             }
         }
         return;
     }
 
     if (pc.mode == 1u) {
-        // Select up to 512 top-scoring block indices into sel_blk[b, 512].
+        // Exact O(N) 2-pass MSB-first 11-bit Radix Top-512 Selection!
         uint b = gl_WorkGroupID.x;
         if (b >= pc.B) return;
         uint pos = uint(I32Buf(pc.a2).data[0]) + b;
@@ -109,144 +242,211 @@ void main() {
             return;
         }
 
-        // Exact iterative top-512 over scores[b, 0..n_complete).
-        // Marks chosen blocks with -1e30 in scores buffer (safe scratch buffer!).
         uint max_blks = pc.cap >> 2u;
         F32Buf sc = F32Buf(pc.a0 + uint64_t(b) * uint64_t(max_blks) * 4ul);
 
-        for (uint k = 0u; k < IDX_BUDGET_BLKS; ++k) {
-            float lmax = -1e30;
-            int lidx = -1;
+        // Pass 1: Histogram top 11 bits (bits 30..20) of non-negative float score
+        for (uint i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;
+        barrier();
+        for (uint blk = tid; blk < n_complete; blk += 256u) {
+            float v = sc.data[blk];
+            uint bits = (v > 0.0) ? floatBitsToUint(v) : 0u;
+            atomicAdd(s_hist[(bits >> 20u) & 2047u], 1u);
+        }
+        barrier();
+        find_hist_pivot(tid, sg, IDX_BUDGET_BLKS);
+        uint pivot_bkt = s_pivot;
+        uint need_eq = IDX_BUDGET_BLKS - s_above;
+
+        // Pass 2: Emit all blocks with bkt > pivot_bkt, and histogram bits 19..9 inside pivot_bkt
+        for (uint i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;
+        if (tid == 0u) s_out_cnt = 0u;
+        barrier();
+        for (uint blk = tid; blk < n_complete; blk += 256u) {
+            float v = sc.data[blk];
+            uint bits = (v > 0.0) ? floatBitsToUint(v) : 0u;
+            uint bkt = (bits >> 20u) & 2047u;
+            if (bkt > pivot_bkt) {
+                uint dst = atomicAdd(s_out_cnt, 1u);
+                if (dst < IDX_BUDGET_BLKS) sel.data[sel_base + dst] = int(blk);
+            } else if (bkt == pivot_bkt) {
+                atomicAdd(s_hist[(bits >> 9u) & 2047u], 1u);
+            }
+        }
+        barrier();
+        find_hist_pivot(tid, sg, need_eq);
+        uint pivot_sub = s_pivot;
+
+        // Pass 3: Emit bkt == pivot_bkt && sub > pivot_sub, then fill remaining ties in (pivot_bkt, pivot_sub)
+        for (uint blk = tid; blk < n_complete; blk += 256u) {
+            float v = sc.data[blk];
+            uint bits = (v > 0.0) ? floatBitsToUint(v) : 0u;
+            if (((bits >> 20u) & 2047u) == pivot_bkt && ((bits >> 9u) & 2047u) > pivot_sub) {
+                uint dst = atomicAdd(s_out_cnt, 1u);
+                if (dst < IDX_BUDGET_BLKS) sel.data[sel_base + dst] = int(blk);
+            }
+        }
+        barrier();
+
+        if (s_out_cnt < IDX_BUDGET_BLKS) {
+            uint target_hi22 = (pivot_bkt << 11u) | pivot_sub;
             for (uint blk = tid; blk < n_complete; blk += 256u) {
                 float v = sc.data[blk];
-                if (v > lmax) {
-                    lmax = v;
-                    lidx = int(blk);
+                uint bits = (v > 0.0) ? floatBitsToUint(v) : 0u;
+                if (((bits >> 9u) & 0x3FFFFFu) == target_hi22) {
+                    uint dst = atomicAdd(s_out_cnt, 1u);
+                    if (dst >= IDX_BUDGET_BLKS) break;
+                    sel.data[sel_base + dst] = int(blk);
                 }
             }
-            // Subgroup reduce (max value, smallest index on tie)
-            for (uint off = 32u; off > 0u; off >>= 1u) {
-                float ov = subgroupShuffleXor(lmax, off);
-                int oi = subgroupShuffleXor(lidx, off);
-                if (ov > lmax || (ov == lmax && oi >= 0 && (lidx < 0 || oi < lidx))) {
-                    lmax = ov;
-                    lidx = oi;
-                }
-            }
-            if ((tid & 63u) == 0u) s_sg[sg] = lmax;
-            barrier();
-            float gmax = max(max(s_sg[0], s_sg[1]), max(s_sg[2], s_sg[3]));
-            uint win_sg = 0u;
-            if (s_sg[1] > s_sg[0]) win_sg = 1u;
-            if (s_sg[2] > s_sg[win_sg]) win_sg = 2u;
-            if (s_sg[3] > s_sg[win_sg]) win_sg = 3u;
-            if (tid == win_sg * 64u) {
-                s_best_v = lmax;
-                s_best_i = lidx;
-            }
-            barrier();
-            if (tid == 0u) {
-                sel.data[sel_base + k] = s_best_i;
-                if (s_best_i >= 0) sc.data[uint(s_best_i)] = -1e30;
-            }
-            barrier();
         }
         return;
     }
 
-    // mode == 2: Sparse FlashAttention (1 WG per (q_head, b), 256 threads = head_dim 256) + sigmoid gate.
-    uint h = gl_WorkGroupID.x; // 0..15
+    if (pc.mode == 2u) {
+        // GQA-8 Shared Split-K Sparse FlashAttention!
+        // Grid = (2 * n_splits, B, 1), Local = 256 (4 Wave64s = 8 Q-heads, 2 Q-heads/Wave64, 4 dims/lane).
+        uint kvh = gl_WorkGroupID.x / pc.n_splits; // 0 or 1
+        uint sp  = gl_WorkGroupID.x - kvh * pc.n_splits;
+        uint b   = gl_WorkGroupID.y;
+        if (kvh >= 2u || b >= pc.B) return;
+
+        uint pos = uint(I32Buf(pc.a6).data[0]) + b;
+        uint n_complete = (pos + 1u) >> 2u;
+        uint n_blks = min(n_complete, IDX_BUDGET_BLKS);
+        uint tail_start = n_complete << 2u;
+        uint tail_len = (pos + 1u) - tail_start; // 0..3 tokens
+
+        uint blk_per_sp = (n_blks + pc.n_splits - 1u) / pc.n_splits;
+        uint bi_start = sp * blk_per_sp;
+        uint bi_end = min(bi_start + blk_per_sp, n_blks);
+
+        uint h0 = kvh * 8u + sg * 2u;
+        uint h1 = h0 + 1u;
+        vec4 q0 = Vec4Buf(pc.a0).data[(b * QSA_HEADS + h0) * 64u + lane] * INV_SQRT_256;
+        vec4 q1 = Vec4Buf(pc.a0).data[(b * QSA_HEADS + h1) * 64u + lane] * INV_SQRT_256;
+
+        float m0 = -1e30, l0 = 0.0;
+        vec4 o0 = vec4(0.0);
+        float m1 = -1e30, l1 = 0.0;
+        vec4 o1 = vec4(0.0);
+
+        I32Buf sel = I32Buf(pc.a4);
+        uint sel_base = b * IDX_BUDGET_BLKS;
+        uint64_t slot_stride = (pc.kv_fmt == 0u) ? 512ul : 160ul;
+        uint64_t kv_head_bytes = uint64_t(kvh) * uint64_t(pc.cap) * slot_stride;
+
+        // 1. Selected 4-token blocks in this split's range
+        for (uint bi = bi_start; bi < bi_end; ++bi) {
+            int blk = sel.data[sel_base + bi];
+            if (blk < 0) continue;
+            uint t = (uint(blk) << 2u) + sg; // 4 subgroups cooperatively load 4 tokens x 64 vec4s = 256 threads!
+            uint64_t off_b = kv_head_bytes + uint64_t(t) * slot_stride;
+            s_k[sg][lane] = load_kv_vec4(pc.a2 + off_b, lane, pc.kv_fmt);
+            s_v[sg][lane] = load_kv_vec4(pc.a3 + off_b, lane, pc.kv_fmt);
+            barrier();
+
+            for (uint sub = 0u; sub < 4u; ++sub) {
+                vec4 kv = s_k[sub][lane];
+                vec4 vv = s_v[sub][lane];
+
+                float sc0 = subgroupAdd(dot(q0, kv));
+                float mn0 = max(m0, sc0);
+                float a0 = exp(m0 - mn0);
+                float p0 = exp(sc0 - mn0);
+                l0 = fma(l0, a0, p0);
+                o0 = fma(o0, vec4(a0), vv * p0);
+                m0 = mn0;
+
+                float sc1 = subgroupAdd(dot(q1, kv));
+                float mn1 = max(m1, sc1);
+                float a1 = exp(m1 - mn1);
+                float p1 = exp(sc1 - mn1);
+                l1 = fma(l1, a1, p1);
+                o1 = fma(o1, vec4(a1), vv * p1);
+                m1 = mn1;
+            }
+            barrier();
+        }
+
+        // 2. Incomplete tail [tail_start .. pos] handled by split 0
+        if (sp == 0u && tail_len > 0u) {
+            if (sg < tail_len) {
+                uint t = tail_start + sg;
+                uint64_t off_b = kv_head_bytes + uint64_t(t) * slot_stride;
+                s_k[sg][lane] = load_kv_vec4(pc.a2 + off_b, lane, pc.kv_fmt);
+                s_v[sg][lane] = load_kv_vec4(pc.a3 + off_b, lane, pc.kv_fmt);
+            }
+            barrier();
+
+            for (uint sub = 0u; sub < tail_len; ++sub) {
+                vec4 kv = s_k[sub][lane];
+                vec4 vv = s_v[sub][lane];
+
+                float sc0 = subgroupAdd(dot(q0, kv));
+                float mn0 = max(m0, sc0);
+                float a0 = exp(m0 - mn0);
+                float p0 = exp(sc0 - mn0);
+                l0 = fma(l0, a0, p0);
+                o0 = fma(o0, vec4(a0), vv * p0);
+                m0 = mn0;
+
+                float sc1 = subgroupAdd(dot(q1, kv));
+                float mn1 = max(m1, sc1);
+                float a1 = exp(m1 - mn1);
+                float p1 = exp(sc1 - mn1);
+                l1 = fma(l1, a1, p1);
+                o1 = fma(o1, vec4(a1), vv * p1);
+                m1 = mn1;
+            }
+        }
+
+        if (pc.n_splits == 1u) {
+            store_gated_head(pc.a1, pc.a5, b, h0, lane, o0, l0);
+            store_gated_head(pc.a1, pc.a5, b, h1, lane, o1, l1);
+        } else {
+            uint64_t sb0 = pc.a5 + uint64_t((b * QSA_HEADS + h0) * pc.n_splits + sp) * uint64_t(SPLIT_STRIDE) * 4ul;
+            Vec4Buf(sb0).data[lane] = o0;
+            if (lane == 0u) {
+                F32Buf(sb0).data[256u] = m0;
+                F32Buf(sb0).data[257u] = l0;
+            }
+            uint64_t sb1 = pc.a5 + uint64_t((b * QSA_HEADS + h1) * pc.n_splits + sp) * uint64_t(SPLIT_STRIDE) * 4ul;
+            Vec4Buf(sb1).data[lane] = o1;
+            if (lane == 0u) {
+                F32Buf(sb1).data[256u] = m1;
+                F32Buf(sb1).data[257u] = l1;
+            }
+        }
+        return;
+    }
+
+    // mode == 3: Split-K Merge + Sigmoid Output Gate -> out_h [B, 4096] F16.
+    // Grid = (16, B, 1), Local = 256 threads (1 thread per dim d = 0..255).
+    uint h = gl_WorkGroupID.x;
     uint b = gl_WorkGroupID.y;
     if (h >= QSA_HEADS || b >= pc.B) return;
 
-    uint kvh = h >> 3u; // 16 Q heads / 2 KV heads = 8 GQA ratio!
-    uint pos = uint(I32Buf(pc.a6).data[0]) + b;
-    uint n_complete = (pos + 1u) >> 2u;
-    uint n_blks = min(n_complete, IDX_BUDGET_BLKS);
-    uint tail_start = n_complete << 2u;
-    uint tail_end = pos + 1u; // inclusive of current token `pos`!
-
-    float q_d = F32Buf(pc.a0).data[(b * QSA_HEADS + h) * QSA_HDIM + tid] * INV_SQRT_256;
-    float g_d = F32Buf(pc.a1).data[(b * QSA_HEADS + h) * QSA_HDIM + tid];
-    I32Buf sel = I32Buf(pc.a4);
-    uint64_t slot_stride = (pc.kv_fmt == 0u) ? (uint64_t(QSA_HDIM) * 2ul) : 160ul;
-    uint64_t kv_head_bytes = uint64_t(kvh) * uint64_t(pc.cap) * slot_stride;
-    uint q4_g = tid >> 5u;
-    uint q4_byte_off = tid >> 1u;
-    uint q4_shift = (tid & 1u) << 2u;
-
+    uint64_t head_base = pc.a0 + uint64_t((b * QSA_HEADS + h) * pc.n_splits) * uint64_t(SPLIT_STRIDE) * 4ul;
     float m = -1e30;
     float l = 0.0;
     float o = 0.0;
 
-    // 1. Selected complete 4-token blocks (at most 512 blocks = 2048 tokens)
-    uint sel_base = b * IDX_BUDGET_BLKS;
-    for (uint bi = 0u; bi < n_blks; ++bi) {
-        int blk = sel.data[sel_base + bi];
-        if (blk < 0) continue;
-        uint tok0 = uint(blk) << 2u;
-        for (uint sub = 0u; sub < 4u; ++sub) {
-            uint t = tok0 + sub;
-            uint64_t off_b = kv_head_bytes + uint64_t(t) * slot_stride;
-            float k_d, v_d;
-            if (pc.kv_fmt == 0u) {
-                k_d = bf16_to_f32(U16Buf(pc.a2 + off_b).data[tid]);
-                v_d = bf16_to_f32(U16Buf(pc.a3 + off_b).data[tid]);
-            } else {
-                vec2 kls = unpackHalf2x16(U32Buf(pc.a2 + off_b + 128ul + uint64_t(q4_g * 4u)).data[0]);
-                uint kq = (uint(U8Buf(pc.a2 + off_b + uint64_t(q4_byte_off)).data[0]) >> q4_shift) & 0xFu;
-                k_d = fma(float(kq), kls.y, kls.x);
-                vec2 vls = unpackHalf2x16(U32Buf(pc.a3 + off_b + 128ul + uint64_t(q4_g * 4u)).data[0]);
-                uint vq = (uint(U8Buf(pc.a3 + off_b + uint64_t(q4_byte_off)).data[0]) >> q4_shift) & 0xFu;
-                v_d = fma(float(vq), vls.y, vls.x);
-            }
-
-            float psum = subgroupAdd(q_d * k_d);
-            if ((tid & 63u) == 0u) s_sg[sg] = psum;
-            barrier();
-            float score = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3];
-
-            float m_new = max(m, score);
-            float alpha = exp(m - m_new);
-            float p = exp(score - m_new);
-            l = fma(l, alpha, p);
-            o = fma(o, alpha, p * v_d);
-            m = m_new;
-            barrier();
-        }
+    for (uint sp = 0u; sp < pc.n_splits; ++sp) {
+        uint64_t sb = head_base + uint64_t(sp) * uint64_t(SPLIT_STRIDE) * 4ul;
+        float ls = F32Buf(sb).data[257u];
+        if (ls <= 0.0) continue;
+        float ms = F32Buf(sb).data[256u];
+        float os = F32Buf(sb).data[tid];
+        float mn = max(m, ms);
+        float a = exp(m - mn);
+        float bw = exp(ms - mn);
+        l = fma(l, a, ls * bw);
+        o = fma(o, a, os * bw);
+        m = mn;
     }
 
-    // 2. Incomplete tail [tail_start .. tail_end) (at most 3 tokens)
-    for (uint t = tail_start; t < tail_end; ++t) {
-        uint64_t off_b = kv_head_bytes + uint64_t(t) * slot_stride;
-        float k_d, v_d;
-        if (pc.kv_fmt == 0u) {
-            k_d = bf16_to_f32(U16Buf(pc.a2 + off_b).data[tid]);
-            v_d = bf16_to_f32(U16Buf(pc.a3 + off_b).data[tid]);
-        } else {
-            vec2 kls = unpackHalf2x16(U32Buf(pc.a2 + off_b + 128ul + uint64_t(q4_g * 4u)).data[0]);
-            uint kq = (uint(U8Buf(pc.a2 + off_b + uint64_t(q4_byte_off)).data[0]) >> q4_shift) & 0xFu;
-            k_d = fma(float(kq), kls.y, kls.x);
-            vec2 vls = unpackHalf2x16(U32Buf(pc.a3 + off_b + 128ul + uint64_t(q4_g * 4u)).data[0]);
-            uint vq = (uint(U8Buf(pc.a3 + off_b + uint64_t(q4_byte_off)).data[0]) >> q4_shift) & 0xFu;
-            v_d = fma(float(vq), vls.y, vls.x);
-        }
-
-        float psum = subgroupAdd(q_d * k_d);
-        if ((tid & 63u) == 0u) s_sg[sg] = psum;
-        barrier();
-        float score = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3];
-
-        float m_new = max(m, score);
-        float alpha = exp(m - m_new);
-        float p = exp(score - m_new);
-        l = fma(l, alpha, p);
-        o = fma(o, alpha, p * v_d);
-        m = m_new;
-        barrier();
-    }
-
-    float attn_out = (l > 0.0) ? (o / l) : 0.0;
-    float gated = attn_out * fast_sigmoid(g_d);
-    F16Buf(pc.a5).data[(b * QSA_HEADS + h) * QSA_HDIM + tid] = float16_t(gated);
+    float g_d = F32Buf(pc.a1).data[(b * QSA_HEADS + h) * QSA_HDIM + tid];
+    float y = ((l > 0.0) ? (o / l) : 0.0) * fast_sigmoid(g_d);
+    F16Buf(pc.a2).data[(b * QSA_HEADS + h) * QSA_HDIM + tid] = float16_t(y);
 }

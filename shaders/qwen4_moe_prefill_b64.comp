@@ -10,9 +10,10 @@
 //   [16640..33023]:      u32 exp_slot[256 * 64]
 //   [33024..49407]:      f32 exp_rw[256 * 64]
 //
-// mode == 0: route_b64   (Grid=(1,1,1), Local=256)   -> 256-expert softmax top-8 + ExpertTable64 + LRU log
-// mode == 1: moe_up_b64  (Grid=(240,1,1), Local=256) -> persistent SwiGLU over active experts x 64 tiles (4 toks/pass)
-// mode == 2: moe_down_b64(Grid=(128,1,1), Local=256) -> zero-atomic LDS s_out[64][16] reduction across active experts
+// mode == 0: route_b64_par (Grid=(64,1,1), Local=256) -> ALL 64 tokens softmax+top-8 in parallel!
+// mode == 3: route_b64_tbl (Grid=(1,1,1), Local=256)  -> zero-barrier LDS scatter into ExpertTable64!
+// mode == 1: moe_up_b64    (Grid=(240,1,1), Local=256)-> persistent SwiGLU over active experts x 64 tiles (4 toks/pass)
+// mode == 2: moe_down_b64  (Grid=(128,1,1), Local=256)-> zero-atomic LDS s_out[64][16] reduction across active experts
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -41,8 +42,11 @@ const uint OFF_RW    = Q4_EXPERTS + 2u * Q4_EXPERTS * B64;
 shared f16vec2 s_e2m1x2[256];
 shared float s_e4m3[256];
 shared float s_out[64][16]; // 4096 B for moe_down_b64
+shared int s_r_ids[512];    // 2048 B for mode 3 table scatter
+shared float s_r_ws[512];   // 2048 B for mode 3 table scatter
 shared float s_sg_val[4];
 shared float s_win_p;
+shared int s_win_e;
 
 float dot16_h2(
     f16vec2 wh0, f16vec2 wh1, f16vec2 wh2, f16vec2 wh3,
@@ -79,67 +83,88 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
 
     if (pc.mode == 0u) {
-        // route_b64: 256 threads own experts 0..255 (4 Wave64 subgroups).
+        // mode 0: Parallel 64-WG softmax + top-8 (1 WG per token b=0..63 across all 60 CUs!).
+        // a0 = logits[64, 256] F32, a1 = out_ids[64, 8] I32, a2 = out_w[64, 8] F32.
+        uint b = gl_WorkGroupID.x;
+        if (b >= B64) return;
+        uint sg = tid >> 6u;
+        F32Buf lg_buf = F32Buf(pc.a0 + uint64_t(b * Q4_EXPERTS) * 4ul);
+        float z = lg_buf.data[tid];
+
+        float sm = subgroupMax(z);
+        if (subgroupElect()) s_sg_val[sg] = sm;
+        barrier();
+        float gmax = max(max(s_sg_val[0], s_sg_val[1]), max(s_sg_val[2], s_sg_val[3]));
+        float ex = exp(z - gmax);
+        float ss = subgroupAdd(ex);
+        if (subgroupElect()) s_sg_val[sg] = ss;
+        barrier();
+        float gsum = (s_sg_val[0] + s_sg_val[1]) + (s_sg_val[2] + s_sg_val[3]);
+        float prob = ex / gsum;
+
+        bool alive = true;
+        float chosen_sum = 0.0;
+        for (uint k = 0u; k < Q4_TOPK; ++k) {
+            float cur = alive ? prob : -1e30;
+            float km = subgroupMax(cur);
+            if (subgroupElect()) s_sg_val[sg] = km;
+            barrier();
+
+            float best = s_sg_val[0];
+            uint win_sg = 0u;
+            if (s_sg_val[1] > best) { best = s_sg_val[1]; win_sg = 1u; }
+            if (s_sg_val[2] > best) { best = s_sg_val[2]; win_sg = 2u; }
+            if (s_sg_val[3] > best) { best = s_sg_val[3]; win_sg = 3u; }
+
+            uvec4 bal = subgroupBallot(alive && (prob == best));
+            if (sg == win_sg) {
+                uint win_lane = subgroupBallotFindLSB(bal);
+                if ((tid & 63u) == win_lane) {
+                    s_win_e = int(tid);
+                    s_win_p = prob;
+                    alive = false;
+                }
+            }
+            barrier();
+            if (tid == 0u) {
+                s_r_ids[k] = s_win_e;
+                s_r_ws[k] = s_win_p;
+            }
+            chosen_sum += s_win_p;
+            barrier();
+        }
+
+        if (tid < Q4_TOPK) {
+            float inv = 1.0 / (chosen_sum + 1e-20);
+            I32Buf(pc.a1).data[b * Q4_TOPK + tid] = s_r_ids[tid];
+            F32Buf(pc.a2).data[b * Q4_TOPK + tid] = s_r_ws[tid] * inv;
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // mode 3: Zero-barrier LDS compaction into ExpertTable64!
+        // Grid: (1, 1, 1), Local: 256 (1 thread per expert e = tid).
+        // a0 = out_ids[64, 8] I32, a1 = out_w[64, 8] F32, a2 = groups_addr (ExpertTable64).
+        I32Buf ids_in = I32Buf(pc.a0);
+        F32Buf ws_in = F32Buf(pc.a1);
+        s_r_ids[tid] = ids_in.data[tid];
+        s_r_ids[tid + 256u] = ids_in.data[tid + 256u];
+        s_r_ws[tid] = ws_in.data[tid];
+        s_r_ws[tid + 256u] = ws_in.data[tid + 256u];
+        barrier();
+
         U32Buf g_u32 = U32Buf(pc.a2);
         F32Buf g_f32 = F32Buf(pc.a2);
-        I32Buf ids_out = I32Buf(pc.a1);
-        uint sg = tid >> 6u;
+        int my_e = int(tid);
         uint my_cnt = 0u;
-
-        for (uint b = 0u; b < B64; ++b) {
-            F32Buf lg_buf = F32Buf(pc.a0 + uint64_t(b * Q4_EXPERTS) * 4ul);
-            float z = lg_buf.data[tid];
-
-            float sm = subgroupMax(z);
-            if (subgroupElect()) s_sg_val[sg] = sm;
-            barrier();
-            float gmax = max(max(s_sg_val[0], s_sg_val[1]), max(s_sg_val[2], s_sg_val[3]));
-            float ex = exp(z - gmax);
-            float ss = subgroupAdd(ex);
-            if (subgroupElect()) s_sg_val[sg] = ss;
-            barrier();
-            float gsum = (s_sg_val[0] + s_sg_val[1]) + (s_sg_val[2] + s_sg_val[3]);
-            float prob = ex / gsum;
-
-            bool alive = true;
-            float chosen_sum = 0.0;
-            bool picked = false;
-            uint my_slot = 0u;
-
-            for (uint k = 0u; k < Q4_TOPK; ++k) {
-                float cur = alive ? prob : -1e30;
-                float km = subgroupMax(cur);
-                if (subgroupElect()) s_sg_val[sg] = km;
-                barrier();
-
-                float best = s_sg_val[0];
-                uint win_sg = 0u;
-                if (s_sg_val[1] > best) { best = s_sg_val[1]; win_sg = 1u; }
-                if (s_sg_val[2] > best) { best = s_sg_val[2]; win_sg = 2u; }
-                if (s_sg_val[3] > best) { best = s_sg_val[3]; win_sg = 3u; }
-
-                uvec4 bal = subgroupBallot(alive && (prob == best));
-                if (sg == win_sg) {
-                    uint win_lane = subgroupBallotFindLSB(bal);
-                    if ((tid & 63u) == win_lane) {
-                        s_win_p = prob;
-                        alive = false;
-                        picked = true;
-                        my_slot = k;
-                        if (pc.a1 != 0ul) ids_out.data[b * Q4_TOPK + k] = int(tid);
-                    }
-                }
-                barrier();
-                chosen_sum += s_win_p;
-                barrier();
-            }
-
-            if (picked) {
-                float inv = 1.0 / (chosen_sum + 1e-20);
-                uint idx = tid * B64 + my_cnt;
-                g_u32.data[OFF_TOK + idx] = b;
-                g_u32.data[OFF_SLOT + idx] = my_slot;
-                g_f32.data[OFF_RW + idx] = prob * inv;
+        uint base_e = tid * B64;
+        for (uint i = 0u; i < 512u; ++i) {
+            if (s_r_ids[i] == my_e) {
+                uint idx = base_e + my_cnt;
+                g_u32.data[OFF_TOK + idx] = i >> 3u;
+                g_u32.data[OFF_SLOT + idx] = i & 7u;
+                g_f32.data[OFF_RW + idx] = s_r_ws[i];
                 my_cnt += 1u;
             }
         }

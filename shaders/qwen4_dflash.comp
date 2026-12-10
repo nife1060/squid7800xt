@@ -49,6 +49,8 @@ const float DF_INV_SQRT_128 = 0.08838834764831845;
 
 shared float s_sg[2];
 shared float s_vec[128];
+shared vec2 s_df_k[2][64];
+shared vec2 s_df_v[2][64];
 
 void apply_full_rope_128(uint tid, float pos_f) {
     // NeoX rotate_half over full 128 dims: pairs (j, j+64)
@@ -208,73 +210,111 @@ void main() {
     }
 
     if (pc.mode == 4u) {
-        // Draft Sliding-Window Attention over cached target context + ephemeral draft block KV!
-        // Grid: (16, 8, 1), Local: 128 threads.
-        // a0 = q [8, 16, 128] F32, a1 = k_cache [2, 2048, 128] U16, a2 = v_cache [2, 2048, 128] U16,
-        // a3 = k_blk [8, 2, 128] F32, a4 = v_blk [8, 2, 128] F32, a5 = out_h [8, 2048] F16,
-        // a6 = d_anchor_pos_addr [1] I32. p0 = is_causal (1 = causal within block, 0 = bidirectional within block).
-        uint h = gl_WorkGroupID.x;
+        // GQA-4 Shared Draft Sliding-Window Attention over cached target context + ephemeral draft block KV!
+        // Grid: (4, 8, 1), Local: 128 threads (2 Wave64s = 4 Q-heads, 2 Q-heads/Wave64, 2 dims/lane).
+        // Zero barriers inside QK dot (hardware Wave64 subgroupAdd); 4x fewer KV reads & barriers!
+        uint kvh = gl_WorkGroupID.x >> 1u;   // 0 or 1
+        uint q_half = gl_WorkGroupID.x & 1u; // 0 or 1
         uint b = gl_WorkGroupID.y;
-        if (h >= DF_HEADS || b >= DF_BLOCK) return;
+        if (kvh >= DF_KV_HEADS || b >= DF_BLOCK) return;
 
-        uint kvh = h >> 3u;
+        uint lane = tid & 63u;
+        uint h0 = kvh * 8u + q_half * 4u + sg * 2u;
+        uint h1 = h0 + 1u;
+
         uint anchor_pos = uint(I32Buf(pc.a6).data[0]);
         uint q_pos = anchor_pos + b;
         uint win_start = (q_pos + 1u > DF_WIN) ? (q_pos + 1u - DF_WIN) : 0u;
         uint blk_end = (pc.p0 != 0u) ? (b + 1u) : DF_BLOCK;
 
-        float q_d = F32Buf(pc.a0).data[(b * DF_HEADS + h) * DF_HDIM + tid] * DF_INV_SQRT_128;
+        F32Buf qbuf = F32Buf(pc.a0);
+        uint q0_off = (b * DF_HEADS + h0) * DF_HDIM + lane * 2u;
+        uint q1_off = (b * DF_HEADS + h1) * DF_HDIM + lane * 2u;
+        vec2 q0 = vec2(qbuf.data[q0_off], qbuf.data[q0_off + 1u]) * DF_INV_SQRT_128;
+        vec2 q1 = vec2(qbuf.data[q1_off], qbuf.data[q1_off + 1u]) * DF_INV_SQRT_128;
+
         uint64_t kv_head_bytes = uint64_t(kvh) * uint64_t(DF_WIN) * uint64_t(DF_HDIM) * 2ul;
 
-        float m = -1e30;
-        float l = 0.0;
-        float o = 0.0;
+        float m0 = -1e30, l0 = 0.0;
+        vec2 o0 = vec2(0.0);
+        float m1 = -1e30, l1 = 0.0;
+        vec2 o1 = vec2(0.0);
 
-        // 1. Target context KV in [win_start .. anchor_pos)
-        for (uint t = win_start; t < anchor_pos; ++t) {
-            uint slot = t & (DF_WIN - 1u);
-            uint64_t off_b = kv_head_bytes + uint64_t(slot) * uint64_t(DF_HDIM) * 2ul;
-            float k_d = bf16_to_f32(U16Buf(pc.a1 + off_b).data[tid]);
-            float v_d = bf16_to_f32(U16Buf(pc.a2 + off_b).data[tid]);
-
-            float psum = subgroupAdd(q_d * k_d);
-            if ((tid & 63u) == 0u) s_sg[sg] = psum;
+        // 1. Target context KV in [win_start .. anchor_pos), 2 tokens per cooperative tile!
+        for (uint t0 = win_start; t0 < anchor_pos; t0 += 2u) {
+            uint n2 = min(2u, anchor_pos - t0);
+            if (sg < n2) {
+                uint slot = (t0 + sg) & (DF_WIN - 1u);
+                uint64_t off_b = kv_head_bytes + uint64_t(slot) * uint64_t(DF_HDIM) * 2ul;
+                uint kr = U32Buf(pc.a1 + off_b).data[lane];
+                uint vr = U32Buf(pc.a2 + off_b).data[lane];
+                s_df_k[sg][lane] = vec2(uintBitsToFloat((kr & 0xFFFFu) << 16u), uintBitsToFloat(kr & 0xFFFF0000u));
+                s_df_v[sg][lane] = vec2(uintBitsToFloat((vr & 0xFFFFu) << 16u), uintBitsToFloat(vr & 0xFFFF0000u));
+            }
             barrier();
-            float score = s_sg[0] + s_sg[1];
 
-            float m_new = max(m, score);
-            float alpha = exp(m - m_new);
-            float p = exp(score - m_new);
-            l = fma(l, alpha, p);
-            o = fma(o, alpha, p * v_d);
-            m = m_new;
+            for (uint sub = 0u; sub < n2; ++sub) {
+                vec2 kv = s_df_k[sub][lane];
+                vec2 vv = s_df_v[sub][lane];
+
+                float sc0 = subgroupAdd(dot(q0, kv));
+                float mn0 = max(m0, sc0);
+                float a0 = exp(m0 - mn0);
+                float p0 = exp(sc0 - mn0);
+                l0 = fma(l0, a0, p0);
+                o0 = fma(o0, vec2(a0), vv * p0);
+                m0 = mn0;
+
+                float sc1 = subgroupAdd(dot(q1, kv));
+                float mn1 = max(m1, sc1);
+                float a1 = exp(m1 - mn1);
+                float p1 = exp(sc1 - mn1);
+                l1 = fma(l1, a1, p1);
+                o1 = fma(o1, vec2(a1), vv * p1);
+                m1 = mn1;
+            }
             barrier();
         }
 
-        // 2. Ephemeral draft block KV [0 .. blk_end)
+        // 2. Ephemeral draft block KV [0 .. blk_end), 2 tokens per tile!
         F32Buf kb = F32Buf(pc.a3);
         F32Buf vb = F32Buf(pc.a4);
-        for (uint j = 0u; j < blk_end; ++j) {
-            uint idx = (j * DF_KV_HEADS + kvh) * DF_HDIM + tid;
-            float k_d = kb.data[idx];
-            float v_d = vb.data[idx];
-
-            float psum = subgroupAdd(q_d * k_d);
-            if ((tid & 63u) == 0u) s_sg[sg] = psum;
+        for (uint j0 = 0u; j0 < blk_end; j0 += 2u) {
+            uint n2 = min(2u, blk_end - j0);
+            if (sg < n2) {
+                uint idx = ((j0 + sg) * DF_KV_HEADS + kvh) * DF_HDIM + lane * 2u;
+                s_df_k[sg][lane] = vec2(kb.data[idx], kb.data[idx + 1u]);
+                s_df_v[sg][lane] = vec2(vb.data[idx], vb.data[idx + 1u]);
+            }
             barrier();
-            float score = s_sg[0] + s_sg[1];
 
-            float m_new = max(m, score);
-            float alpha = exp(m - m_new);
-            float p = exp(score - m_new);
-            l = fma(l, alpha, p);
-            o = fma(o, alpha, p * v_d);
-            m = m_new;
+            for (uint sub = 0u; sub < n2; ++sub) {
+                vec2 kv = s_df_k[sub][lane];
+                vec2 vv = s_df_v[sub][lane];
+
+                float sc0 = subgroupAdd(dot(q0, kv));
+                float mn0 = max(m0, sc0);
+                float a0 = exp(m0 - mn0);
+                float p0 = exp(sc0 - mn0);
+                l0 = fma(l0, a0, p0);
+                o0 = fma(o0, vec2(a0), vv * p0);
+                m0 = mn0;
+
+                float sc1 = subgroupAdd(dot(q1, kv));
+                float mn1 = max(m1, sc1);
+                float a1 = exp(m1 - mn1);
+                float p1 = exp(sc1 - mn1);
+                l1 = fma(l1, a1, p1);
+                o1 = fma(o1, vec2(a1), vv * p1);
+                m1 = mn1;
+            }
             barrier();
         }
 
-        float attn_out = (l > 0.0) ? (o / l) : 0.0;
-        F16Buf(pc.a5).data[(b * DF_HEADS + h) * DF_HDIM + tid] = float16_t(attn_out);
+        vec2 y0 = (l0 > 0.0) ? (o0 / l0) : vec2(0.0);
+        vec2 y1 = (l1 > 0.0) ? (o1 / l1) : vec2(0.0);
+        F16Vec2Buf(pc.a5).data[(b * DF_HEADS + h0) * 64u + lane] = f16vec2(float16_t(y0.x), float16_t(y0.y));
+        F16Vec2Buf(pc.a5).data[(b * DF_HEADS + h1) * 64u + lane] = f16vec2(float16_t(y1.x), float16_t(y1.y));
         return;
     }
 

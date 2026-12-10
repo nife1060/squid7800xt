@@ -1,0 +1,153 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Fused Qwen4 Hyper-Connection Up-Projection + Stream Mix (replaces ops mode 2 + hc.up GEMV + ops mode 3!):
+//   1. Loads hc_mid[b0..b0+SPEC_B-1, 0..255] into LDS while applying silu(v * 0.25) -> f16vec2.
+//   2. For each stream s=0..3, computes dot(hc.up[s*2048 + d, 0..255], s_mid) in 1 single NVFP4 block/lane16!
+//   3. Accumulates mean_s(sigmoid(up[s]) * h_norm_h[s]) -> sub_in_h[b, d] F16.
+// Eliminates 162 dispatches + 162 compute barriers + hc_mid_h / hc_up / h_norm_f VRAM traffic per forward!
+//
+// Grid: (2048 / 16 = 128, B / SPEC_B, 1), Local: 256 threads (Wave64).
+// For B=1,2,4,8: Grid=(128, 1, 1) with SPEC_B=B. For B=64: Grid=(128, 8, 1) with SPEC_B=8!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_B = 1u;
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;        // hc.up.data   [8192, 128] U8 (16 uvec2s/row)
+    uint64_t s_addr;        // hc.up.scales [8192, 16]  U8
+    uint64_t hc_mid_addr;   // [B, 256] F32
+    uint64_t h_norm_h_addr; // [B, 8192] F16
+    uint64_t sub_in_h_addr; // [B, 2048] F16
+    float global_scale;
+    uint pad;
+} pc;
+
+const uint Q4_HIDDEN = 2048u;
+const uint Q4_HC = 4u;
+const uint Q4_HC_DIM = 8192u;
+const uint Q4_HC_LOW = 256u;
+
+shared f16vec2 s_e2m1x2[256];
+shared float s_e4m3[256];
+shared f16vec2 s_mid[SPEC_B][128]; // <= 4 KiB LDS (at SPEC_B=8)!
+
+float dot16_mid(
+    f16vec2 wh0, f16vec2 wh1, f16vec2 wh2, f16vec2 wh3,
+    f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
+    uint b, uint base
+) {
+    f16vec2 p0 = wh0 * s_mid[b][base + 0u];
+    f16vec2 p1 = wh1 * s_mid[b][base + 1u];
+    p0 = fma(wh2, s_mid[b][base + 2u], p0);
+    p1 = fma(wh3, s_mid[b][base + 3u], p1);
+    p0 = fma(wh4, s_mid[b][base + 4u], p0);
+    p1 = fma(wh5, s_mid[b][base + 5u], p1);
+    p0 = fma(wh6, s_mid[b][base + 6u], p0);
+    p1 = fma(wh7, s_mid[b][base + 7u], p1);
+    f16vec2 s2 = p0 + p1;
+    return float(s2.x) + float(s2.y);
+}
+
+float reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b_base = gl_WorkGroupID.y * SPEC_B;
+
+    // 1. Build LUTs + load hc_mid[b_base .. b_base+SPEC_B-1] into LDS with fused silu(x * 0.25)
+    s_e2m1x2[tid] = f16vec2(E2M1_LUT[tid & 0xFu], E2M1_LUT[(tid >> 4u) & 0xFu]);
+    s_e4m3[tid] = decode_e4m3(tid) * pc.global_scale;
+
+    F32Buf mid_buf = F32Buf(pc.hc_mid_addr);
+    const uint total_pairs = SPEC_B * 128u;
+    for (uint i = tid; i < total_pairs; i += 256u) {
+        uint lb = i >> 7u;
+        uint c  = i & 127u;
+        uint off = (b_base + lb) * Q4_HC_LOW + c * 2u;
+        float v0 = mid_buf.data[off + 0u] * 0.25;
+        float v1 = mid_buf.data[off + 1u] * 0.25;
+        s_mid[lb][c] = f16vec2(float16_t(v0 * fast_sigmoid(v0)), float16_t(v1 * fast_sigmoid(v1)));
+    }
+    barrier();
+
+    uint row_in_wg = tid >> 4u; // 0..15
+    uint lane16 = tid & 15u;    // 0..15 (16 lanes x 16 elems = 256 -> 1 single NVFP4 block per lane!)
+    uint d = gl_WorkGroupID.x * 16u + row_in_wg;
+    if (d >= Q4_HIDDEN) return;
+
+    Uvec2Buf w_all = Uvec2Buf(pc.w_addr);
+    U8Buf s_all = U8Buf(pc.s_addr);
+    F16Buf hn = F16Buf(pc.h_norm_h_addr);
+    uint xb = lane16 * 8u;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
+
+    for (uint s = 0u; s < Q4_HC; ++s) {
+        uint row = s * Q4_HIDDEN + d;
+        uint blk_idx = row * 16u + lane16;
+        uvec2 w8 = w_all.data[blk_idx];
+        float sc = s_e4m3[uint(s_all.data[blk_idx])];
+
+        f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
+        f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
+        f16vec2 wh2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu];
+        f16vec2 wh3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu];
+        f16vec2 wh4 = s_e2m1x2[w8.y & 0xFFu];
+        f16vec2 wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
+        f16vec2 wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
+        f16vec2 wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+
+        float u0 = reduce16(dot16_mid(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, 0u, xb) * sc);
+        if (lane16 == 0u) acc0 = fma(fast_sigmoid(u0), float(hn.data[(b_base + 0u) * Q4_HC_DIM + row]), acc0);
+
+        if (SPEC_B >= 2u) {
+            float u1 = reduce16(dot16_mid(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, 1u, xb) * sc);
+            if (lane16 == 0u) acc1 = fma(fast_sigmoid(u1), float(hn.data[(b_base + 1u) * Q4_HC_DIM + row]), acc1);
+        }
+        if (SPEC_B >= 4u) {
+            float u2 = reduce16(dot16_mid(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, 2u, xb) * sc);
+            float u3 = reduce16(dot16_mid(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, 3u, xb) * sc);
+            if (lane16 == 0u) {
+                acc2 = fma(fast_sigmoid(u2), float(hn.data[(b_base + 2u) * Q4_HC_DIM + row]), acc2);
+                acc3 = fma(fast_sigmoid(u3), float(hn.data[(b_base + 3u) * Q4_HC_DIM + row]), acc3);
+            }
+        }
+        if (SPEC_B >= 8u) {
+            float u4 = reduce16(dot16_mid(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, 4u, xb) * sc);
+            float u5 = reduce16(dot16_mid(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, 5u, xb) * sc);
+            float u6 = reduce16(dot16_mid(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, 6u, xb) * sc);
+            float u7 = reduce16(dot16_mid(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, 7u, xb) * sc);
+            if (lane16 == 0u) {
+                acc4 = fma(fast_sigmoid(u4), float(hn.data[(b_base + 4u) * Q4_HC_DIM + row]), acc4);
+                acc5 = fma(fast_sigmoid(u5), float(hn.data[(b_base + 5u) * Q4_HC_DIM + row]), acc5);
+                acc6 = fma(fast_sigmoid(u6), float(hn.data[(b_base + 6u) * Q4_HC_DIM + row]), acc6);
+                acc7 = fma(fast_sigmoid(u7), float(hn.data[(b_base + 7u) * Q4_HC_DIM + row]), acc7);
+            }
+        }
+    }
+
+    if (lane16 == 0u) {
+        F16Buf oh = F16Buf(pc.sub_in_h_addr);
+        oh.data[(b_base + 0u) * Q4_HIDDEN + d] = float16_t(acc0 * 0.25);
+        if (SPEC_B >= 2u) oh.data[(b_base + 1u) * Q4_HIDDEN + d] = float16_t(acc1 * 0.25);
+        if (SPEC_B >= 4u) {
+            oh.data[(b_base + 2u) * Q4_HIDDEN + d] = float16_t(acc2 * 0.25);
+            oh.data[(b_base + 3u) * Q4_HIDDEN + d] = float16_t(acc3 * 0.25);
+        }
+        if (SPEC_B >= 8u) {
+            oh.data[(b_base + 4u) * Q4_HIDDEN + d] = float16_t(acc4 * 0.25);
+            oh.data[(b_base + 5u) * Q4_HIDDEN + d] = float16_t(acc5 * 0.25);
+            oh.data[(b_base + 6u) * Q4_HIDDEN + d] = float16_t(acc6 * 0.25);
+            oh.data[(b_base + 7u) * Q4_HIDDEN + d] = float16_t(acc7 * 0.25);
+        }
+    }
+}

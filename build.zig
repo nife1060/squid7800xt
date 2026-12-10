@@ -35,6 +35,7 @@ const shaders = [_]ShaderSpec{
     .{ .name = "spv_linear_wmma_nvfp4", .src = "shaders/linear_wmma_nvfp4.comp", .out = "linear_wmma_nvfp4.spv" },
     .{ .name = "spv_moe_prefill_b64", .src = "shaders/moe_prefill_b64.comp", .out = "moe_prefill_b64.spv" },
     .{ .name = "spv_qwen4_ops", .src = "shaders/qwen4_ops.comp", .out = "qwen4_ops.spv" },
+    .{ .name = "spv_qwen4_hc_up_mix", .src = "shaders/qwen4_hc_up_mix.comp", .out = "qwen4_hc_up_mix.spv" },
     .{ .name = "spv_qwen4_ple", .src = "shaders/qwen4_ple.comp", .out = "qwen4_ple.spv" },
     .{ .name = "spv_qwen4_gdn", .src = "shaders/qwen4_gdn.comp", .out = "qwen4_gdn.spv" },
     .{ .name = "spv_qwen4_route_topk", .src = "shaders/qwen4_route_topk.comp", .out = "qwen4_route_topk.spv" },

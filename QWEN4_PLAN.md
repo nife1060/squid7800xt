@@ -100,3 +100,24 @@ Target checkpoints (downloaded into `models/`):
   2. Dynamic LRU VRAM expert cache with async promotion between decode steps (target `>= 95%` VRAM hit rate).
   3. `DFlash2` block-diffusion drafter (`~165 MiB` VRAM, DDR5 codebooks, `block_size=8` verify with `SPEC_B=8` + `PromptLookupIndex`).
   4. Full RX 7800 XT hill-climb & quality eval (`score` + needle-in-a-haystack up to 128K+).
+
+---
+
+## 6. Track 1 RDNA 3 Hill-Climb Results (`Exps 17–20`, RX 7800 XT + 7800X3D)
+
+| Metric | Milestone 3 Baseline | Post-Hill-Climb (Exp 20) | Speedup |
+| :--- | ---: | ---: | ---: |
+| `B=1` decode (`pos=128`) | `15.40 ms` (`64.9 tok/s`) | **`13.37 ms` (`74.8 tok/s`)** | **+15.3%** |
+| `B=1` decode (`pos=65,408` @64K) | `~55.8 ms` (`17.9 tok/s`) | **`14.02 ms` (`71.3 tok/s`)** | **3.98×** |
+| `B=4` verify (`pos=128`) | `28.92 ms` | **`25.43 ms`** | **+13.7%** |
+| `B=64` prefill (`pos=128`) | `203.23 ms` (`314.9 tok/s`) | **`157.75 ms` (`405.7 tok/s`)** | **+28.8%** |
+| `B=64` prefill (`pos=65,408` @64K) | `~308 ms` (`208 tok/s`) | **`180.34 ms` (`354.9 tok/s`)** | **+70.6%** |
+| 32K sustained prefill (`longctx`) | `255.5 tok/s` (@4K) | **`412.4 tok/s`** (@32K) | **+61.4%** |
+| End-to-end 256-tok codegen (`mtp=7`, warm LRU) | `93.61 tok/s` | **`103.99 tok/s`** | **+11.1%** |
+| Sampled `T=0.7` (`mtp=7`, Coupled Gumbel-Max) | fallback to `B=1` (`AL=1.0`) | **Enabled (`AL=2.24`, bit-exact)** | — |
+
+Key changes kept (logged in `ledger.jsonl` Exps 17–20):
+- **Exp 17 (`qwen4_qsa_attn.comp`):** O(N) 2-pass 11-bit MSB Radix Top-512 + 4-row-shared `F16Vec2Buf` indexer + GQA-8 shared Split-K Sparse FlashAttention (`64K QSA: 41.0 -> 1.35 ms`, **30.4× faster**).
+- **Exp 18 (`qwen4_gdn.comp`):** 512-thread register-resident GDN state (`8 vec4` VGPRs, zero scratch writeback in verify; `B=64 GDN: 33.4 -> 9.86 ms`, **3.39× faster**).
+- **Exp 19 (`qwen4_hc_up_mix.comp`, `qwen4_ops.comp`, `qwen4_route_topk.comp`, `qwen4_moe_prefill_b64.comp`):** Fused HC up+mix + fused `shared_add` into `Vec4Buf` `hc_inject` (202 fewer dispatches/barriers), eliminated `my_slot[8]`/`my_rw[8]` scratch spills (`B=8 route_topk: 7.16 -> 0.84 ms`, **8.5× faster**), parallelized 64-WG `route_b64`.
+- **Exp 20 (`linear_nvfp4.comp`, `linear_bf16.comp`, `qwen4_dflash.comp`, `lm_head_argmax.comp`, `qwen4_dflash.zig`):** Narrow `B=64` `Grid.y` tiling (`hc_read B=64: 36.5 -> 9.65 ms`, **4.0× faster**), vectorized `cols==8192` BF16 path, GQA-4 2-token tiled draft attention (`5.84 ms` at full 2K window), and Coupled Gumbel-Max Speculative Decoding for `T > 0`. Verified Inkling-2-Mini `attncheck` zero regression (`7.654e-4`).
