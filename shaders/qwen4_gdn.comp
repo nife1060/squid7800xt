@@ -1,0 +1,148 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Qwen4-35B-A3B Gated DeltaNet (30 layers):
+//   mode 0: Causal depthwise conv1d (k=4, 8192 channels) + SiLU + conv state shift.
+//           Grid: (8192 / 128 = 64, 1, 1), Local: 128 threads.
+//   mode 1: Fused L2-norm Q/K + Gated Delta-Rule State Update (S[32, 128, 128] F32)
+//           + Qwen4MoeTextRMSNormGated (plain weight * sigmoid(z)) -> out_h [B, 4096] F16.
+//           Grid: (32, 1, 1) (1 WG per value head vh=0..31), Local: 128 threads (1 thread per v_dim col j=0..127).
+//
+// Matches refs/qwen4/modeling_qwen4_moe.py Qwen4MoeTextGatedDeltaNet & torch_recurrent_gated_delta_rule.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a0; // mode 0: qkv_in [B,8192] F32      | mode 1: qkv_conv [B,8192] F32
+    uint64_t a1; // mode 0: conv1d_w [8192,4] BF16   | mode 1: z_in [B,4096] F32
+    uint64_t a2; // mode 0: conv_state [3,8192] F32  | mode 1: a_in [B,32] F32
+    uint64_t a3; // mode 0: qkv_conv_out [B,8192] F32| mode 1: b_in [B,32] F32
+    uint64_t a4; //                                  | mode 1: a_log [32] F32
+    uint64_t a5; //                                  | mode 1: dt_bias [32] F32
+    uint64_t a6; //                                  | mode 1: norm_w [128] F32
+    uint64_t a7; //                                  | mode 1: state_S [32,128,128] F32 (in-place)
+    uint64_t a8; //                                  | mode 1: out_h [B,4096] F16
+    uint B;
+    uint mode;
+} pc;
+
+const uint GDN_CONV_DIM = 8192u;
+const uint GDN_KEY_W = 2048u;
+const uint GDN_VAL_W = 4096u;
+const uint GDN_DIM = 128u;
+const float INV_SQRT_128 = 0.08838834764831845;
+
+shared float s_q[128];
+shared float s_k[128];
+shared float s_sg[2];
+
+float softplus(float x) {
+    return (x > 20.0) ? x : log(1.0 + exp(x));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+
+    if (pc.mode == 0u) {
+        uint c = gl_WorkGroupID.x * 128u + tid;
+        if (c >= GDN_CONV_DIM) return;
+        F32Buf src = F32Buf(pc.a0);
+        U16Buf cw = U16Buf(pc.a1);
+        F32Buf st = F32Buf(pc.a2); // [3, 8192]: st[0]=t-3, st[1]=t-2, st[2]=t-1
+        F32Buf dst = F32Buf(pc.a3);
+
+        float w0 = bf16_to_f32(cw.data[c * 4u + 0u]);
+        float w1 = bf16_to_f32(cw.data[c * 4u + 1u]);
+        float w2 = bf16_to_f32(cw.data[c * 4u + 2u]);
+        float w3 = bf16_to_f32(cw.data[c * 4u + 3u]);
+
+        float s0 = st.data[0u * GDN_CONV_DIM + c];
+        float s1 = st.data[1u * GDN_CONV_DIM + c];
+        float s2 = st.data[2u * GDN_CONV_DIM + c];
+
+        for (uint b = 0u; b < pc.B; ++b) {
+            uint idx = b * GDN_CONV_DIM + c;
+            float x = src.data[idx];
+            float cv = fma(w0, s0, fma(w1, s1, fma(w2, s2, w3 * x)));
+            dst.data[idx] = cv * fast_sigmoid(cv);
+            s0 = s1;
+            s1 = s2;
+            s2 = x;
+        }
+        st.data[0u * GDN_CONV_DIM + c] = s0;
+        st.data[1u * GDN_CONV_DIM + c] = s1;
+        st.data[2u * GDN_CONV_DIM + c] = s2;
+        return;
+    }
+
+    // mode == 1: Gated Delta Rule + RMSNormGated for value head vh = 0..31, column j = tid (0..127).
+    uint vh = gl_WorkGroupID.x; // 0..31
+    uint kh = vh >> 1u;         // 0..15 (repeat_interleave(2))
+    uint j = tid;               // 0..127 (v_dim column owned by this thread)
+    uint sg = tid >> 6u;        // 0 or 1 (2 Wave64 subgroups)
+
+    F32Buf qkv = F32Buf(pc.a0);
+    F32Buf z_buf = F32Buf(pc.a1);
+    F32Buf a_buf = F32Buf(pc.a2);
+    F32Buf b_buf = F32Buf(pc.a3);
+    float a_log_v = F32Buf(pc.a4).data[vh];
+    float dt_bias_v = F32Buf(pc.a5).data[vh];
+    float nw_j = F32Buf(pc.a6).data[j];
+    F32Buf S_buf = F32Buf(pc.a7 + uint64_t(vh) * uint64_t(GDN_DIM * GDN_DIM) * 4ul);
+    F16Buf out_h = F16Buf(pc.a8);
+
+    float neg_A = -exp(a_log_v);
+
+    for (uint b = 0u; b < pc.B; ++b) {
+        uint qkv_base = b * GDN_CONV_DIM;
+        float q_raw = qkv.data[qkv_base + kh * GDN_DIM + j];
+        float k_raw = qkv.data[qkv_base + GDN_KEY_W + kh * GDN_DIM + j];
+        float v_j   = qkv.data[qkv_base + 2u * GDN_KEY_W + vh * GDN_DIM + j];
+
+        // L2-norm q and k across 128 dims (2 Wave64 subgroups)
+        float qsq = subgroupAdd(q_raw * q_raw);
+        if ((tid & 63u) == 0u) s_sg[sg] = qsq;
+        barrier();
+        float q_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS) * INV_SQRT_128;
+        s_q[j] = q_raw * q_inv;
+
+        float ksq = subgroupAdd(k_raw * k_raw);
+        if ((tid & 63u) == 0u) s_sg[sg] = ksq;
+        barrier();
+        float k_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS);
+        s_k[j] = k_raw * k_inv;
+        barrier();
+
+        float beta = fast_sigmoid(b_buf.data[b * 32u + vh]);
+        float g_val = neg_A * softplus(a_buf.data[b * 32u + vh] + dt_bias_v);
+        float decay = exp(g_val);
+
+        // Pass 1: kv_mem[j] = sum_k (S[k, j] * decay) * k[k]
+        float kv_mem = 0.0;
+        for (uint k = 0u; k < GDN_DIM; ++k) {
+            float s_kj = S_buf.data[k * GDN_DIM + j] * decay;
+            kv_mem = fma(s_kj, s_k[k], kv_mem);
+        }
+        float delta_j = (v_j - kv_mem) * beta;
+
+        // Pass 2: S[k, j] = S[k, j]*decay + k[k]*delta_j; out[j] = sum_k S_new[k, j] * q[k]
+        float out_j = 0.0;
+        for (uint k = 0u; k < GDN_DIM; ++k) {
+            float s_new = fma(s_k[k], delta_j, S_buf.data[k * GDN_DIM + j] * decay);
+            S_buf.data[k * GDN_DIM + j] = s_new;
+            out_j = fma(s_new, s_q[k], out_j);
+        }
+
+        // Qwen4MoeTextRMSNormGated (plain weight * sigmoid(z))
+        float osq = subgroupAdd(out_j * out_j);
+        if ((tid & 63u) == 0u) s_sg[sg] = osq;
+        barrier();
+        float o_inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(GDN_DIM)) + RMS_EPS);
+        float z_j = z_buf.data[b * GDN_VAL_W + vh * GDN_DIM + j];
+        // Note: Qwen4-35B-A3B config.output_gate_type == "sigmoid" -> norm uses sigmoid(z)!
+        float y_j = (out_j * o_inv * nw_j) * fast_sigmoid(z_j);
+        out_h.data[b * GDN_VAL_W + vh * GDN_DIM + j] = float16_t(y_j);
+        barrier();
+    }
+}

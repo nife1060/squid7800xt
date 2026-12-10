@@ -2,6 +2,10 @@ const std = @import("std");
 const constants = @import("constants.zig");
 const engine_mod = @import("engine.zig");
 const model_arch = @import("model_arch.zig");
+const qwen4_constants = @import("qwen4_constants.zig");
+const qwen4_engine = @import("qwen4_engine.zig");
+const qwen4_tokenizer = @import("qwen4_tokenizer.zig");
+const qwen4_weights = @import("qwen4_weights.zig");
 const safetensors = @import("safetensors.zig");
 const tiger = @import("tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
@@ -127,6 +131,15 @@ fn stream_print_cb(ctx_raw: *anyopaque, token_id: i32) bool {
     return true;
 }
 
+fn qwen4_stream_print_cb(ctx_raw: *anyopaque, token_id: i32) bool {
+    const tok: *const qwen4_tokenizer.Qwen4Tokenizer = @ptrCast(@alignCast(ctx_raw));
+    const bytes = tok.decode_token_bytes(token_id, false);
+    if (bytes.len > 0) {
+        tiger.write_handle_all(tiger.GetStdHandle(tiger.STD_OUTPUT_HANDLE), bytes);
+    }
+    return true;
+}
+
 pub fn main() void {
     var args: CliArgs = .{};
     args.parse();
@@ -145,6 +158,33 @@ pub fn main() void {
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
         tiger.print_stdout("[inspect] dir={s} arch={s}\n", .{ model_dir, arch.name() });
+        if (arch == .qwen4_moe) {
+            tiger.print_stdout("[qwen4] layers={d} hidden={d} experts={d} slot_bytes={d}\n", .{
+                qwen4_constants.layer_count,
+                qwen4_constants.hidden_dim,
+                qwen4_constants.expert_count,
+                qwen4_constants.expert_slot_bytes,
+            });
+            var qtok: qwen4_tokenizer.Qwen4Tokenizer = .{};
+            if (qtok.load(model_dir)) {
+                defer qtok.deinit();
+                var scr = tokenizer_mod.TokenizerScratch.init();
+                defer scr.deinit();
+                var pbuf: [4096]u8 = undefined;
+                var w = tiger.ByteWriter.init(&pbuf);
+                qwen4_tokenizer.Qwen4Tokenizer.render_single_user_prompt(&w, "Write a Python LRU cache with tests. 2026!", "off");
+                var ids: [512]i32 = undefined;
+                const n = qtok.encode_into(w.slice(), true, &scr, &ids);
+                tiger.print_stdout("[qwen4_tok] encoded {d} tokens:", .{n});
+                for (ids[0..n]) |id| tiger.print_stdout(" {d}", .{id});
+                tiger.print_stdout("\n[qwen4_tok] roundtrip: ", .{});
+                for (ids[0..n]) |id| {
+                    const b = qtok.decode_token_bytes(id, false);
+                    tiger.write_handle_all(tiger.GetStdHandle(tiger.STD_OUTPUT_HANDLE), b);
+                }
+                tiger.print_stdout("\n", .{});
+            }
+        }
         var st: safetensors.ShardedSafetensors = .{};
         if (!st.open_dir(model_dir, false)) {
             tiger.print_stderr("[inspect] Failed to open safetensors in {s}\n", .{model_dir});
@@ -170,9 +210,20 @@ pub fn main() void {
     if (std.mem.eql(u8, subcmd, "load")) {
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
-        if (arch != .inkling2) {
-            tiger.print_stderr("[load] Detected arch={s}; Qwen4-MoE engine backend is in progress (Milestone 2). Use `inspect` to verify shard/tensor loading.\n", .{arch.name()});
-            std.process.exit(2);
+        if (arch == .qwen4_moe) {
+            var qtok: qwen4_tokenizer.Qwen4Tokenizer = .{};
+            tiger.assert(qtok.load(model_dir));
+            defer qtok.deinit();
+
+            var ctx: vk.Context = .{};
+            ctx.init();
+            defer ctx.deinit();
+
+            var qw: qwen4_weights.Qwen4ModelWeights = .{};
+            tiger.assert(qw.load(&ctx, model_dir, null, 768 * 1024 * 1024));
+            defer qw.deinit();
+            tiger.print_stdout("[load] Qwen4-35B-A3B SUCCESS!\n", .{});
+            return;
         }
         var tok: tokenizer_mod.Tokenizer = .{};
         tiger.assert(tok.load(model_dir));
@@ -193,13 +244,9 @@ pub fn main() void {
         const is_score = std.mem.eql(u8, subcmd, "score");
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
-        if (arch != .inkling2) {
-            tiger.print_stderr("[main] Detected arch={s} in {s}; Qwen4-MoE inference backend is next (Milestone 2).\n", .{ arch.name(), model_dir });
-            std.process.exit(2);
-        }
         var prompt_text: []const u8 = "Write a Python LRU cache with tests.";
         var max_tokens: u32 = 256;
-        var ctx_len: u32 = 65536;
+        var ctx_len: u32 = if (arch == .qwen4_moe) 8192 else 65536;
         var runs: u32 = 3;
         var mtp: u32 = 7;
         var draft_vocab: u32 = 49152;
@@ -211,7 +258,7 @@ pub fn main() void {
         var host: []const u8 = "127.0.0.1";
         var port: u16 = 8000;
         var api_key: []const u8 = "";
-        var model_name: []const u8 = "inkling-2-mini";
+        var model_name: []const u8 = arch.default_model_name();
         var no_prefix_cache: bool = false;
         var expert_tier: ?u32 = null; // null = auto (size from VRAM budget and --ctx)
         var kv_format: constants.KVFormat = .q4;
@@ -288,6 +335,100 @@ pub fn main() void {
                 ai += 1;
                 effort = args.slices[ai];
             }
+        }
+
+        if (arch == .qwen4_moe) {
+            if (!std.mem.eql(u8, subcmd, "generate") and !std.mem.eql(u8, subcmd, "bench")) {
+                tiger.print_stderr("[qwen4] Subcommand '{s}' not yet wired for Qwen4-MoE (use `generate`, `bench`, `load`, or `inspect`).\n", .{subcmd});
+                std.process.exit(2);
+            }
+            var qtok: qwen4_tokenizer.Qwen4Tokenizer = .{};
+            tiger.assert(qtok.load(model_dir));
+            defer qtok.deinit();
+
+            var ctx: vk.Context = .{};
+            ctx.init();
+            defer ctx.deinit();
+
+            var qw: qwen4_weights.Qwen4ModelWeights = .{};
+            const vram_exp_override: ?u32 = if (expert_tier) |hi| (qwen4_constants.expert_count - @min(hi, qwen4_constants.expert_count)) else null;
+            const rt_reserve = qwen4_engine.Qwen4Engine.estimate_runtime_vram_bytes(ctx_len);
+            tiger.assert(qw.load(&ctx, model_dir, vram_exp_override, rt_reserve));
+            defer qw.deinit();
+
+            var qeng: qwen4_engine.Qwen4Engine = .{};
+            qeng.init(&ctx, &qw, ctx_len);
+            qeng.sample_params = .{ .temperature = temperature, .seed = seed };
+            defer qeng.deinit();
+
+            var scratch = tokenizer_mod.TokenizerScratch.init();
+            defer scratch.deinit();
+            var tmpl_buf: [65536]u8 = undefined;
+            var writer = tiger.ByteWriter.init(&tmpl_buf);
+            qwen4_tokenizer.Qwen4Tokenizer.render_single_user_prompt(&writer, prompt_text, effort);
+
+            const prompt_ids = tiger.alloc_host_zeroed(i32, 32768);
+            defer tiger.free_host_slice(i32, prompt_ids);
+            const n_prompt = qtok.encode_into(writer.slice(), true, &scratch, prompt_ids);
+            tiger.assert(n_prompt > 0);
+            tiger.print_stdout("[qwen4 prompt] len={d} ids:", .{n_prompt});
+            for (prompt_ids[0..@min(n_prompt, 32)]) |id| tiger.print_stdout(" {d}", .{id});
+            tiger.print_stdout("\n", .{});
+
+            const out_buf = tiger.alloc_host_zeroed(i32, @max(max_tokens, 64));
+            defer tiger.free_host_slice(i32, out_buf);
+
+            if (std.mem.eql(u8, subcmd, "generate")) {
+                tiger.print_stdout("\n--- Output ---\n", .{});
+                const st = qeng.generate(prompt_ids[0..n_prompt], max_tokens, out_buf, qwen4_stream_print_cb, @ptrCast(&qtok));
+                const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
+                const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
+                const total_e = qw.experts.total_hits + qw.experts.total_misses;
+                const hit_pct: f64 = if (total_e > 0) (100.0 * @as(f64, @floatFromInt(qw.experts.total_hits)) / @as(f64, @floatFromInt(total_e))) else 100.0;
+                tiger.print_stdout(
+                    "\n--- Stats ---\n[qwen4 gen] prompt={d} gen={d} prefill={d:.2}ms ({d:.1} tok/s) decode={d:.2}ms speed={d:.2} tok/s | LRU VRAM hit={d:.1}% (promos={d})\n",
+                    .{
+                        st.prompt_tokens,
+                        st.generated_tokens,
+                        st.prefill_ms,
+                        @as(f64, @floatFromInt(st.prompt_tokens)) * 1000.0 / @max(st.prefill_ms, 0.01),
+                        st.decode_ms,
+                        tps,
+                        hit_pct,
+                        qw.experts.total_promotions,
+                    },
+                );
+                return;
+            }
+
+            // bench: 1 warmup + N runs median (shows warm LRU expert cache hit rate!)
+            _ = qeng.generate(prompt_ids[0..n_prompt], @min(64, max_tokens), out_buf, null, null);
+            var speeds: [64]f64 = undefined;
+            const n_runs: usize = @min(@max(runs, 1), 64);
+            var r: usize = 0;
+            while (r < n_runs) : (r += 1) {
+                qw.experts.total_hits = 0;
+                qw.experts.total_misses = 0;
+                qw.experts.total_promotions = 0;
+                const st = qeng.generate(prompt_ids[0..n_prompt], max_tokens, out_buf, null, null);
+                const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
+                const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
+                const total_e = qw.experts.total_hits + qw.experts.total_misses;
+                const hit_pct: f64 = if (total_e > 0) (100.0 * @as(f64, @floatFromInt(qw.experts.total_hits)) / @as(f64, @floatFromInt(total_e))) else 100.0;
+                speeds[r] = tps;
+                tiger.print_stdout("  run {d}: gen={d} prefill={d:.2}ms decode={d:.2}ms -> {d:.2} tok/s | LRU VRAM hit={d:.1}% (promos={d})\n", .{
+                    r + 1, st.generated_tokens, st.prefill_ms, st.decode_ms, tps, hit_pct, qw.experts.total_promotions,
+                });
+            }
+            var ii: usize = 1;
+            while (ii < n_runs) : (ii += 1) {
+                const k = speeds[ii];
+                var jj = ii;
+                while (jj > 0 and speeds[jj - 1] > k) : (jj -= 1) speeds[jj] = speeds[jj - 1];
+                speeds[jj] = k;
+            }
+            tiger.print_stdout("[qwen4 bench] MEDIAN decode: {d:.2} tok/s\n", .{speeds[n_runs / 2]});
+            return;
         }
 
         if (is_score) {

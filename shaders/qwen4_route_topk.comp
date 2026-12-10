@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Qwen4-35B-A3B Parallel 256-Expert Softmax Top-8 Router + Sorted ExpertGroups Compaction.
+// Exact match to Qwen4MoeTextTopKRouter (softmax -> top-8 -> norm_topk_prob=True).
+// Outputs the EXACT ExpertGroups layout consumed by moe_up.comp & moe_down.comp!
+// Grid: (1, 1, 1), Local: 256 threads (4 Wave64 subgroups, 1 thread per expert 0..255).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t logits_addr;    // [B, 256] F32
+    uint64_t out_ids_addr;   // [B, 8] I32 (also logged for CPU LRU expert cache!)
+    uint64_t out_w_addr;     // [B, 8] F32
+    uint64_t groups_addr;    // ExpertGroups buffer
+    uint B;                  // 1..8
+} pc;
+
+const uint Q4_EXPERTS = 256u;
+const uint Q4_TOPK = 8u;
+
+shared float s_sg_val[4];
+shared int s_win_e;
+shared float s_win_p;
+shared int s_ids[8][Q4_TOPK];
+shared float s_ws[8][Q4_TOPK];
+shared uint s_sg_cnt[4];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint sg = tid >> 6u;               // 0..3
+
+    I32Buf ids_out = I32Buf(pc.out_ids_addr);
+    F32Buf w_out = F32Buf(pc.out_w_addr);
+
+    uint my_tmask = 0u;
+    uint my_slot[8];
+    float my_rw[8];
+    for (uint b = 0u; b < 8u; ++b) { my_slot[b] = 0u; my_rw[b] = 0.0; }
+
+    for (uint b = 0u; b < pc.B; ++b) {
+        F32Buf lg = F32Buf(pc.logits_addr + uint64_t(b * Q4_EXPERTS) * 4ul);
+        float z = lg.data[tid];
+
+        // Exact softmax over 256 experts across 4 Wave64 subgroups.
+        float sm = subgroupMax(z);
+        if (subgroupElect()) s_sg_val[sg] = sm;
+        barrier();
+        float gmax = max(max(s_sg_val[0], s_sg_val[1]), max(s_sg_val[2], s_sg_val[3]));
+        float ex = exp(z - gmax);
+        float ss = subgroupAdd(ex);
+        if (subgroupElect()) s_sg_val[sg] = ss;
+        barrier();
+        float gsum = s_sg_val[0] + s_sg_val[1] + s_sg_val[2] + s_sg_val[3];
+        float prob = ex / gsum;
+
+        bool alive = true;
+        float chosen_sum = 0.0;
+        for (uint k = 0u; k < Q4_TOPK; ++k) {
+            float cur = alive ? prob : -1e30;
+            float km = subgroupMax(cur);
+            if (subgroupElect()) s_sg_val[sg] = km;
+            barrier();
+
+            float best = s_sg_val[0];
+            uint win_sg = 0u;
+            if (s_sg_val[1] > best) { best = s_sg_val[1]; win_sg = 1u; }
+            if (s_sg_val[2] > best) { best = s_sg_val[2]; win_sg = 2u; }
+            if (s_sg_val[3] > best) { best = s_sg_val[3]; win_sg = 3u; }
+
+            uvec4 bal = subgroupBallot(alive && (prob == best));
+            if (sg == win_sg) {
+                uint win_lane = subgroupBallotFindLSB(bal);
+                if ((tid & 63u) == win_lane) {
+                    s_win_e = int(tid);
+                    s_win_p = prob;
+                    alive = false;
+                }
+            }
+            barrier();
+
+            int we = s_win_e;
+            float wp = s_win_p;
+            chosen_sum += wp;
+            if (tid == 0u) {
+                s_ids[b][k] = we;
+                s_ws[b][k] = wp;
+            }
+            if (int(tid) == we) {
+                my_tmask |= (1u << b);
+                my_slot[b] = k;
+                my_rw[b] = wp;
+            }
+            barrier();
+        }
+
+        // norm_topk_prob = True (no ROUTE_SCALE!)
+        float inv = 1.0 / (chosen_sum + 1e-20);
+        if ((my_tmask & (1u << b)) != 0u) my_rw[b] *= inv;
+        if (tid < Q4_TOPK) {
+            ids_out.data[b * Q4_TOPK + tid] = s_ids[b][tid];
+            w_out.data[b * Q4_TOPK + tid] = s_ws[b][tid] * inv;
+        }
+    }
+
+    if (pc.groups_addr == 0ul) return;
+    uint is_used = (my_tmask != 0u) ? 1u : 0u;
+    uint sg_off = subgroupExclusiveAdd(is_used);
+    uint sg_tot = subgroupAdd(is_used);
+    if (subgroupElect()) s_sg_cnt[sg] = sg_tot;
+    barrier();
+
+    U32Buf g_u32 = U32Buf(pc.groups_addr);
+    F32Buf g_f32 = F32Buf(pc.groups_addr);
+    if (tid == 0u) {
+        g_u32.data[0u] = s_sg_cnt[0] + s_sg_cnt[1] + s_sg_cnt[2] + s_sg_cnt[3];
+    }
+    if (is_used != 0u) {
+        uint prefix = 0u;
+        if (sg >= 1u) prefix += s_sg_cnt[0];
+        if (sg >= 2u) prefix += s_sg_cnt[1];
+        if (sg >= 3u) prefix += s_sg_cnt[2];
+        uint u = prefix + sg_off;
+        g_u32.data[1u + u] = tid;
+        g_u32.data[65u + u] = my_tmask;
+        for (uint b = 0u; b < pc.B; ++b) {
+            if ((my_tmask & (1u << b)) != 0u) {
+                g_u32.data[129u + u * 8u + b] = my_slot[b];
+                g_f32.data[641u + u * 8u + b] = my_rw[b];
+            }
+        }
+    }
+}

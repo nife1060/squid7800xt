@@ -1,0 +1,133 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Qwen4-35B-A3B Layer-1 PLE / Engram Gating + Dilated Causal Conv1d (k=4, dilation=3, state_len=9).
+// Matches refs/qwen4/modeling_qwen4_moe.py Qwen4MoeTextPLELayer.forward byte-for-byte.
+//
+// mode 0: Per-stream RMSNorm(key, query), signed-sqrt gate, gated_value, RMSNorm(conv).
+//         Grid: (4, B, 1), Local: 64 threads (Wave64).
+// mode 1: Dilated depthwise conv1d (k=4, d=3, state_len=9) + SiLU + residual add into hyper[B, 8192].
+//         Grid: (8192 / 64 = 128, 1, 1), Local: 64 threads (processes tokens 0..B-1 sequentially per channel).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a0; // mode 0: ple_k [B,8192] F32   | mode 1: hyper [B,8192] F32 (in-place)
+    uint64_t a1; // mode 0: ple_v [B,2048] F32   | mode 1: gv [B,8192] F32
+    uint64_t a2; // mode 0: hyper [B,8192] F32   | mode 1: gv_norm [B,8192] F32
+    uint64_t a3; // mode 0: norm_key [8192] BF16 | mode 1: conv1d_w [8192,4] BF16
+    uint64_t a4; // mode 0: norm_qry [8192] BF16 | mode 1: conv_state [9,8192] F32
+    uint64_t a5; // mode 0: norm_cnv [8192] BF16 | mode 1: unused
+    uint64_t a6; // mode 0: out_gv [B,8192] F32
+    uint64_t a7; // mode 0: out_gvn [B,8192] F32
+    uint B;
+    uint mode;
+} pc;
+
+const uint Q4_HIDDEN = 2048u;
+const uint Q4_HC = 4u;
+const uint Q4_HC_DIM = 8192u;
+const float INV_SQRT_2048 = 0.02209708691207961;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        uint s = gl_WorkGroupID.x; // 0..3
+        uint b = gl_WorkGroupID.y;
+        if (s >= Q4_HC || b >= pc.B) return;
+
+        uint base = b * Q4_HC_DIM + s * Q4_HIDDEN;
+        uint wbase = s * Q4_HIDDEN;
+        F32Buf pk = F32Buf(pc.a0);
+        F32Buf pv = F32Buf(pc.a1);
+        F32Buf hyp = F32Buf(pc.a2);
+        U16Buf nk = U16Buf(pc.a3);
+        U16Buf nq = U16Buf(pc.a4);
+        U16Buf nc = U16Buf(pc.a5);
+        F32Buf out_gv = F32Buf(pc.a6);
+        F32Buf out_gvn = F32Buf(pc.a7);
+
+        float sq_k = 0.0;
+        float sq_q = 0.0;
+        for (uint d = tid; d < Q4_HIDDEN; d += 64u) {
+            float kv = pk.data[base + d];
+            float qv = hyp.data[base + d];
+            sq_k = fma(kv, kv, sq_k);
+            sq_q = fma(qv, qv, sq_q);
+        }
+        float inv_k = inversesqrt(subgroupAdd(sq_k) * (1.0 / float(Q4_HIDDEN)) + RMS_EPS);
+        float inv_q = inversesqrt(subgroupAdd(sq_q) * (1.0 / float(Q4_HIDDEN)) + RMS_EPS);
+
+        float dot_kq = 0.0;
+        for (uint d = tid; d < Q4_HIDDEN; d += 64u) {
+            float kn = pk.data[base + d] * inv_k * (1.0 + bf16_to_f32(nk.data[wbase + d]));
+            float qn = hyp.data[base + d] * inv_q * (1.0 + bf16_to_f32(nq.data[wbase + d]));
+            dot_kq = fma(kn, qn, dot_kq);
+        }
+        float g = subgroupAdd(dot_kq) * INV_SQRT_2048;
+        float sg = (g >= 0.0) ? 1.0 : -1.0;
+        float g_eff = fast_sigmoid(sg * sqrt(max(abs(g), 1e-6)));
+
+        float sq_gv = 0.0;
+        for (uint d = tid; d < Q4_HIDDEN; d += 64u) {
+            float v = g_eff * pv.data[b * Q4_HIDDEN + d];
+            out_gv.data[base + d] = v;
+            sq_gv = fma(v, v, sq_gv);
+        }
+        float inv_gv = inversesqrt(subgroupAdd(sq_gv) * (1.0 / float(Q4_HIDDEN)) + RMS_EPS);
+        for (uint d = tid; d < Q4_HIDDEN; d += 64u) {
+            float w = 1.0 + bf16_to_f32(nc.data[wbase + d]);
+            out_gvn.data[base + d] = out_gv.data[base + d] * inv_gv * w;
+        }
+        return;
+    }
+
+    // mode == 1: Dilated depthwise causal conv1d (k=4, dilation=3, state_len=9) + SiLU + add to hyper.
+    uint c = gl_WorkGroupID.x * 64u + tid;
+    if (c >= Q4_HC_DIM) return;
+
+    F32Buf hyp = F32Buf(pc.a0);
+    F32Buf gv = F32Buf(pc.a1);
+    F32Buf gvn = F32Buf(pc.a2);
+    U16Buf cw = U16Buf(pc.a3);
+    F32Buf st = F32Buf(pc.a4); // [9, 8192] F32: st[0] = oldest (t-9), st[8] = newest (t-1)
+
+    float w0 = bf16_to_f32(cw.data[c * 4u + 0u]);
+    float w1 = bf16_to_f32(cw.data[c * 4u + 1u]);
+    float w2 = bf16_to_f32(cw.data[c * 4u + 2u]);
+    float w3 = bf16_to_f32(cw.data[c * 4u + 3u]);
+
+    float s0 = st.data[0u * Q4_HC_DIM + c];
+    float s1 = st.data[1u * Q4_HC_DIM + c];
+    float s2 = st.data[2u * Q4_HC_DIM + c];
+    float s3 = st.data[3u * Q4_HC_DIM + c];
+    float s4 = st.data[4u * Q4_HC_DIM + c];
+    float s5 = st.data[5u * Q4_HC_DIM + c];
+    float s6 = st.data[6u * Q4_HC_DIM + c];
+    float s7 = st.data[7u * Q4_HC_DIM + c];
+    float s8 = st.data[8u * Q4_HC_DIM + c];
+
+    for (uint b = 0u; b < pc.B; ++b) {
+        uint idx = b * Q4_HC_DIM + c;
+        float x = gvn.data[idx];
+        // Causal dilated taps: t-9 (s0), t-6 (s3), t-3 (s6), t (x).
+        float cv = fma(w0, s0, fma(w1, s3, fma(w2, s6, w3 * x)));
+        float cv_act = cv * fast_sigmoid(cv);
+        hyp.data[idx] += gv.data[idx] + cv_act;
+
+        // Shift 9-element state left by 1
+        s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; s7 = s8; s8 = x;
+    }
+
+    st.data[0u * Q4_HC_DIM + c] = s0;
+    st.data[1u * Q4_HC_DIM + c] = s1;
+    st.data[2u * Q4_HC_DIM + c] = s2;
+    st.data[3u * Q4_HC_DIM + c] = s3;
+    st.data[4u * Q4_HC_DIM + c] = s4;
+    st.data[5u * Q4_HC_DIM + c] = s5;
+    st.data[6u * Q4_HC_DIM + c] = s6;
+    st.data[7u * Q4_HC_DIM + c] = s7;
+    st.data[8u * Q4_HC_DIM + c] = s8;
+}

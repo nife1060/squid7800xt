@@ -1,0 +1,193 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Qwen4-35B-A3B QSA Prep & KV/Indexer Store (10 full_attention layers):
+//   mode 0: Main QSA Q/K/V prep:
+//           - Split q_proj [B, 16, 512] -> Q [B, 16, 256] + gate [B, 16, 256]
+//           - Gemma (1+w) q_norm / k_norm on head_dim=256
+//           - Partial RoPE on dims [0..64) with rope_theta = 1e7 (NeoX rotate_half!)
+//           - Store K and V into head-major BF16 KV cache [2][cap][256] U16!
+//           Grid: (18, B, 1) (WGs 0..15 = Q heads, 16..17 = KV heads), Local: 256 threads.
+//   mode 1: QSA Indexer Q/K prep & 4-token block compression:
+//           - Normalize 4 Q heads (idx_q_norm, 1+w) + partial RoPE [0..64) -> idx_q_out [B, 4, 128] F32
+//           - Append raw K [128] into 4-token tail; on every 4th token (pos % 4 == 3),
+//             mean-pool 4 Ks -> idx_k_norm (1+w) -> partial RoPE at block start pos (blk*4)
+//             -> store into idx_k_cache [cap/4, 128] F16!
+//           Grid: (1, 1, 1), Local: 128 threads (processes B tokens sequentially to keep 4-token tail exact).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a0; // mode 0: q_proj [B,8192] F32   | mode 1: idx_qk [B,640] F32
+    uint64_t a1; // mode 0: k_proj [B,512] F32    | mode 1: idx_q_norm [128] F32
+    uint64_t a2; // mode 0: v_proj [B,512] F32    | mode 1: idx_k_norm [128] F32
+    uint64_t a3; // mode 0: q_norm [256] F32      | mode 1: idx_q_out [B,4,128] F32
+    uint64_t a4; // mode 0: k_norm [256] F32      | mode 1: idx_tail [4,128] F32 (in-place)
+    uint64_t a5; // mode 0: q_out [B,16,256] F32  | mode 1: idx_k_cache [cap/4,128] F16
+    uint64_t a6; // mode 0: gate_out [B,16,256]F32| mode 1: d_pos_addr [1] I32
+    uint64_t a7; // mode 0: k_cache [2,cap,256]U16| mode 1: unused
+    uint64_t a8; // mode 0: v_cache [2,cap,256]U16| mode 1: unused
+    uint64_t a9; // mode 0: d_pos_addr [1] I32    | mode 1: unused
+    uint B;
+    uint cap;
+    uint mode;
+} pc;
+
+const uint QSA_HEADS = 16u;
+const uint QSA_KV_HEADS = 2u;
+const uint QSA_HDIM = 256u;
+const uint QSA_ROPE_DIM = 64u;
+const uint IDX_Q_HEADS = 4u;
+const uint IDX_HDIM = 128u;
+const float Q4_ROPE_THETA = 10000000.0;
+
+shared float s_sg[4];
+shared float s_vec[256];
+
+void apply_partial_rope_64(uint tid, float pos_f) {
+    // s_vec[0..63] holds the rotary prefix; NeoX rotate_half pairs (j, j+32).
+    if (tid < 32u) {
+        float inv_freq = pow(Q4_ROPE_THETA, -float(2u * tid) / float(QSA_ROPE_DIM));
+        float ang = pos_f * inv_freq;
+        float c = cos(ang);
+        float s = sin(ang);
+        float x0 = s_vec[tid];
+        float x1 = s_vec[tid + 32u];
+        s_vec[tid]       = x0 * c - x1 * s;
+        s_vec[tid + 32u] = x1 * c + x0 * s;
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint sg = tid >> 6u;               // 0..3
+
+    if (pc.mode == 0u) {
+        uint h = gl_WorkGroupID.x; // 0..15 = Q heads, 16..17 = KV heads
+        uint b = gl_WorkGroupID.y;
+        if (b >= pc.B) return;
+
+        int pos0 = I32Buf(pc.a9).data[0];
+        uint pos = uint(pos0) + b;
+        float pos_f = float(pos);
+
+        if (h < QSA_HEADS) {
+            // Interleaved [q(256), gate(256)] per head in q_proj!
+            uint src_base = b * (QSA_HEADS * 512u) + h * 512u;
+            F32Buf qp = F32Buf(pc.a0);
+            float qv = qp.data[src_base + tid];
+            float gv = qp.data[src_base + 256u + tid];
+            F32Buf(pc.a6).data[(b * QSA_HEADS + h) * QSA_HDIM + tid] = gv;
+
+            // Gemma (1+w) q_norm across 256 dims
+            float sq = subgroupAdd(qv * qv);
+            if ((tid & 63u) == 0u) s_sg[sg] = sq;
+            barrier();
+            float inv = inversesqrt((s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]) * (1.0 / 256.0) + RMS_EPS);
+            float nw = 1.0 + F32Buf(pc.a3).data[tid];
+            s_vec[tid] = qv * inv * nw;
+            barrier();
+
+            apply_partial_rope_64(tid, pos_f);
+            barrier();
+            F32Buf(pc.a5).data[(b * QSA_HEADS + h) * QSA_HDIM + tid] = s_vec[tid];
+        } else {
+            uint kvh = h - QSA_HEADS; // 0 or 1
+            if (kvh >= QSA_KV_HEADS) return;
+            uint src_base = (b * QSA_KV_HEADS + kvh) * QSA_HDIM;
+            float kv = F32Buf(pc.a1).data[src_base + tid];
+            float vv = F32Buf(pc.a2).data[src_base + tid];
+
+            // Gemma (1+w) k_norm across 256 dims
+            float sq = subgroupAdd(kv * kv);
+            if ((tid & 63u) == 0u) s_sg[sg] = sq;
+            barrier();
+            float inv = inversesqrt((s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]) * (1.0 / 256.0) + RMS_EPS);
+            float nw = 1.0 + F32Buf(pc.a4).data[tid];
+            s_vec[tid] = kv * inv * nw;
+            barrier();
+
+            apply_partial_rope_64(tid, pos_f);
+            barrier();
+
+            // Head-major BF16 KV cache: [kvh][pos][256] U16
+            uint64_t slot_bytes = (uint64_t(kvh) * uint64_t(pc.cap) + uint64_t(pos)) * uint64_t(QSA_HDIM) * 2ul;
+            U16Buf(pc.a7 + slot_bytes).data[tid] = f32_to_bf16(s_vec[tid]);
+            U16Buf(pc.a8 + slot_bytes).data[tid] = f32_to_bf16(vv);
+        }
+        return;
+    }
+
+    // mode == 1: QSA Indexer Q/K prep + 4-token block mean compression.
+    // Only lanes 0..127 do work (2 Wave64 subgroups).
+    F32Buf iqk = F32Buf(pc.a0);
+    F32Buf qn_buf = F32Buf(pc.a1);
+    F32Buf kn_buf = F32Buf(pc.a2);
+    F32Buf iq_out = F32Buf(pc.a3);
+    F32Buf tail_buf = F32Buf(pc.a4);
+    F16Buf ik_cache = F16Buf(pc.a5);
+    int pos0 = I32Buf(pc.a6).data[0];
+
+    float qnw = (tid < IDX_HDIM) ? (1.0 + qn_buf.data[tid]) : 0.0;
+    float knw = (tid < IDX_HDIM) ? (1.0 + kn_buf.data[tid]) : 0.0;
+
+    for (uint b = 0u; b < pc.B; ++b) {
+        uint pos = uint(pos0) + b;
+        float pos_f = float(pos);
+        uint base = b * ((IDX_Q_HEADS + 1u) * IDX_HDIM);
+
+        // 4 Indexer Q heads
+        for (uint qh = 0u; qh < IDX_Q_HEADS; ++qh) {
+            float v = (tid < IDX_HDIM) ? iqk.data[base + qh * IDX_HDIM + tid] : 0.0;
+            float sq = subgroupAdd(v * v);
+            if ((tid & 63u) == 0u) s_sg[sg] = sq;
+            barrier();
+            if (tid < IDX_HDIM) {
+                float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / 128.0) + RMS_EPS);
+                s_vec[tid] = v * inv * qnw;
+            }
+            barrier();
+            apply_partial_rope_64(tid, pos_f);
+            barrier();
+            if (tid < IDX_HDIM) {
+                iq_out.data[(b * IDX_Q_HEADS + qh) * IDX_HDIM + tid] = s_vec[tid];
+            }
+            barrier();
+        }
+
+        // Indexer K -> append to 4-token tail; on pos % 4 == 3, mean-pool + norm + RoPE(blk*4)!
+        uint sub = pos & 3u;
+        if (tid < IDX_HDIM) {
+            tail_buf.data[sub * IDX_HDIM + tid] = iqk.data[base + IDX_Q_HEADS * IDX_HDIM + tid];
+        }
+        barrier();
+
+        if (sub == 3u) {
+            float km = 0.0;
+            if (tid < IDX_HDIM) {
+                km = 0.25 * (
+                    tail_buf.data[0u * IDX_HDIM + tid] +
+                    tail_buf.data[1u * IDX_HDIM + tid] +
+                    tail_buf.data[2u * IDX_HDIM + tid] +
+                    tail_buf.data[3u * IDX_HDIM + tid]
+                );
+            }
+            float sq = subgroupAdd(km * km);
+            if ((tid & 63u) == 0u) s_sg[sg] = sq;
+            barrier();
+            if (tid < IDX_HDIM) {
+                float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / 128.0) + RMS_EPS);
+                s_vec[tid] = km * inv * knw;
+            }
+            barrier();
+            uint blk = pos >> 2u;
+            apply_partial_rope_64(tid, float(blk * 4u));
+            barrier();
+            if (tid < IDX_HDIM) {
+                F16Buf(pc.a5 + uint64_t(blk) * uint64_t(IDX_HDIM) * 2ul).data[tid] = float16_t(s_vec[tid]);
+            }
+            barrier();
+        }
+    }
+}
