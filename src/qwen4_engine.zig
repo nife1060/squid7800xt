@@ -294,6 +294,26 @@ const Qwen4Pipelines = struct {
     }
 };
 
+const Q4PrefixCheckpoint = struct {
+    valid: bool = false,
+    pos: u32 = 0,
+    prev2: i32 = q4c.pad_token_id,
+    prev1: i32 = q4c.pad_token_id,
+    state_ram: []u8 = &.{}, // host copy of state_buf (~63.1 MiB)
+    df_kv_ram: []u8 = &.{}, // host copy of dflash.kv_buf (10.0 MiB when DFlash2 loaded)
+};
+
+pub const Q4PrefixCache = struct {
+    enabled: bool = true,
+    session_tokens: []i32 = &.{},
+    session_len: u32 = 0,
+    gpu_live_at_pos: u32 = 0,
+    gpu_live_prev2: i32 = q4c.pad_token_id,
+    gpu_live_prev1: i32 = q4c.pad_token_id,
+    stage_buf: vk.GpuBuffer = .{}, // 16 MiB cached host staging for fast D2H & H2D
+    checkpoints: [3]Q4PrefixCheckpoint = .{ .{}, .{}, .{} },
+};
+
 pub const Qwen4Engine = struct {
     ctx: *const vk.Context = undefined,
     weights: *q4w.Qwen4ModelWeights = undefined,
@@ -305,6 +325,7 @@ pub const Qwen4Engine = struct {
     sample_params: engine_mod.SampleParams = .{},
     debug_mtp: bool = false,
     lookup_idx: engine_mod.PromptLookupIndex = .{},
+    prefix_cache: Q4PrefixCache = .{},
 
     // Coherent host-visible I/O buffers
     ctrl_buf: vk.GpuBuffer = .{},
@@ -551,12 +572,24 @@ pub const Qwen4Engine = struct {
         }
         self.re_record_all();
 
-        tiger.print_stdout("[qwen4_eng] Runtime VRAM={d:.2} GiB (state={d:.1} MiB, ctx={d}, QSA={s} KV + Top512 Indexer{s})\n", .{
+        // Pre-allocate 3-slot Host-RAM Prefix State Cache (Slot 0: system/tools, Slot 1: 2K boundary, Slot 2: prefill end)
+        self.prefix_cache.session_tokens = tiger.alloc_host_zeroed(i32, self.ctx_cap);
+        self.prefix_cache.stage_buf = ctx.create_host_buffer(16 * 1024 * 1024, true, true);
+        const df_kv_bytes: usize = if (self.dflash) |df| @intCast(df.kv_buf.size) else 0;
+        for (&self.prefix_cache.checkpoints) |*cp| {
+            cp.state_ram = tiger.alloc_host_zeroed(u8, @intCast(self.state_buf.size));
+            if (df_kv_bytes > 0) {
+                cp.df_kv_ram = tiger.alloc_host_zeroed(u8, df_kv_bytes);
+            }
+        }
+
+        tiger.print_stdout("[qwen4_eng] Runtime VRAM={d:.2} GiB (state={d:.1} MiB, ctx={d}, QSA={s} KV + Top512 Indexer{s}) | PrefixCache=3x{d:.1} MiB RAM\n", .{
             @as(f64, @floatFromInt(self.rt_arena.total_reserved_bytes + self.state_buf.size)) / (1024.0 * 1024.0 * 1024.0),
             @as(f64, @floatFromInt(self.state_buf.size)) / (1024.0 * 1024.0),
             self.ctx_cap,
             if (self.kv_format == .bf16) "BF16" else "Q4_1",
             if (self.dflash != null) " + DFlash2" else "",
+            @as(f64, @floatFromInt(self.state_buf.size + df_kv_bytes)) / (1024.0 * 1024.0),
         });
     }
 
@@ -643,7 +676,90 @@ pub const Qwen4Engine = struct {
         self.ctx.destroy_buffer(&self.routed_log_buf);
         self.ctx.destroy_buffer(&self.meta_buf);
         self.ctx.destroy_buffer(&self.score_logits_buf);
+        self.ctx.destroy_buffer(&self.prefix_cache.stage_buf);
+        if (self.prefix_cache.session_tokens.len > 0) {
+            tiger.free_host_slice(i32, self.prefix_cache.session_tokens);
+        }
+        for (&self.prefix_cache.checkpoints) |*cp| {
+            if (cp.state_ram.len > 0) tiger.free_host_slice(u8, cp.state_ram);
+            if (cp.df_kv_ram.len > 0) tiger.free_host_slice(u8, cp.df_kv_ram);
+        }
         self.* = .{};
+    }
+
+    pub fn invalidate_prefix_cache(self: *Qwen4Engine) void {
+        self.prefix_cache.session_len = 0;
+        self.prefix_cache.gpu_live_at_pos = 0;
+        self.prefix_cache.gpu_live_prev2 = q4c.pad_token_id;
+        self.prefix_cache.gpu_live_prev1 = q4c.pad_token_id;
+        for (&self.prefix_cache.checkpoints) |*cp| {
+            cp.valid = false;
+            cp.pos = 0;
+        }
+    }
+
+    fn copy_gpu_to_host(self: *Qwen4Engine, src: vk.GpuBuffer, dst: []u8) void {
+        const stg = &self.prefix_cache.stage_buf;
+        if (stg.buffer == vk.VK_NULL_HANDLE or stg.mapped == null or dst.len < src.size) return;
+        const total: u64 = src.size;
+        var off: u64 = 0;
+        const cmd = self.ctx.imm_cmd;
+        const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        while (off < total) {
+            const chunk: u64 = @min(stg.size, total - off);
+            tiger.assert_vk(self.ctx.vkResetCommandBuffer(cmd, 0));
+            tiger.assert_vk(self.ctx.vkBeginCommandBuffer(cmd, &bi));
+            const region = [_]vk.VkBufferCopy{.{ .srcOffset = off, .dstOffset = 0, .size = chunk }};
+            self.ctx.vkCmdCopyBuffer(cmd, src.buffer, stg.buffer, 1, &region);
+            tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
+            self.ctx.submit_and_wait(cmd);
+            @memcpy(dst[@intCast(off)..@intCast(off + chunk)], stg.mapped.?[0..@intCast(chunk)]);
+            off += chunk;
+        }
+    }
+
+    fn copy_host_to_gpu(self: *Qwen4Engine, src: []const u8, dst: vk.GpuBuffer) void {
+        const stg = &self.prefix_cache.stage_buf;
+        if (stg.buffer == vk.VK_NULL_HANDLE or stg.mapped == null or src.len < dst.size) return;
+        const total: u64 = dst.size;
+        var off: u64 = 0;
+        const cmd = self.ctx.imm_cmd;
+        const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        while (off < total) {
+            const chunk: u64 = @min(stg.size, total - off);
+            @memcpy(stg.mapped.?[0..@intCast(chunk)], src[@intCast(off)..@intCast(off + chunk)]);
+            tiger.assert_vk(self.ctx.vkResetCommandBuffer(cmd, 0));
+            tiger.assert_vk(self.ctx.vkBeginCommandBuffer(cmd, &bi));
+            const region = [_]vk.VkBufferCopy{.{ .srcOffset = 0, .dstOffset = off, .size = chunk }};
+            self.ctx.vkCmdCopyBuffer(cmd, stg.buffer, dst.buffer, 1, &region);
+            tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
+            self.ctx.submit_and_wait(cmd);
+            off += chunk;
+        }
+    }
+
+    fn save_prefix_checkpoint(self: *Qwen4Engine, slot: usize, pos: u32, prev2: i32, prev1: i32) void {
+        tiger.assert(slot < self.prefix_cache.checkpoints.len);
+        self.copy_gpu_to_host(self.state_buf, self.prefix_cache.checkpoints[slot].state_ram);
+        if (self.dflash) |df| {
+            if (df.kv_buf.buffer != vk.VK_NULL_HANDLE and self.prefix_cache.checkpoints[slot].df_kv_ram.len >= df.kv_buf.size) {
+                self.copy_gpu_to_host(df.kv_buf, self.prefix_cache.checkpoints[slot].df_kv_ram);
+            }
+        }
+        self.prefix_cache.checkpoints[slot].valid = true;
+        self.prefix_cache.checkpoints[slot].pos = pos;
+        self.prefix_cache.checkpoints[slot].prev2 = prev2;
+        self.prefix_cache.checkpoints[slot].prev1 = prev1;
+    }
+
+    fn restore_prefix_checkpoint(self: *Qwen4Engine, slot: usize) void {
+        tiger.assert(slot < self.prefix_cache.checkpoints.len and self.prefix_cache.checkpoints[slot].valid);
+        self.copy_host_to_gpu(self.prefix_cache.checkpoints[slot].state_ram, self.state_buf);
+        if (self.dflash) |df| {
+            if (df.kv_buf.buffer != vk.VK_NULL_HANDLE and self.prefix_cache.checkpoints[slot].df_kv_ram.len >= df.kv_buf.size) {
+                self.copy_host_to_gpu(self.prefix_cache.checkpoints[slot].df_kv_ram, df.kv_buf);
+            }
+        }
     }
 
     fn record_reset(self: *const Qwen4Engine) void {
@@ -657,6 +773,7 @@ pub const Qwen4Engine = struct {
     fn reset_state(self: *Qwen4Engine) void {
         self.ctx.submit_and_wait(self.cmd_reset);
         self.ctrl.pos = 0;
+        self.invalidate_prefix_cache();
     }
 
     fn record_hc_read(self: *const Qwen4Engine, cmd: vk.VkCommandBuffer, hc: *const q4w.HyperConnWeights, B: u32, want_inject: bool) void {
@@ -1272,6 +1389,76 @@ pub const Qwen4Engine = struct {
         tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
     }
 
+    fn prefill_range(
+        self: *Qwen4Engine,
+        prompt_ids: []const i32,
+        start: usize,
+        end: usize,
+        prev2: *i32,
+        prev1: *i32,
+        pos: *i32,
+        run_final_lm: bool,
+    ) void {
+        var pi: usize = start;
+        if (self.cmd_b64 != null) {
+            while (if (run_final_lm) (pi + 64 < end) else (pi + 64 <= end)) : (pi += 64) {
+                self.ctrl.pos = pos.*;
+                for (0..64) |b| {
+                    const tok = prompt_ids[pi + b];
+                    self.ctrl.tokens[b] = tok;
+                    self.lookup_idx.push(tok);
+                    self.weights.ple.lookup_token_f16(prev2.*, prev1.*, tok, self.ple_in_h + b * q4c.ple_embed_dim);
+                    if (tok == q4c.pad_token_id) {
+                        prev2.* = q4c.pad_token_id;
+                        prev1.* = q4c.pad_token_id;
+                    } else {
+                        prev2.* = prev1.*;
+                        prev1.* = tok;
+                    }
+                }
+                self.ctx.submit_and_wait(self.cmd_b64);
+                self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * 64 * q4c.top_k_experts], 64);
+                pos.* += 64;
+            }
+        }
+        while (if (run_final_lm) (pi + 8 < end) else (pi + 8 <= end)) : (pi += 8) {
+            self.ctrl.pos = pos.*;
+            for (0..8) |b| {
+                const tok = prompt_ids[pi + b];
+                self.ctrl.tokens[b] = tok;
+                self.lookup_idx.push(tok);
+                self.weights.ple.lookup_token_f16(prev2.*, prev1.*, tok, self.ple_in_h + b * q4c.ple_embed_dim);
+                if (tok == q4c.pad_token_id) {
+                    prev2.* = q4c.pad_token_id;
+                    prev1.* = q4c.pad_token_id;
+                } else {
+                    prev2.* = prev1.*;
+                    prev1.* = tok;
+                }
+            }
+            self.ctx.submit_and_wait(self.cmd_b8);
+            self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * 8 * q4c.top_k_experts], 8);
+            pos.* += 8;
+        }
+        while (pi < end) : (pi += 1) {
+            const tok = prompt_ids[pi];
+            self.ctrl.pos = pos.*;
+            self.ctrl.tokens[0] = tok;
+            self.lookup_idx.push(tok);
+            self.weights.ple.lookup_token_f16(prev2.*, prev1.*, tok, self.ple_in_h);
+            if (tok == q4c.pad_token_id) {
+                prev2.* = q4c.pad_token_id;
+                prev1.* = q4c.pad_token_id;
+            } else {
+                prev2.* = prev1.*;
+                prev1.* = tok;
+            }
+            self.ctx.submit_and_wait(self.cmd_b1);
+            self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * q4c.top_k_experts], 1);
+            pos.* += 1;
+        }
+    }
+
     pub fn generate(
         self: *Qwen4Engine,
         prompt_ids: []const i32,
@@ -1281,80 +1468,118 @@ pub const Qwen4Engine = struct {
         cb: ?engine_mod.TokenCallbackFn,
         cb_ctx: ?*anyopaque,
     ) engine_mod.GenerateStats {
+        return self.generate_with_hint(prompt_ids, 0, max_new_tokens, mtp_k, out_ids, cb, cb_ctx);
+    }
+
+    pub fn generate_with_hint(
+        self: *Qwen4Engine,
+        prompt_ids: []const i32,
+        system_prefix_hint: usize,
+        max_new_tokens: u32,
+        mtp_k: u32,
+        out_ids: []i32,
+        cb: ?engine_mod.TokenCallbackFn,
+        cb_ctx: ?*anyopaque,
+    ) engine_mod.GenerateStats {
         tiger.assert(prompt_ids.len > 0 and prompt_ids.len + max_new_tokens + 8 <= self.ctx_cap);
         var stats: engine_mod.GenerateStats = .{ .prompt_tokens = @intCast(prompt_ids.len) };
 
-        self.reset_state();
         self.lookup_idx.reset();
         self.ctrl.sample_inv_temp = if (self.sample_params.temperature > 1e-6) (1.0 / self.sample_params.temperature) else 0.0;
         self.ctrl.sample_seed = self.sample_params.seed;
 
+        // ---- 3-Slot Host-RAM + Live-GPU Prefix Cache Lookup ----
+        const t_pf0 = tiger.clock_monotonic_ns();
+        var start_pos: usize = 0;
         var prev2: i32 = q4c.pad_token_id;
         var prev1: i32 = q4c.pad_token_id;
-        var pos: i32 = 0;
 
-        // ---- Prefill ----
-        const t_pf0 = tiger.clock_monotonic_ns();
-        var pi: usize = 0;
-        if (self.cmd_b64 != null) {
-            while (pi + 64 < prompt_ids.len) : (pi += 64) {
-                self.ctrl.pos = pos;
-                for (0..64) |b| {
-                    const tok = prompt_ids[pi + b];
-                    self.ctrl.tokens[b] = tok;
-                    self.lookup_idx.push(tok);
-                    self.weights.ple.lookup_token_f16(prev2, prev1, tok, self.ple_in_h + b * q4c.ple_embed_dim);
-                    if (tok == q4c.pad_token_id) {
-                        prev2 = q4c.pad_token_id;
-                        prev1 = q4c.pad_token_id;
-                    } else {
-                        prev2 = prev1;
-                        prev1 = tok;
-                    }
-                }
-                self.ctx.submit_and_wait(self.cmd_b64);
-                self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * 64 * q4c.top_k_experts], 64);
-                pos += 64;
+        if (self.prefix_cache.enabled and self.prefix_cache.session_len > 0 and prompt_ids.len > 1) {
+            const max_cmp = @min(@as(usize, self.prefix_cache.session_len), prompt_ids.len - 1);
+            var common: usize = 0;
+            while (common < max_cmp and self.prefix_cache.session_tokens[common] == prompt_ids[common]) : (common += 1) {}
+
+            // Choose deepest reusable state <= common (live GPU state or host checkpoints 0..2).
+            var best_pos: usize = 0;
+            var best_slot: ?usize = null;
+            if (self.prefix_cache.gpu_live_at_pos > 0 and self.prefix_cache.gpu_live_at_pos <= common) {
+                best_pos = self.prefix_cache.gpu_live_at_pos;
+                best_slot = null;
             }
-        }
-        while (pi + 8 < prompt_ids.len) : (pi += 8) {
-            self.ctrl.pos = pos;
-            for (0..8) |b| {
-                const tok = prompt_ids[pi + b];
-                self.ctrl.tokens[b] = tok;
-                self.lookup_idx.push(tok);
-                self.weights.ple.lookup_token_f16(prev2, prev1, tok, self.ple_in_h + b * q4c.ple_embed_dim);
-                if (tok == q4c.pad_token_id) {
-                    prev2 = q4c.pad_token_id;
-                    prev1 = q4c.pad_token_id;
+            for (self.prefix_cache.checkpoints, 0..) |cp, si| {
+                if (cp.valid and cp.pos <= common and cp.pos > best_pos) {
+                    best_pos = cp.pos;
+                    best_slot = si;
+                }
+            }
+            // Invalidate any checkpoint strictly beyond the shared prefix!
+            for (&self.prefix_cache.checkpoints) |*cp| {
+                if (cp.valid and cp.pos > common) {
+                    cp.valid = false;
+                    cp.pos = 0;
+                }
+            }
+
+            if (best_pos > 0) {
+                if (best_slot) |si| {
+                    self.restore_prefix_checkpoint(si);
+                    prev2 = self.prefix_cache.checkpoints[si].prev2;
+                    prev1 = self.prefix_cache.checkpoints[si].prev1;
                 } else {
-                    prev2 = prev1;
-                    prev1 = tok;
+                    prev2 = self.prefix_cache.gpu_live_prev2;
+                    prev1 = self.prefix_cache.gpu_live_prev1;
                 }
+                start_pos = best_pos;
+                // Populate PromptLookupIndex with the cached prefix tokens (~5 us on CPU)
+                for (prompt_ids[0..start_pos]) |tok| self.lookup_idx.push(tok);
             }
-            self.ctx.submit_and_wait(self.cmd_b8);
-            self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * 8 * q4c.top_k_experts], 8);
-            pos += 8;
         }
-        while (pi < prompt_ids.len) : (pi += 1) {
-            const tok = prompt_ids[pi];
-            self.ctrl.pos = pos;
-            self.ctrl.tokens[0] = tok;
-            self.lookup_idx.push(tok);
-            self.weights.ple.lookup_token_f16(prev2, prev1, tok, self.ple_in_h);
-            if (tok == q4c.pad_token_id) {
-                prev2 = q4c.pad_token_id;
-                prev1 = q4c.pad_token_id;
-            } else {
-                prev2 = prev1;
-                prev1 = tok;
+
+        if (start_pos == 0) {
+            self.reset_state();
+        }
+        stats.cached_tokens = @intCast(start_pos);
+
+        // ---- Prefill uncached suffix [start_pos .. prompt_ids.len) with Checkpoint Saves ----
+        var pos: i32 = @intCast(start_pos);
+        var cur_pos: usize = start_pos;
+
+        // Slot 0: System + tools prefix boundary
+        const sys_end: usize = if (system_prefix_hint >= 64 and system_prefix_hint < prompt_ids.len) system_prefix_hint else 0;
+        if (self.prefix_cache.enabled and sys_end > cur_pos) {
+            self.prefill_range(prompt_ids, cur_pos, sys_end, &prev2, &prev1, &pos, false);
+            self.save_prefix_checkpoint(0, @intCast(sys_end), prev2, prev1);
+            cur_pos = sys_end;
+        }
+
+        // Slot 1: Deepest 2048-token boundary before prompt end
+        const p2k: usize = ((prompt_ids.len - 1) / 2048) * 2048;
+        if (self.prefix_cache.enabled and p2k >= 2048 and p2k > cur_pos) {
+            self.prefill_range(prompt_ids, cur_pos, p2k, &prev2, &prev1, &pos, false);
+            self.save_prefix_checkpoint(1, @intCast(p2k), prev2, prev1);
+            cur_pos = p2k;
+        }
+
+        // Final uncached suffix ending with cmd_b1 (run_lm_head = true)
+        self.prefill_range(prompt_ids, cur_pos, prompt_ids.len, &prev2, &prev1, &pos, true);
+
+        // Record full prompt into session_tokens and save Slot 2 (prefill end) before decode mutates state!
+        if (self.prefix_cache.enabled) {
+            const copy_len = @min(prompt_ids.len, self.prefix_cache.session_tokens.len);
+            @memcpy(self.prefix_cache.session_tokens[start_pos..copy_len], prompt_ids[start_pos..copy_len]);
+            self.prefix_cache.session_len = @intCast(copy_len);
+            self.prefix_cache.gpu_live_at_pos = @intCast(pos);
+            self.prefix_cache.gpu_live_prev2 = prev2;
+            self.prefix_cache.gpu_live_prev1 = prev1;
+            if (prompt_ids.len >= 32) {
+                self.save_prefix_checkpoint(2, @intCast(pos), prev2, prev1);
             }
-            self.ctx.submit_and_wait(self.cmd_b1);
-            self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * q4c.top_k_experts], 1);
-            pos += 1;
         }
+
         // Promote the hottest experts observed during prefill in parallel 32-slot DMA bursts so decode starts warm!
-        self.weights.experts.flush_promotions(self.ctx, 2, 192);
+        if (prompt_ids.len - start_pos >= 8) {
+            self.weights.experts.flush_promotions(self.ctx, 2, 192);
+        }
         stats.prefill_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t_pf0)) / 1_000_000.0;
 
         // First sampled token came out of the last prefill step!
@@ -1383,6 +1608,7 @@ pub const Qwen4Engine = struct {
                 prev1 = next_tok;
 
                 self.ctx.submit_and_wait(self.cmd_b1);
+                const committed_tok = next_tok;
                 next_tok = self.ctrl.out_tokens[0];
                 self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * q4c.top_k_experts], 1);
                 dec_steps += 1;
@@ -1391,6 +1617,13 @@ pub const Qwen4Engine = struct {
                 }
                 if ((dec_steps & 63) == 0) {
                     self.weights.experts.decay_cold_hits();
+                }
+                if (self.prefix_cache.enabled and @as(usize, @intCast(pos)) < self.prefix_cache.session_tokens.len) {
+                    self.prefix_cache.session_tokens[@intCast(pos)] = committed_tok;
+                    self.prefix_cache.session_len = @intCast(pos + 1);
+                    self.prefix_cache.gpu_live_at_pos = @intCast(pos + 1);
+                    self.prefix_cache.gpu_live_prev2 = prev2;
+                    self.prefix_cache.gpu_live_prev1 = prev1;
                 }
                 pos += 1;
             }
@@ -1484,9 +1717,12 @@ pub const Qwen4Engine = struct {
                 self.ctrl.n_accepted = @intCast(n_acc);
                 self.ctx.submit_and_wait(self.cmd_spec_commit);
 
-                // Advance (prev2, prev1) through the n_acc committed tokens
+                // Advance (prev2, prev1) and record committed tokens in prefix_cache.session_tokens!
                 for (0..n_acc) |b| {
                     const tok = self.ctrl.tokens[b];
+                    if (self.prefix_cache.enabled and @as(usize, @intCast(pos)) + b < self.prefix_cache.session_tokens.len) {
+                        self.prefix_cache.session_tokens[@as(usize, @intCast(pos)) + b] = tok;
+                    }
                     if (tok == q4c.pad_token_id) {
                         prev2 = q4c.pad_token_id;
                         prev1 = q4c.pad_token_id;
@@ -1496,6 +1732,13 @@ pub const Qwen4Engine = struct {
                     }
                 }
                 pos += @intCast(n_acc);
+                if (self.prefix_cache.enabled) {
+                    const new_pos_u: u32 = @intCast(@min(@as(usize, @intCast(pos)), self.prefix_cache.session_tokens.len));
+                    self.prefix_cache.session_len = new_pos_u;
+                    self.prefix_cache.gpu_live_at_pos = new_pos_u;
+                    self.prefix_cache.gpu_live_prev2 = prev2;
+                    self.prefix_cache.gpu_live_prev1 = prev1;
+                }
 
                 // Record LRU hits ONLY for the n_acc ACCEPTED tokens (never rejected draft noise!)
                 self.weights.experts.record_hits_prefix(self.routed_log[0 .. q4c.layer_count * v_b * q4c.top_k_experts], v_b, n_acc);
@@ -1580,6 +1823,7 @@ pub const Qwen4Engine = struct {
             df.is_causal = c.causal;
             df.use_selector = c.sel;
             self.re_record_all();
+            self.invalidate_prefix_cache();
 
             const st = self.generate(prompt_ids, N, 7, &test_ids, null, null);
             var exact_match: u32 = 0;

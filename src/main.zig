@@ -411,6 +411,7 @@ pub fn main() void {
             qeng.spec_threshold = spec_threshold;
             qeng.sample_params = .{ .temperature = temperature, .seed = seed };
             qeng.debug_mtp = debug_mtp;
+            qeng.prefix_cache.enabled = !no_prefix_cache;
             defer qeng.deinit();
 
             if (std.mem.eql(u8, subcmd, "serve")) {
@@ -501,6 +502,7 @@ pub fn main() void {
             const n_runs: usize = @min(@max(runs, 1), 64);
             var r: usize = 0;
             while (r < n_runs) : (r += 1) {
+                qeng.invalidate_prefix_cache();
                 qw.experts.total_hits = 0;
                 qw.experts.total_misses = 0;
                 qw.experts.total_promotions = 0;

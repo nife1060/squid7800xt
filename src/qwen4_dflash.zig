@@ -98,7 +98,8 @@ pub const DFlash2 = struct {
     pred_cb: [*]const u16 = undefined, // [248320, 256] BF16
     succ_cb: [*]const u16 = undefined, // [248320, 256] BF16
 
-    // Runtime VRAM buffers (~16 MiB: 10 MiB BF16 draft KV + ~6 MiB scratch)
+    // Runtime VRAM buffers (~16 MiB: dedicated 10 MiB BF16 draft KV + ~6 MiB scratch)
+    kv_buf: vk.GpuBuffer = .{}, // contiguous [5, 2, 2, 2048, 128] BF16 (10 MiB) for 1-shot prefix checkpointing
     k_cache: [q4c.dflash_layer_count]u64 = @splat(0), // [2, 2048, 128] BF16
     v_cache: [q4c.dflash_layer_count]u64 = @splat(0), // [2, 2048, 128] BF16
 
@@ -247,11 +248,12 @@ pub const DFlash2 = struct {
             lw.down_proj = self.pack_nvfp4(pk_layout, pk_pipe, &stage, &amax_buf, std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.down_proj.weight", .{l}) catch unreachable, q4c.hidden_dim, q4c.dflash_intermediate_dim);
         }
 
-        // Allocate runtime draft KV cache (10 MiB BF16) + scratch buffers (~6 MiB)
+        // Allocate contiguous runtime draft KV cache (10 MiB BF16) + scratch buffers (~6 MiB)
         const kv_bytes: u64 = @as(u64, q4c.dflash_kv_head_count) * q4c.dflash_sliding_window * q4c.dflash_head_dim * 2;
+        self.kv_buf = ctx.create_buffer(@as(u64, q4c.dflash_layer_count) * 2 * kv_bytes, ctx.mem_type_vram_only, false);
         for (0..q4c.dflash_layer_count) |dl| {
-            self.k_cache[dl] = self.arena.alloc_addr(kv_bytes);
-            self.v_cache[dl] = self.arena.alloc_addr(kv_bytes);
+            self.k_cache[dl] = self.kv_buf.address + @as(u64, dl) * 2 * kv_bytes;
+            self.v_cache[dl] = self.kv_buf.address + (@as(u64, dl) * 2 + 1) * kv_bytes;
         }
 
         self.ctx_fc_out = self.arena.alloc_addr(64 * q4c.hidden_dim * 4);
@@ -289,7 +291,7 @@ pub const DFlash2 = struct {
         const dt_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1_000_000.0;
         tiger.print_stdout("[dflash2] Loaded in {d:.0}ms | VRAM={d:.1} MiB (5L NVFP4 + 10 MiB BF16 KV) | Codebooks=242.5 MiB mmap\n", .{
             dt_ms,
-            @as(f64, @floatFromInt(self.arena.total_reserved_bytes)) / (1024.0 * 1024.0),
+            @as(f64, @floatFromInt(self.arena.total_reserved_bytes + self.kv_buf.size)) / (1024.0 * 1024.0),
         });
         return true;
     }
@@ -298,6 +300,7 @@ pub const DFlash2 = struct {
         if (!self.loaded) return;
         self.pipe_ops.destroy(self.ctx);
         self.pipe_lm_top16.destroy(self.ctx);
+        self.ctx.destroy_buffer(&self.kv_buf);
         self.ctx.destroy_buffer(&self.ctrl_buf);
         self.arena.deinit();
         self.sf.close_file();

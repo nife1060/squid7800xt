@@ -290,16 +290,51 @@ void main() {
 
         if (s_out_cnt < IDX_BUDGET_BLKS) {
             uint target_hi22 = (pivot_bkt << 11u) | pivot_sub;
-            for (uint blk = tid; blk < n_complete; blk += 256u) {
-                float v = sc.data[blk];
-                uint bits = (v > 0.0) ? floatBitsToUint(v) : 0u;
-                if (((bits >> 9u) & 0x3FFFFFu) == target_hi22) {
-                    uint dst = atomicAdd(s_out_cnt, 1u);
-                    if (dst >= IDX_BUDGET_BLKS) break;
-                    sel.data[sel_base + dst] = int(blk);
+            for (uint base = 0u; base < n_complete && s_out_cnt < IDX_BUDGET_BLKS; base += 256u) {
+                uint blk = base + tid;
+                uint match = 0u;
+                if (blk < n_complete) {
+                    float v = sc.data[blk];
+                    uint bits = (v > 0.0) ? floatBitsToUint(v) : 0u;
+                    match = (((bits >> 9u) & 0x3FFFFFu) == target_hi22) ? 1u : 0u;
                 }
+                uint sg_inc = subgroupInclusiveAdd(match);
+                if (lane == 63u) s_sg_u[sg] = sg_inc;
+                barrier();
+                uint off = s_out_cnt + sg_inc - match;
+                if (sg > 0u) off += s_sg_u[0];
+                if (sg > 1u) off += s_sg_u[1];
+                if (sg > 2u) off += s_sg_u[2];
+                if (match != 0u && off < IDX_BUDGET_BLKS) sel.data[sel_base + off] = int(blk);
+                barrier();
+                if (tid == 0u) s_out_cnt += s_sg_u[0] + s_sg_u[1] + s_sg_u[2] + s_sg_u[3];
+                barrier();
             }
         }
+        barrier();
+
+        // Sort the 512 selected block indices ascending in LDS (reusing s_hist[0..511]):
+        // 1) Guarantees 100% deterministic FP32 FlashAttention accumulation order across runs & prefix-cache restores!
+        // 2) Accesses QSA KV cache in ascending memory order for better L2 prefetching!
+        s_hist[tid] = uint(sel.data[sel_base + tid]);
+        s_hist[tid + 256u] = uint(sel.data[sel_base + tid + 256u]);
+        barrier();
+        for (uint k = 2u; k <= 512u; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                uint pair_lo = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
+                uint pair_hi = pair_lo | j;
+                bool asc = ((pair_lo & k) == 0u);
+                uint va = s_hist[pair_lo];
+                uint vb = s_hist[pair_hi];
+                if (asc ? (va > vb) : (va < vb)) {
+                    s_hist[pair_lo] = vb;
+                    s_hist[pair_hi] = va;
+                }
+                barrier();
+            }
+        }
+        sel.data[sel_base + tid] = int(s_hist[tid]);
+        sel.data[sel_base + tid + 256u] = int(s_hist[tid + 256u]);
         return;
     }
 
