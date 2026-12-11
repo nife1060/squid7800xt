@@ -7,6 +7,7 @@ const qwen4_dflash = @import("qwen4_dflash.zig");
 const qwen4_engine = @import("qwen4_engine.zig");
 const qwen4_server = @import("qwen4_server.zig");
 const qwen4_tokenizer = @import("qwen4_tokenizer.zig");
+const qwen4_vision = @import("qwen4_vision.zig");
 const qwen4_weights = @import("qwen4_weights.zig");
 const safetensors = @import("safetensors.zig");
 const tiger = @import("tiger.zig");
@@ -227,6 +228,125 @@ pub fn main() void {
         return;
     }
 
+    if (std.mem.eql(u8, subcmd, "visioncheck")) {
+        const model_dir = args.get(2) orelse "models/qwen4-35b-a3b-nvfp4";
+        var img_path: []const u8 = "";
+        var dump_patches_path: []const u8 = "";
+        var dump_out_path: []const u8 = "";
+        var vi: usize = 3;
+        while (vi < args.count) : (vi += 1) {
+            const flag = args.slices[vi];
+            if (std.mem.eql(u8, flag, "--image") and vi + 1 < args.count) {
+                vi += 1;
+                img_path = args.slices[vi];
+            } else if (std.mem.eql(u8, flag, "--dump-patches") and vi + 1 < args.count) {
+                vi += 1;
+                dump_patches_path = args.slices[vi];
+            } else if (std.mem.eql(u8, flag, "--dump-out") and vi + 1 < args.count) {
+                vi += 1;
+                dump_out_path = args.slices[vi];
+            }
+        }
+        var ctx: vk.Context = .{};
+        ctx.init();
+        defer ctx.deinit();
+
+        var qvis: qwen4_vision.Qwen4Vision = .{};
+        tiger.assert(qvis.load(&ctx, model_dir));
+        defer qvis.deinit();
+
+        var grid_h: u32 = 16; // 256x256 synthetic default -> 256 patches -> 64 merged tokens
+        var grid_w: u32 = 16;
+        var patches: []u16 = &.{};
+        defer if (patches.len > 0) tiger.free_host_slice(u16, patches);
+
+        if (img_path.len > 0) {
+            var dec = qwen4_vision.decode_image_source(img_path, 0) orelse {
+                tiger.print_stderr("[visioncheck] Failed to decode image: {s}\n", .{img_path});
+                std.process.exit(1);
+            };
+            defer dec.deinit();
+            tiger.print_stdout("[visioncheck] Decoded {s}: orig={d}x{d} -> resized={d}x{d} grid=({d}x{d}) merged={d}\n", .{
+                img_path, dec.orig_w, dec.orig_h, dec.size.width, dec.size.height, dec.size.grid_h, dec.size.grid_w, dec.size.n_merged,
+            });
+            grid_h = dec.size.grid_h;
+            grid_w = dec.size.grid_w;
+            patches = tiger.alloc_host_zeroed(u16, @as(usize, dec.size.n_patches) * qwen4_constants.vis_patch_dim);
+            qwen4_vision.pack_rgb_to_patches_f16(&dec, patches.ptr);
+        } else {
+            // Deterministic synthetic RGB image (256x256 -> grid 16x16)
+            const h_px: u32 = grid_h * qwen4_constants.vis_patch_size;
+            const w_px: u32 = grid_w * qwen4_constants.vis_patch_size;
+            const rgb = tiger.alloc_host_zeroed(u8, @as(usize, h_px) * w_px * 3);
+            defer tiger.free_host_slice(u8, rgb);
+            for (0..h_px) |y| {
+                for (0..w_px) |x| {
+                    const o = (y * w_px + x) * 3;
+                    rgb[o + 0] = @truncate((x * 3 + y) & 255);
+                    rgb[o + 1] = @truncate((y * 2 + 40) & 255);
+                    rgb[o + 2] = @truncate(((x ^ y) * 5) & 255);
+                }
+            }
+            const dec: qwen4_vision.DecodedImage = .{
+                .rgb = rgb,
+                .size = .{ .height = h_px, .width = w_px, .grid_h = grid_h, .grid_w = grid_w, .n_patches = grid_h * grid_w, .n_merged = (grid_h * grid_w) / 4 },
+                .orig_h = h_px,
+                .orig_w = w_px,
+                .content_hash = 0x12345678,
+            };
+            patches = tiger.alloc_host_zeroed(u16, @as(usize, dec.size.n_patches) * qwen4_constants.vis_patch_dim);
+            qwen4_vision.pack_rgb_to_patches_f16(&dec, patches.ptr);
+        }
+
+        if (dump_patches_path.len > 0) {
+            var pbuf: [1024]u8 = undefined;
+            @memcpy(pbuf[0..dump_patches_path.len], dump_patches_path);
+            pbuf[dump_patches_path.len] = 0;
+            const fh = tiger.CreateFileA(@ptrCast(&pbuf), tiger.GENERIC_WRITE, 0, null, tiger.CREATE_ALWAYS, tiger.FILE_ATTRIBUTE_NORMAL, null);
+            tiger.assert(fh != null and fh != tiger.INVALID_HANDLE_VALUE);
+            tiger.write_handle_all(fh, std.mem.sliceAsBytes(patches));
+            _ = tiger.CloseHandle(fh);
+        }
+
+        var enc = qvis.encode_patches_f16(patches, grid_h, grid_w, 1) orelse {
+            tiger.print_stderr("[visioncheck] encode_patches_f16 failed!\n", .{});
+            std.process.exit(1);
+        };
+        defer enc.deinit();
+
+        if (dump_out_path.len > 0) {
+            var pbuf: [1024]u8 = undefined;
+            @memcpy(pbuf[0..dump_out_path.len], dump_out_path);
+            pbuf[dump_out_path.len] = 0;
+            const fh = tiger.CreateFileA(@ptrCast(&pbuf), tiger.GENERIC_WRITE, 0, null, tiger.CREATE_ALWAYS, tiger.FILE_ATTRIBUTE_NORMAL, null);
+            tiger.assert(fh != null and fh != tiger.INVALID_HANDLE_VALUE);
+            tiger.write_handle_all(fh, std.mem.sliceAsBytes(enc.embeds_f32));
+            _ = tiger.CloseHandle(fh);
+        }
+
+        var min_v: f32 = 1e30;
+        var max_v: f32 = -1e30;
+        var sum_sq: f64 = 0.0;
+        var n_nan: u32 = 0;
+        for (enc.embeds_f32) |v| {
+            if (std.math.isNan(v) or std.math.isInf(v)) {
+                n_nan += 1;
+            } else {
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
+                sum_sq += @as(f64, v) * @as(f64, v);
+            }
+        }
+        const rms = @sqrt(sum_sq / @as(f64, @floatFromInt(enc.embeds_f32.len)));
+        tiger.print_stdout("[visioncheck] out=[{d}, {d}] min={d:.4} max={d:.4} rms={d:.4} nan={d} first8:", .{
+            enc.n_merged, qwen4_constants.vis_out_hidden_dim, min_v, max_v, rms, n_nan,
+        });
+        for (enc.embeds_f32[0..8]) |v| tiger.print_stdout(" {d:.4}", .{v});
+        tiger.print_stdout("\n", .{});
+        tiger.assert(n_nan == 0);
+        return;
+    }
+
     if (std.mem.eql(u8, subcmd, "load")) {
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
@@ -289,6 +409,10 @@ pub fn main() void {
         var draft_model_dir: []const u8 = "";
         var no_squid_cache: bool = false;
         var save_squid_cache: bool = false;
+        var preload_vision: bool = false;
+        var no_vision: bool = false;
+        var image_paths: [8][]const u8 = undefined;
+        var image_path_count: usize = 0;
 
         var ai: usize = 3;
         while (ai < args.count) : (ai += 1) {
@@ -364,6 +488,16 @@ pub fn main() void {
                 no_squid_cache = true;
             } else if (std.mem.eql(u8, flag, "--save-cache")) {
                 save_squid_cache = true;
+            } else if (std.mem.eql(u8, flag, "--vision")) {
+                preload_vision = true;
+            } else if (std.mem.eql(u8, flag, "--no-vision")) {
+                no_vision = true;
+            } else if (std.mem.eql(u8, flag, "--image") and ai + 1 < args.count) {
+                ai += 1;
+                if (image_path_count < image_paths.len) {
+                    image_paths[image_path_count] = args.slices[ai];
+                    image_path_count += 1;
+                }
             }
         }
 
@@ -406,8 +540,22 @@ pub fn main() void {
             }
             defer dflash.deinit();
 
+            var qvis: qwen4_vision.Qwen4Vision = .{};
+            var qvis_ptr: ?*qwen4_vision.Qwen4Vision = null;
+            if (!no_vision) {
+                if (preload_vision or image_path_count > 0) {
+                    if (qvis.load(&ctx, model_dir)) {
+                        qvis_ptr = &qvis;
+                    }
+                } else if (qvis.probe(&ctx, model_dir)) {
+                    qvis_ptr = &qvis;
+                }
+            }
+            defer qvis.deinit();
+
             var qeng: qwen4_engine.Qwen4Engine = .{};
             qeng.init(&ctx, &qw, dflash_ptr, ctx_len, kv_format);
+            qeng.vision = qvis_ptr;
             qeng.spec_threshold = spec_threshold;
             qeng.sample_params = .{ .temperature = temperature, .seed = seed };
             qeng.debug_mtp = debug_mtp;
@@ -443,15 +591,63 @@ pub fn main() void {
 
             var scratch = tokenizer_mod.TokenizerScratch.init();
             defer scratch.deinit();
-            var tmpl_buf: [65536]u8 = undefined;
-            var writer = tiger.ByteWriter.init(&tmpl_buf);
-            qwen4_tokenizer.Qwen4Tokenizer.render_single_user_prompt(&writer, prompt_text, effort);
 
             const prompt_ids = tiger.alloc_host_zeroed(i32, 32768);
             defer tiger.free_host_slice(i32, prompt_ids);
-            const n_prompt = qtok.encode_into(writer.slice(), true, &scratch, prompt_ids);
+            var n_prompt: usize = 0;
+            var cli_images: [8]qwen4_vision.EncodedImage = @splat(.{});
+            var cli_spans: [8]qwen4_engine.ImageSpan = @splat(.{});
+            var cli_img_count: usize = 0;
+            defer for (cli_images[0..cli_img_count]) |*ci| ci.deinit();
+
+            if (image_path_count > 0) {
+                tiger.assert(qvis_ptr != null);
+                const norm_eff = qwen4_tokenizer.Qwen4Tokenizer.normalize_effort(effort);
+                var hdr_buf: [256]u8 = undefined;
+                const hdr = std.fmt.bufPrint(&hdr_buf, "<|im_start|>system\nReasoning effort is set to {s}.<|im_end|>\n<|im_start|>user\n", .{norm_eff}) catch unreachable;
+                n_prompt += qtok.encode_into(hdr, true, &scratch, prompt_ids[n_prompt..]);
+
+                var ii_img: usize = 0;
+                while (ii_img < image_path_count) : (ii_img += 1) {
+                    const enc_im = qvis_ptr.?.encode_image_source(image_paths[ii_img], 0) orelse {
+                        tiger.print_stderr("[qwen4] Failed to decode/encode --image {s}\n", .{image_paths[ii_img]});
+                        std.process.exit(1);
+                    };
+                    cli_images[cli_img_count] = enc_im;
+                    cli_spans[cli_img_count] = .{
+                        .grid_t = enc_im.grid_t,
+                        .grid_h = enc_im.grid_h,
+                        .grid_w = enc_im.grid_w,
+                        .n_merged = enc_im.n_merged,
+                        .content_hash = enc_im.content_hash,
+                        .embeds_f32 = enc_im.embeds_f32,
+                    };
+                    cli_img_count += 1;
+
+                    prompt_ids[n_prompt] = qwen4_constants.vision_start_token_id;
+                    n_prompt += 1;
+                    var kp: u32 = 0;
+                    while (kp < enc_im.n_merged) : (kp += 1) {
+                        prompt_ids[n_prompt] = qwen4_constants.image_pad_token_id;
+                        n_prompt += 1;
+                    }
+                    prompt_ids[n_prompt] = qwen4_constants.vision_end_token_id;
+                    n_prompt += 1;
+                }
+                n_prompt += qtok.encode_into(prompt_text, false, &scratch, prompt_ids[n_prompt..]);
+                const tail = if (std.mem.eql(u8, norm_eff, "off"))
+                    "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+                else
+                    "<|im_end|>\n<|im_start|>assistant\n<think>";
+                n_prompt += qtok.encode_into(tail, true, &scratch, prompt_ids[n_prompt..]);
+            } else {
+                var tmpl_buf: [65536]u8 = undefined;
+                var writer = tiger.ByteWriter.init(&tmpl_buf);
+                qwen4_tokenizer.Qwen4Tokenizer.render_single_user_prompt(&writer, prompt_text, effort);
+                n_prompt = qtok.encode_into(writer.slice(), true, &scratch, prompt_ids);
+            }
             tiger.assert(n_prompt > 0);
-            tiger.print_stdout("[qwen4 prompt] len={d} ids:", .{n_prompt});
+            tiger.print_stdout("[qwen4 prompt] len={d} images={d} ids:", .{ n_prompt, cli_img_count });
             for (prompt_ids[0..@min(n_prompt, 32)]) |id| tiger.print_stdout(" {d}", .{id});
             tiger.print_stdout("\n", .{});
 
@@ -469,7 +665,8 @@ pub fn main() void {
 
             if (std.mem.eql(u8, subcmd, "generate")) {
                 tiger.print_stdout("\n--- Output ---\n", .{});
-                const st = qeng.generate(prompt_ids[0..n_prompt], max_tokens, mtp, out_buf, qwen4_stream_print_cb, @ptrCast(&qtok));
+                const mm_cli: qwen4_engine.MultimodalInput = .{ .images = cli_spans[0..cli_img_count] };
+                const st = qeng.generate_multimodal(prompt_ids[0..n_prompt], 0, mm_cli, max_tokens, mtp, out_buf, qwen4_stream_print_cb, @ptrCast(&qtok));
                 const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
                 const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
                 const total_e = qw.experts.total_hits + qw.experts.total_misses;

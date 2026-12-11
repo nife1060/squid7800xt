@@ -146,33 +146,39 @@ Key changes kept (logged in `ledger.jsonl` Exps 17–20):
 
 ---
 
-## 9. Planned Track 5 — Qwen4 Vision / Multimodal Support (`qwen4_moe_vision`)
+## 9. Track 5 — Qwen4 Vision / Multimodal Support (`qwen4_moe_vision`) — COMPLETED
 
 Verified directly from `models/qwen4-35b-a3b-nvfp4/config.json` and `model.safetensors.index.json`:
 
 ### Verified Vision Encoder Geometry
-- **Weights:** `333` BF16 tensors (`model.visual.*`), all contained in `model-00006-of-00011.safetensors` (`~411M` params ≈ `822 MiB` BF16, or **`~220 MiB` NVFP4**).
+- **Weights:** `333` BF16 tensors (`model.visual.*`), all contained in `model-00006-of-00011.safetensors` (`~411M` params ≈ `852.5 MiB` exact BF16 stored in zero-copy pinned DDR5 — **`0 MiB` permanent VRAM** so the LLM LRU hot-expert cache stays 100% untouched!).
 - **Patch & Position Embeddings:**
   - `patch_embed.proj`: 3D conv (`in_channels = 3`, `temporal_patch_size = 2`, `patch_size = 16`, `out = 1152`, with bias); single images duplicate the frame along time (`T = 2`).
-  - `pos_embed`: `[2304, 1152]` (`48 × 48` learned 2D grid, bilinearly interpolated to target `(grid_h, grid_w)`).
+  - `pos_embed`: `[2304, 1152]` (`48 × 48` learned 2D grid, bilinearly interpolated with `align_corners=true` to `(grid_h, grid_w)`).
 - **ViT Backbone (`depth = 27`):**
   - `hidden_size = 1152`, `num_heads = 16` (`head_dim = 72`), `intermediate_size = 4304`, `hidden_act = gelu_pytorch_tanh`.
-  - Pre-LayerNorm (`norm1`, `norm2` with bias), fused `attn.qkv` (`3456 × 1152` + bias) with 2D Vision RoPE, `attn.proj` (`1152 × 1152` + bias), `mlp.linear_fc1` (`4304 × 1152` + bias), `mlp.linear_fc2` (`1152 × 4304` + bias).
-  - `deepstack_visual_indexes = []` (no intermediate deepstack hooks — pure front-end embedding injection!).
-- **Spatial Merger (`spatial_merge_size = 2`):**
-  - `merger.norm` (`1152`), concatenate `2 × 2` patch neighborhoods (`4608`), `merger.linear_fc1` (`4608 → 4608` + bias) → GELU → `merger.linear_fc2` (`4608 → 2048` + bias) producing LLM-width embeddings injected at `<|image_pad|>` (`248056`) inside `<|vision_start|>` (`248053`) … `<|vision_end|>` (`248054`).
+  - Pre-LayerNorm (`norm1`, `norm2` with bias), fused `attn.qkv` (`3456 × 1152` + bias) with 2D Axial Vision RoPE (`rope_theta = 10000.0`), `attn.proj` (`1152 × 1152` + bias), `mlp.linear_fc1` (`4304 × 1152` + bias), `mlp.linear_fc2` (`1152 × 4304` + bias).
+  - `deepstack_visual_indexes = []` (pure front-end embedding injection).
+- **Spatial Merger (`spatial_merge_size = 2`, `use_postshuffle_norm = false`):**
+  - `merger.norm` (`1152`), concatenate `2 × 2` patch neighborhoods (`4608`), `merger.linear_fc1` (`4608 → 4608` + bias) → exact erf `GELU` → `merger.linear_fc2` (`4608 → 2048` + bias) producing LLM-width embeddings injected at `<|image_pad|>` (`248056`) inside `<|vision_start|>` (`248053`) … `<|vision_end|>` (`248054`).
 - **Interleaved M-RoPE (`mrope_section = [11, 11, 10]`):**
-  - Sums to `32` rotary pairs (`64` partial RoPE dims = `0.25 × 256`).
-  - Text tokens use `(t, h, w) = (pos, pos, pos)` (identical to 1D RoPE); image tokens use `(t_img, h_idx, w_idx)` across the merged `(grid_h/2, grid_w/2)` grid.
+  - Sums to `32` rotary pairs (`64` partial RoPE dims = `0.25 × 256`), mapping `tid % 3 == 0/1/2` → `(T, H, W)` with zero lookup tables.
+  - Text tokens and post-image decode steps use scalar `pos + rope_delta` (zero decode overhead, full DFlash2 speculative decoding compatibility!).
 
-### Planned Implementation Steps
-1. **Zero-Dependency Image Loader (`src/qwen4_vision.zig`):** Decode PNG/JPEG/WebP/BMP from base64 `data:image/...;base64,...` or local file paths via Win32 WIC (`windowscodecs.dll`, built into Windows 11), resize to Qwen4's `factor = 32` (`patch_size × spatial_merge_size`) smart-resize bounds, normalize, and pack `2 × 16 × 16 × 3` patches.
-2. **ViT Weight Loader & Vulkan Compute Shaders (`shaders/qwen4_vision.comp`):**
-   - Load `model.visual.*` from shard 6 (opt-in via `--vision` or automatic lazy/host-backed loading so text-only VRAM budget stays untouched, with optional `.squid` v2 inclusion).
-   - Compute kernels for `patch_embed`, bilinear 2D `pos_embed`, LayerNorm + bias, 2D Vision RoPE + FlashAttention (`head_dim = 72`), GELU-tanh MLP (reusing WMMA/GEMM), and `2 × 2` spatial merger (`→ [N_img, 2048]`).
-3. **LLM Interleaved M-RoPE & Embedding Injection (`src/qwen4_engine.zig`, `shaders/qwen4_ops.comp`, `shaders/qwen4_qsa_prep.comp`):**
-   - Pass per-token `(t, h, w)` M-RoPE position triples (fast-path scalar `pos` when text-only, zero decode overhead!).
-   - Splice precomputed `[N_img, 2048]` visual embeddings into `hyper` at `<|image_pad|>` (`248056`) positions during prefill.
+### Implemented Components & Verification Results
+1. **Zero-Dependency Win32 WIC Image Loader & Patcher (`src/qwen4_vision.zig`):** Decodes PNG/JPEG/WebP/BMP/GIF/TIFF from base64 `data:image/...;base64,...` URIs or local file paths via Windows 11 built-in WIC (`ole32.dll` + `IWICImagingFactory`), applies Qwen4 `smart_resize` (`factor = 32`, `HighQualityCubic`), normalizes to `[-1, 1]`, and packs `(bh, bw, mh, mw)` block-merge `(C=3, T=2, P=16, P=16)` FP16 patches. Includes a 16-slot encoded-image cache for `0 ms` vision re-encoding on multi-turn follow-ups.
+2. **ViT Weight Loader & Vulkan Compute Shaders (`shaders/qwen4_vision_gemm.comp`, `shaders/qwen4_vision.comp`):**
+   - Loads all 333 exact BF16 `model.visual.*` tensors into pinned DDR5 (`852.5 MiB` RAM, **`0 MiB` VRAM**) in `~410 ms` (lazy-loaded on first image by default; `--vision` preloads at startup; `--no-vision` disables).
+   - Wave32 WMMA (`VK_KHR_cooperative_matrix`) BF16 GEMM with fused bias/residual/GELU-tanh/exact-erf-GELU epilogues + Wave64 bilinear 2D `pos_embed`, LayerNorm, 2D Axial Vision RoPE, and 4-query tiled FlashAttention (`head_dim = 72`, `56.8 ms` for 256×256 / `220 ms` for 640×320).
+3. **LLM Interleaved M-RoPE & Visual Embedding Injection (`src/qwen4_engine.zig`, `shaders/qwen4_ops.comp`, `shaders/qwen4_qsa_prep.comp`, `shaders/qwen4_spec_commit.comp`):**
+   - Precomputed `(t, h, w)` M-RoPE positions (for both main QSA Q/K and QSA Indexer compressed 4-token K blocks) + `rope_delta` for decode & DFlash2 speculative commit.
+   - Zero-copy `[N_img, 2048]` F32 embedding splice into `hyper` at `<|image_pad|>` positions, plus multimodal-aware 3-slot Prefix Cache (`6.7×` faster multi-turn follow-ups on the same image!).
 4. **OpenAI Multimodal Server & CLI Integration (`src/qwen4_server.zig`, `src/main.zig`):**
-   - Parse OpenAI `content: [{"type":"image_url","image_url":{"url":"data:image/...;base64,..."}}]` parts, emit `<|vision_start|>` + `N_img × <|image_pad|>` + `<|vision_end|>`, advertise `"modalities":{"vision":true,"audio":false}` in `/props` when enabled, and add `--image <path>` to `squid7800xt generate`.
-5. **Verification:** Reference parity check against Hugging Face `Qwen4MoeVisionModel` hidden states (`max_err < 1e-2`) plus end-to-end OCR / chart / screenshot visual QA tests over `/v1/chat/completions`.
+   - Parses OpenAI `content: [{"type":"image_url","image_url":{"url":"data:image/...;base64,..."}}]` parts (32 MiB request buffer), advertises `"modalities":{"vision":true,"audio":false}` in `/props` and `"vision"` in `/v1/models`, and adds `--image <path>` (repeatable), `--vision`, `--no-vision`, and `visioncheck` to the CLI.
+5. **Verified Parity & End-to-End QA:**
+   - **Hidden-State Parity (`visioncheck` vs. exact FP32 NumPy `Qwen4MoeVisionModel` on `16×16` grid):** **`max_abs_err = 0.001218`**, `mean_abs_err = 0.000053`, `rel_l2 = 0.001333`, **`cosine = 0.9999990`** (`nan = 0`).
+   - **CLI & `/v1/chat/completions` Visual QA (with DFlash2 `mtp=7`):**
+     - Receipt OCR (`640×320`, 200 visual tokens): exact `8492-ALPHA`, `$314.59`, `SHIPPED` (`127.5 tok/s` CLI / `82.3 tok/s` server).
+     - Bar Chart QA (`640×480`): exact `Q1=25, Q2=60, Q3=45, Q4=90` + highest `Q4` (`115.7 tok/s`); Turn 2 follow-up (`Q1 + Q4 = 115`) hit multimodal prefix cache **`432/453` (`1171 ms → 174.5 ms`, 6.7× faster, `114.4 tok/s`)**.
+     - Spatial M-RoPE Shapes (`640×256`): exact left-to-right `Red circle`, `Blue square`, `Green triangle` (`121.7 tok/s`).
+   - **Zero Text-Only Regression:** Qwen4 text-only `bench` (`mtp=7`) held `135.52 tok/s` (warm LRU `95.6%`).

@@ -71,11 +71,35 @@ pub const base_vocab_size: u32 = 248_044;
 pub const pad_token_id: i32 = 248_044; // <|endoftext|> (also PLE EOS boundary!)
 pub const im_start_token_id: i32 = 248_045; // <|im_start|>
 pub const eos_token_id: i32 = 248_046; // <|im_end|>
+pub const vision_start_token_id: i32 = 248_053; // <|vision_start|>
+pub const vision_end_token_id: i32 = 248_054; // <|vision_end|>
+pub const image_pad_token_id: i32 = 248_056; // <|image_pad|>
+pub const video_pad_token_id: i32 = 248_057; // <|video_pad|>
 pub const tool_call_open_id: i32 = 248_058;
 pub const tool_call_close_id: i32 = 248_059;
 pub const think_open_id: i32 = 248_068;
 pub const think_close_id: i32 = 248_069;
 pub const dflash_mask_token_id: i32 = 248_077; // <|MASK|>
+
+// Vision Encoder (Qwen4MoeVisionModel — 27-layer ViT + 2x2 Spatial Merger)
+pub const vis_depth: u32 = 27;
+pub const vis_hidden_dim: u32 = 1152;
+pub const vis_intermediate_dim: u32 = 4304;
+pub const vis_num_heads: u32 = 16;
+pub const vis_head_dim: u32 = vis_hidden_dim / vis_num_heads; // 72
+pub const vis_in_channels: u32 = 3;
+pub const vis_patch_size: u32 = 16;
+pub const vis_temporal_patch_size: u32 = 2;
+pub const vis_spatial_merge_size: u32 = 2;
+pub const vis_factor: u32 = vis_patch_size * vis_spatial_merge_size; // 32
+pub const vis_patch_dim: u32 = vis_in_channels * vis_temporal_patch_size * vis_patch_size * vis_patch_size; // 1536
+pub const vis_num_pos_embed: u32 = 2304;
+pub const vis_grid_per_side: u32 = 48; // sqrt(2304)
+pub const vis_merger_dim: u32 = vis_hidden_dim * vis_spatial_merge_size * vis_spatial_merge_size; // 4608
+pub const vis_out_hidden_dim: u32 = hidden_dim; // 2048
+pub const vis_rope_theta: f32 = 10_000.0;
+pub const vis_min_pixels: u32 = 65_536; // 256 x 256 (64 merged LLM tokens)
+pub const vis_max_pixels: u32 = 4_194_304; // up to 2048 x 2048 (4096 merged LLM tokens)
 
 // Numerics
 pub const rms_eps: f32 = 1e-6;

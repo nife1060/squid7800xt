@@ -1,0 +1,182 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+
+// RDNA 3 WMMA (VK_KHR_cooperative_matrix, 16x16x16 FP16->FP32, Wave32) BF16-Weight Vision GEMM!
+// Computes Y[M, N] = X_h[M, K] @ W_bf16[N, K]^T + bias[N] with fused epilogue:
+//   epilogue == 0: store F32 (patch_embed, merger.linear_fc2)
+//   epilogue == 1: store F16 (attn.qkv)
+//   epilogue == 2: residual add F32: Y += val (attn.proj, mlp.linear_fc2)
+//   epilogue == 3: gelu_pytorch_tanh(val) -> store F16 (mlp.linear_fc1)
+//   epilogue == 4: exact erf GELU(val) -> store F16 (merger.linear_fc1)
+//
+// Grid: ((N + 63) / 64, (M + 63) / 64, 1), Local: 128 threads (4 Wave32 subgroups, 64x64 tile).
+// Requirements: K is a multiple of 16 (true for all Qwen4 ViT layers: 1536, 1152, 4304, 4608).
+// Total LDS: 64*20*2 + 64*20*2 + 4*256*4 = 9,216 B (< 10 KiB -> high occupancy!).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t data[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16Buf { float16_t data[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf { float data[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 data[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x_h_addr;  // [M, K] FP16
+    uint64_t w_addr;    // [N, K] BF16 (row-major)
+    uint64_t bias_addr; // [N] F32 (or 0 for no bias)
+    uint64_t y_addr;    // [M, N] F32 or F16 depending on epilogue
+    uint M;
+    uint N;
+    uint K;
+    uint epilogue;      // 0=F32, 1=F16, 2=F32_res_add, 3=gelu_tanh_F16, 4=gelu_erf_F16
+} pc;
+
+shared float16_t smA[64 * 20];
+shared float16_t smB[64 * 20];
+shared float smC[4 * 256];
+
+float gelu_pytorch_tanh(float x) {
+    // 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    const float kSqrt2OverPi = 0.7978845608028654;
+    float inner = kSqrt2OverPi * (x + 0.044715 * x * x * x);
+    // Clamp to avoid NaN in exp(2*inner) for large magnitudes
+    if (inner > 15.0) return x;
+    if (inner < -15.0) return 0.0;
+    float e = exp(-2.0 * inner);
+    float th = (1.0 - e) / (1.0 + e);
+    return 0.5 * x * (1.0 + th);
+}
+
+float erf_approx(float x) {
+    // Abramowitz & Stegun 7.1.26 (max error < 1.5e-7)
+    float s = (x < 0.0) ? -1.0 : 1.0;
+    float ax = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-ax * ax);
+    return s * y;
+}
+
+float gelu_erf(float x) {
+    return 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865475));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5u;
+    uint lane = tid & 31u;
+    uint wy = wave_id >> 1u; // 0..1 (rows 0..31 or 32..63)
+    uint wx = wave_id & 1u;  // 0..1 (cols 0..31 or 32..63)
+
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint m0 = gl_WorkGroupID.y * 64u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
+    acc[0][0] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    acc[0][1] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    acc[1][0] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    acc[1][1] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // 128 threads load 64x16 = 1024 elements -> 8 elements per thread (2 uvec2 = 16 B per thread!).
+    uint load_row = tid >> 1u;     // 0..63
+    uint load_half = (tid & 1u) * 8u; // 0 or 8
+
+    uint g_m = m0 + load_row;
+    uint g_n = n0 + load_row;
+    bool m_ok = (g_m < pc.M);
+    bool n_ok = (g_n < pc.N);
+
+    uint64_t x_row_base = pc.x_h_addr + uint64_t(g_m) * uint64_t(pc.K) * 2ul;
+    uint64_t w_row_base = pc.w_addr + uint64_t(g_n) * uint64_t(pc.K) * 2ul;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        uint abase = load_row * 20u + load_half;
+        if (m_ok) {
+            F16Buf Xr = F16Buf(x_row_base + uint64_t(k0 + load_half) * 2ul);
+            smA[abase + 0u] = Xr.data[0u];
+            smA[abase + 1u] = Xr.data[1u];
+            smA[abase + 2u] = Xr.data[2u];
+            smA[abase + 3u] = Xr.data[3u];
+            smA[abase + 4u] = Xr.data[4u];
+            smA[abase + 5u] = Xr.data[5u];
+            smA[abase + 6u] = Xr.data[6u];
+            smA[abase + 7u] = Xr.data[7u];
+        } else {
+            for (uint i = 0u; i < 8u; ++i) smA[abase + i] = float16_t(0.0);
+        }
+
+        if (n_ok) {
+            // Vectorized 8-byte BF16 loads (2 uvec2 = 8 BF16 values -> convert to FP16!)
+            Uvec2Buf Wr = Uvec2Buf(w_row_base + uint64_t(k0 + load_half) * 2ul);
+            uvec2 w0 = Wr.data[0u];
+            uvec2 w1 = Wr.data[1u];
+            smB[abase + 0u] = float16_t(uintBitsToFloat((w0.x & 0xFFFFu) << 16u));
+            smB[abase + 1u] = float16_t(uintBitsToFloat(w0.x & 0xFFFF0000u));
+            smB[abase + 2u] = float16_t(uintBitsToFloat((w0.y & 0xFFFFu) << 16u));
+            smB[abase + 3u] = float16_t(uintBitsToFloat(w0.y & 0xFFFF0000u));
+            smB[abase + 4u] = float16_t(uintBitsToFloat((w1.x & 0xFFFFu) << 16u));
+            smB[abase + 5u] = float16_t(uintBitsToFloat(w1.x & 0xFFFF0000u));
+            smB[abase + 6u] = float16_t(uintBitsToFloat((w1.y & 0xFFFFu) << 16u));
+            smB[abase + 7u] = float16_t(uintBitsToFloat(w1.y & 0xFFFF0000u));
+        } else {
+            for (uint i = 0u; i < 8u; ++i) smB[abase + i] = float16_t(0.0);
+        }
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA[2];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB[2];
+        coopMatLoad(matA[0], smA, (wy * 32u + 0u) * 20u, 20u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA[1], smA, (wy * 32u + 16u) * 20u, 20u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB[0], smB, (wx * 32u + 0u) * 20u, 20u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(matB[1], smB, (wx * 32u + 16u) * 20u, 20u, gl_CooperativeMatrixLayoutColumnMajor);
+
+        acc[0][0] = coopMatMulAdd(matA[0], matB[0], acc[0][0]);
+        acc[0][1] = coopMatMulAdd(matA[0], matB[1], acc[0][1]);
+        acc[1][0] = coopMatMulAdd(matA[1], matB[0], acc[1][0]);
+        acc[1][1] = coopMatMulAdd(matA[1], matB[1], acc[1][1]);
+        barrier();
+    }
+
+    uint c_off = wave_id * 256u;
+    for (uint i = 0u; i < 2u; ++i) {
+        for (uint j = 0u; j < 2u; ++j) {
+            coopMatStore(acc[i][j], smC, c_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            uint row_base = m0 + wy * 32u + i * 16u;
+            uint col_base = n0 + wx * 32u + j * 16u;
+            for (uint e = lane; e < 256u; e += 32u) {
+                uint r = e >> 4u;
+                uint c = e & 15u;
+                uint gr = row_base + r;
+                uint gc = col_base + c;
+                if (gr < pc.M && gc < pc.N) {
+                    float val = smC[c_off + e];
+                    if (pc.bias_addr != 0ul) {
+                        val += F32Buf(pc.bias_addr).data[gc];
+                    }
+                    uint idx = gr * pc.N + gc;
+                    if (pc.epilogue == 0u) {
+                        F32Buf(pc.y_addr).data[idx] = val;
+                    } else if (pc.epilogue == 1u) {
+                        F16Buf(pc.y_addr).data[idx] = float16_t(val);
+                    } else if (pc.epilogue == 2u) {
+                        F32Buf(pc.y_addr).data[idx] += val;
+                    } else if (pc.epilogue == 3u) {
+                        F16Buf(pc.y_addr).data[idx] = float16_t(gelu_pytorch_tanh(val));
+                    } else {
+                        F16Buf(pc.y_addr).data[idx] = float16_t(gelu_erf(val));
+                    }
+                }
+            }
+            subgroupMemoryBarrierShared();
+        }
+    }
+}

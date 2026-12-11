@@ -164,6 +164,7 @@ void main() {
     if (n_acc == 0u) return;
 
     uint pos0 = uint(I32Buf(pc.a3).data[0]);
+    int rdelta = I32Buf(pc.a3).data[2];
     F32Buf tail = F32Buf(pc.a0 + uint64_t(qs) * 4ul * uint64_t(IDX_HDIM) * 4ul);
     F32Buf vk_in = F32Buf(pc.a1 + uint64_t(qs) * 8ul * uint64_t(IDX_HDIM) * 4ul);
     U64Buf qmeta = U64Buf(pc.a2);
@@ -192,7 +193,7 @@ void main() {
             if (tid < 32u) {
                 uint blk = pos >> 2u;
                 float inv_freq = pow(Q4_ROPE_THETA, -float(2u * tid) / float(QSA_ROPE_DIM));
-                float ang = float(blk * 4u) * inv_freq;
+                float ang = float(int(blk * 4u) + rdelta) * inv_freq;
                 float c = cos(ang);
                 float s = sin(ang);
                 float x0 = s_vec[tid];

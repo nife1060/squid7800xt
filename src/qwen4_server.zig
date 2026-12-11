@@ -18,12 +18,14 @@ const engine_mod = @import("engine.zig");
 const q4c = @import("qwen4_constants.zig");
 const q4e = @import("qwen4_engine.zig");
 const q4t = @import("qwen4_tokenizer.zig");
+const q4v = @import("qwen4_vision.zig");
 const server_mod = @import("server.zig");
 const tiger = @import("tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 
-const req_buf_bytes: usize = 4 * 1024 * 1024;
-const chunk_buf_bytes: usize = 4 * 1024 * 1024;
+const req_buf_bytes: usize = 32 * 1024 * 1024;
+const chunk_buf_bytes: usize = 32 * 1024 * 1024;
+const url_buf_bytes: usize = 24 * 1024 * 1024;
 const response_buf_bytes: usize = 4 * 1024 * 1024;
 const content_buf_bytes: usize = 2 * 1024 * 1024;
 const reasoning_buf_bytes: usize = 2 * 1024 * 1024;
@@ -75,6 +77,7 @@ const StopList = struct {
 const ServerBuffers = struct {
     req_buf: []u8 = &.{},
     chunk_buf: []u8 = &.{},
+    url_buf: []u8 = &.{},
     response_buf: []u8 = &.{},
     content_buf: []u8 = &.{},
     reasoning_buf: []u8 = &.{},
@@ -90,6 +93,7 @@ const ServerBuffers = struct {
         return .{
             .req_buf = tiger.alloc_host_zeroed(u8, req_buf_bytes),
             .chunk_buf = tiger.alloc_host_zeroed(u8, chunk_buf_bytes),
+            .url_buf = tiger.alloc_host_zeroed(u8, url_buf_bytes),
             .response_buf = tiger.alloc_host_zeroed(u8, response_buf_bytes),
             .content_buf = tiger.alloc_host_zeroed(u8, content_buf_bytes),
             .reasoning_buf = tiger.alloc_host_zeroed(u8, reasoning_buf_bytes),
@@ -106,6 +110,7 @@ const ServerBuffers = struct {
     fn deinit(self: *ServerBuffers) void {
         tiger.free_host_slice(u8, self.req_buf);
         tiger.free_host_slice(u8, self.chunk_buf);
+        tiger.free_host_slice(u8, self.url_buf);
         tiger.free_host_slice(u8, self.response_buf);
         tiger.free_host_slice(u8, self.content_buf);
         tiger.free_host_slice(u8, self.reasoning_buf);
@@ -339,6 +344,11 @@ const Q4PromptEncoder = struct {
     out_ids: []i32,
     len: usize = 0,
     overflow: bool = false,
+    vision: ?*q4v.Qwen4Vision = null,
+    url_buf: []u8 = &.{},
+    images: [16]q4e.ImageSpan = @splat(.{}),
+    image_count: usize = 0,
+    vision_err: bool = false,
 
     fn emit(self: *Q4PromptEncoder, text: []const u8, allow_special: bool) void {
         if (text.len == 0 or self.overflow) return;
@@ -356,6 +366,45 @@ const Q4PromptEncoder = struct {
 
     inline fn dt(self: *Q4PromptEncoder, text: []const u8) void {
         self.emit(text, false);
+    }
+
+    fn emit_image_url(self: *Q4PromptEncoder, url: []const u8) void {
+        if (self.overflow or self.vision_err) return;
+        const vis = self.vision orelse {
+            self.vision_err = true;
+            return;
+        };
+        if (self.image_count >= self.images.len) {
+            self.vision_err = true;
+            return;
+        }
+        const encoded = vis.encode_image_source_cached(url, 0) orelse {
+            self.vision_err = true;
+            return;
+        };
+        const need: usize = @as(usize, encoded.n_merged) + 2;
+        if (self.len + need + 16 > self.out_ids.len) {
+            self.overflow = true;
+            return;
+        }
+        self.out_ids[self.len] = q4c.vision_start_token_id;
+        self.len += 1;
+        var k: u32 = 0;
+        while (k < encoded.n_merged) : (k += 1) {
+            self.out_ids[self.len] = q4c.image_pad_token_id;
+            self.len += 1;
+        }
+        self.out_ids[self.len] = q4c.vision_end_token_id;
+        self.len += 1;
+        self.images[self.image_count] = .{
+            .grid_t = encoded.grid_t,
+            .grid_h = encoded.grid_h,
+            .grid_w = encoded.grid_w,
+            .n_merged = encoded.n_merged,
+            .content_hash = encoded.content_hash,
+            .embeds_f32 = encoded.embeds_f32,
+        };
+        self.image_count += 1;
     }
 };
 
@@ -685,12 +734,15 @@ fn handle_client(
     }
 
     if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/props") or std.mem.eql(u8, req.path, "/v1/props"))) {
+        const has_vision: bool = (eng.vision != null and eng.vision.?.available);
         var bw = tiger.ByteWriter.init(buffers.response_buf);
         bw.append_fmt("{{\"default_generation_settings\":{{\"n_ctx\":{d},\"n_predict\":-1,\"temperature\":{d:.2},\"model\":", .{
             config.context_tokens_max, config.default_temperature,
         });
         bw.append_json_escaped(config.model_name);
-        bw.append_slice("},\"total_slots\":1,\"model_path\":\"models/qwen4-35b-a3b-nvfp4\",\"chat_template\":\"qwen4\",\"modalities\":{\"vision\":false,\"audio\":false},\"build_info\":\"squid7800xt-qwen4-vulkan-1.4\"}");
+        bw.append_fmt("}},\"total_slots\":1,\"model_path\":\"models/qwen4-35b-a3b-nvfp4\",\"chat_template\":\"qwen4\",\"chat_template_caps\":{{\"supports_tools\":true,\"supports_thinking\":true,\"supports_preserve_reasoning\":true}},\"modalities\":{{\"vision\":{s},\"audio\":false}},\"build_info\":\"squid7800xt-qwen4-vulkan-1.4\"}}", .{
+            if (has_vision) "true" else "false",
+        });
         send_json_response(sock, 200, bw.slice());
         return;
     }
@@ -712,23 +764,28 @@ fn handle_client(
     if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/v1/models") or std.mem.eql(u8, req.path, "/models") or std.mem.startsWith(u8, req.path, "/v1/models/"))) {
         var bw = tiger.ByteWriter.init(buffers.response_buf);
         const created = tiger.epoch_seconds();
+        const has_vision: bool = (eng.vision != null and eng.vision.?.available);
+        const mod_json: []const u8 = if (has_vision) "{\"vision\":true,\"audio\":false}" else "{\"vision\":false,\"audio\":false}";
+        const in_mod_json: []const u8 = if (has_vision) "[\"text\",\"image\"]" else "[\"text\"]";
+        const args_json: []const u8 = if (has_vision) "[\"--mmproj\",\"builtin\"]" else "[]";
         if (std.mem.startsWith(u8, req.path, "/v1/models/")) {
             bw.append_slice("{\"id\":");
             bw.append_json_escaped(config.model_name);
-            bw.append_fmt(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"squid7800xt\",\"max_model_len\":{d},\"meta\":{{\"vocab_type\":2,\"n_vocab\":{d},\"n_ctx_train\":262144,\"n_embd\":{d},\"n_params\":35000000000}},\"status\":{{\"value\":\"loaded\",\"args\":[]}}}}", .{
-                created, config.context_tokens_max, q4c.vocab_size, q4c.hidden_dim,
+            bw.append_fmt(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"squid7800xt\",\"max_model_len\":{d},\"modalities\":{s},\"architecture\":{{\"input_modalities\":{s},\"output_modalities\":[\"text\"]}},\"meta\":{{\"vocab_type\":2,\"n_vocab\":{d},\"n_ctx_train\":262144,\"n_embd\":{d},\"n_params\":35000000000}},\"status\":{{\"value\":\"loaded\",\"args\":{s}}}}}", .{
+                created, config.context_tokens_max, mod_json, in_mod_json, q4c.vocab_size, q4c.hidden_dim, args_json,
             });
         } else {
+            const caps_json: []const u8 = if (has_vision) "[\"completion\",\"tools\",\"reasoning\",\"vision\"]" else "[\"completion\",\"tools\",\"reasoning\"]";
             bw.append_slice("{\"object\":\"list\",\"data\":[{\"id\":");
             bw.append_json_escaped(config.model_name);
-            bw.append_fmt(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"squid7800xt\",\"max_model_len\":{d},\"meta\":{{\"vocab_type\":2,\"n_vocab\":{d},\"n_ctx_train\":262144,\"n_embd\":{d},\"n_params\":35000000000}},\"capabilities\":[\"completion\",\"tools\",\"reasoning\"],\"status\":{{\"value\":\"loaded\",\"args\":[]}}}}],\"models\":[{{\"name\":", .{
-                created, config.context_tokens_max, q4c.vocab_size, q4c.hidden_dim,
+            bw.append_fmt(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"squid7800xt\",\"max_model_len\":{d},\"modalities\":{s},\"architecture\":{{\"input_modalities\":{s},\"output_modalities\":[\"text\"]}},\"meta\":{{\"vocab_type\":2,\"n_vocab\":{d},\"n_ctx_train\":262144,\"n_embd\":{d},\"n_params\":35000000000}},\"capabilities\":{s},\"status\":{{\"value\":\"loaded\",\"args\":{s}}}}}],\"models\":[{{\"name\":", .{
+                created, config.context_tokens_max, mod_json, in_mod_json, q4c.vocab_size, q4c.hidden_dim, caps_json, args_json,
             });
             bw.append_json_escaped(config.model_name);
             bw.append_slice(",\"model\":");
             bw.append_json_escaped(config.model_name);
-            bw.append_fmt(",\"capabilities\":[\"completion\",\"tools\",\"reasoning\"],\"details\":{{\"context_length\":{d},\"quantization_level\":\"NVFP4\"}}}}]}}", .{
-                config.context_tokens_max,
+            bw.append_fmt(",\"modalities\":{s},\"capabilities\":{s},\"details\":{{\"context_length\":{d},\"quantization_level\":\"NVFP4\"}}}}]}}", .{
+                mod_json, caps_json, config.context_tokens_max,
             });
         }
         send_json_response(sock, 200, bw.slice());
@@ -956,11 +1013,13 @@ fn handle_chat_completions(
     if (req_temp < 0.0) req_temp = 0.0;
     req_mtp = tiger.max_i32(0, tiger.min_i32(7, req_mtp));
 
-    // Anti-injection segment-by-segment ChatML + Tools tokenization (exact match to encoding_qwen4.py!)
+    // Anti-injection segment-by-segment ChatML + Tools + Vision tokenization (exact match to encoding_qwen4.py!)
     var enc: Q4PromptEncoder = .{
         .tok = tok,
         .scratch = &buffers.tok_scratch,
         .out_ids = buffers.prompt_tokens,
+        .vision = eng.vision,
+        .url_buf = buffers.url_buf,
     };
     const sys_prefix_toks = encode_qwen4_chat_zero_alloc(
         &enc,
@@ -972,10 +1031,15 @@ fn handle_chat_completions(
         buffers.scratch_str2_buf,
     );
     const prompt_len = enc.len;
+    if (enc.vision_err) {
+        send_error_json(sock, 400, "Failed to decode or encode image input (ensure vision is enabled and image is valid PNG/JPEG/WebP/BMP)", "invalid_request_error", buffers.response_buf);
+        return;
+    }
     if (enc.overflow or prompt_len == 0 or prompt_len + 8 >= eng.ctx_cap) {
         send_error_json(sock, 400, "Prompt is empty or exceeds max_context", "invalid_request_error", buffers.response_buf);
         return;
     }
+    const mm_in: q4e.MultimodalInput = .{ .images = enc.images[0..enc.image_count] };
     const gen_limit: u32 = @min(@as(u32, @intCast(max_tokens)), eng.ctx_cap - @as(u32, @intCast(prompt_len)) - 8);
 
     var req_id_buf: [33]u8 = undefined;
@@ -1014,9 +1078,10 @@ fn handle_chat_completions(
             }
         };
         var cctx: CollectCtx = .{ .parser = &parser, .stops = &stops };
-        const stats = eng.generate_with_hint(
+        const stats = eng.generate_multimodal(
             buffers.prompt_tokens[0..prompt_len],
             sys_prefix_toks,
+            mm_in,
             gen_limit,
             @intCast(req_mtp),
             &.{},
@@ -1160,9 +1225,10 @@ fn handle_chat_completions(
         .parser = &parser,
         .stops = &stops,
     };
-    const stats = eng.generate_with_hint(
+    const stats = eng.generate_multimodal(
         buffers.prompt_tokens[0..prompt_len],
         sys_prefix_toks,
+        mm_in,
         gen_limit,
         @intCast(req_mtp),
         &.{},
@@ -1829,10 +1895,11 @@ fn emit_message_content(enc: *Q4PromptEncoder, msg_obj: []const u8, trim_outer: 
             if (text.len > 0) enc.dt(text);
         }
     } else if (c_raw[0] == '[') {
-        // Concatenate text parts into scratch so outer trimming & BPE merges stay contiguous
+        // Concatenate consecutive text parts, flushing before any image_url/image part to preserve exact part order!
         var w = tiger.ByteWriter.init(scratch);
         var ap: usize = 1;
         var part_iter: u32 = 0;
+        var emitted_any_visual: bool = false;
         while (ap < c_raw.len and part_iter < 128) : (part_iter += 1) {
             tokenizer_mod.skip_ws(c_raw, &ap);
             if (ap >= c_raw.len or c_raw[ap] == ']') break;
@@ -1845,7 +1912,47 @@ fn emit_message_content(enc: *Q4PromptEncoder, msg_obj: []const u8, trim_outer: 
                 const ps = ap;
                 tokenizer_mod.skip_json_value(c_raw, &ap);
                 const part_obj = c_raw[ps..ap];
-                if (extract_raw_field(part_obj, "text")) |t_raw| {
+                var pt_buf: [32]u8 = undefined;
+                const ptype = extract_string_field(part_obj, "type", &pt_buf) orelse "";
+                const is_img = std.mem.eql(u8, ptype, "image_url") or std.mem.eql(u8, ptype, "image") or (extract_raw_field(part_obj, "image_url") != null);
+                if (is_img) {
+                    // Flush any accumulated text BEFORE emitting <|vision_start|>...<|vision_end|>!
+                    if (w.length > 0) {
+                        const t = if (trim_outer and !emitted_any_visual) trim_ascii_ws(w.slice()) else w.slice();
+                        if (t.len > 0) enc.dt(t);
+                        w.length = 0;
+                    }
+                    emitted_any_visual = true;
+                    var img_url: ?[]const u8 = null;
+                    if (extract_raw_field(part_obj, "image_url")) |iu_raw| {
+                        if (iu_raw.len >= 2 and iu_raw[0] == '{') {
+                            if (extract_raw_field(iu_raw, "url")) |u_raw| {
+                                if (u_raw.len >= 2 and u_raw[0] == '"') {
+                                    var up: usize = 0;
+                                    img_url = tokenizer_mod.parse_json_string(u_raw, &up, enc.url_buf);
+                                }
+                            }
+                        } else if (iu_raw.len >= 2 and iu_raw[0] == '"') {
+                            var up: usize = 0;
+                            img_url = tokenizer_mod.parse_json_string(iu_raw, &up, enc.url_buf);
+                        }
+                    } else {
+                        const alt_raw = extract_raw_field(part_obj, "image") orelse
+                            extract_raw_field(part_obj, "url") orelse
+                            extract_raw_field(part_obj, "path");
+                        if (alt_raw) |a_raw| {
+                            if (a_raw.len >= 2 and a_raw[0] == '"') {
+                                var up: usize = 0;
+                                img_url = tokenizer_mod.parse_json_string(a_raw, &up, enc.url_buf);
+                            }
+                        }
+                    }
+                    if (img_url) |url| {
+                        enc.emit_image_url(url);
+                    } else {
+                        enc.vision_err = true;
+                    }
+                } else if (extract_raw_field(part_obj, "text")) |t_raw| {
                     if (t_raw.len >= 2 and t_raw[0] == '"') {
                         var tp: usize = 0;
                         // Unescape directly into remaining slice of scratch!
@@ -1861,7 +1968,7 @@ fn emit_message_content(enc: *Q4PromptEncoder, msg_obj: []const u8, trim_outer: 
             tokenizer_mod.skip_ws(c_raw, &ap);
             if (ap < c_raw.len and c_raw[ap] == ',') ap += 1;
         }
-        const text = if (trim_outer) trim_ascii_ws(w.slice()) else w.slice();
+        const text = if (trim_outer and !emitted_any_visual) trim_ascii_ws(w.slice()) else w.slice();
         if (text.len > 0) enc.dt(text);
     } else {
         const text = if (trim_outer) trim_ascii_ws(c_raw) else c_raw;

@@ -45,6 +45,8 @@ const shaders = [_]ShaderSpec{
     .{ .name = "spv_qwen4_dflash", .src = "shaders/qwen4_dflash.comp", .out = "qwen4_dflash.spv" },
     .{ .name = "spv_qwen4_dflash_lm_top16", .src = "shaders/qwen4_dflash_lm_top16.comp", .out = "qwen4_dflash_lm_top16.spv" },
     .{ .name = "spv_qwen4_spec_commit", .src = "shaders/qwen4_spec_commit.comp", .out = "qwen4_spec_commit.spv" },
+    .{ .name = "spv_qwen4_vision", .src = "shaders/qwen4_vision.comp", .out = "qwen4_vision.spv" },
+    .{ .name = "spv_qwen4_vision_gemm", .src = "shaders/qwen4_vision_gemm.comp", .out = "qwen4_vision_gemm.spv" },
 };
 
 pub fn build(b: *std.Build) void {

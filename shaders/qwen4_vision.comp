@@ -1,0 +1,285 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Qwen4-35B-A3B Vision Encoder (Qwen4MoeVisionModel) Wave64 Compute Kernels:
+//   mode 0: Bilinear 2D pos_embed (align_corners=true, 48x48 BF16 -> grid_h x grid_w) add into hidden[N, 1152] F32.
+//           Grid: (N, 1, 1), Local: 64.
+//   mode 1: Standard LayerNorm (eps=1e-6, weight+bias F32) hidden[N, 1152] F32 -> out_h[N, 1152] F16.
+//           Grid: (N, 1, 1), Local: 64 (zero LDS, 2 subgroupAdds!).
+//   mode 2: 2D Axial Vision RoPE (head_dim=72, spatial_dim=36, theta=10000) in-place on Q & K inside qkv[N, 3, 16, 72] F16.
+//           Grid: (16, N, 1), Local: 64.
+//   mode 3: Bidirectional Full FlashAttention (head_dim=72, 16 heads, scale=1/sqrt(72)) reading qkv[N, 3, 16, 72] F16
+//           -> writing attn_out[N, 16, 72] F16. 4 queries/Wave64, TK=16 LDS tiling, zero reduction barriers!
+//           Grid: (16, (N + 3) / 4, 1), Local: 64.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a0; // mode0: hidden[N,1152] F32 | mode1: hidden F32 | mode2: qkv F16 | mode3: qkv F16
+    uint64_t a1; // mode0: pos_embed BF16     | mode1: norm_w F32 | mode2: unused  | mode3: attn_out F16
+    uint64_t a2; // mode0: unused             | mode1: norm_b F32 | mode2: unused  | mode3: unused
+    uint64_t a3; // mode0: unused             | mode1: out_h F16  | mode2: unused  | mode3: unused
+    uint N;      // total patches = grid_h * grid_w
+    uint grid_h;
+    uint grid_w;
+    uint mode;
+} pc;
+
+const uint VIS_HIDDEN = 1152u;
+const uint VIS_HEADS = 16u;
+const uint VIS_HDIM = 72u;
+const uint VIS_GRID_SIDE = 48u;
+const uint VIS_QKV_STRIDE = 3u * VIS_HIDDEN; // 3456
+const float VIS_ROPE_THETA = 10000.0;
+const float VIS_ATTN_SCALE = 0.11785113019775793; // 1 / sqrt(72)
+
+// LDS for mode 3 FlashAttention: 16 K + 16 V tokens of head_dim=72 padded to 76 (no bank conflicts) = 4,864 B!
+shared float16_t s_K[16][76];
+shared float16_t s_V[16][76];
+
+// Map block-merged patch sequence index p -> spatial (r, c) in [0..grid_h) x [0..grid_w)
+// Patches are ordered as (bh, bw, mh, mw) with spatial_merge_size = 2!
+void patch_to_rc(uint p, out uint r, out uint c) {
+    uint block_w = pc.grid_w >> 1u;
+    uint blk = p >> 2u;
+    uint sub = p & 3u;
+    uint bh = blk / block_w;
+    uint bw = blk - bh * block_w;
+    r = (bh << 1u) + (sub >> 1u);
+    c = (bw << 1u) + (sub & 1u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // Bilinear 2D pos_embed (align_corners=true) add into hidden[N, 1152] F32.
+        uint p = gl_WorkGroupID.x;
+        if (p >= pc.N) return;
+
+        uint r, c;
+        patch_to_rc(p, r, c);
+
+        float hf = (pc.grid_h > 1u) ? (float(r) * float(VIS_GRID_SIDE - 1u) / float(pc.grid_h - 1u)) : 0.0;
+        float wf = (pc.grid_w > 1u) ? (float(c) * float(VIS_GRID_SIDE - 1u) / float(pc.grid_w - 1u)) : 0.0;
+        uint h0 = min(uint(floor(hf)), VIS_GRID_SIDE - 1u);
+        uint h1 = min(h0 + 1u, VIS_GRID_SIDE - 1u);
+        uint w0 = min(uint(floor(wf)), VIS_GRID_SIDE - 1u);
+        uint w1 = min(w0 + 1u, VIS_GRID_SIDE - 1u);
+        float dh = hf - float(h0);
+        float dw = wf - float(w0);
+
+        float wt00 = (1.0 - dh) * (1.0 - dw);
+        float wt01 = (1.0 - dh) * dw;
+        float wt10 = dh * (1.0 - dw);
+        float wt11 = dh * dw;
+
+        uint64_t row_bytes = uint64_t(VIS_HIDDEN) * 2ul;
+        U16Buf e00 = U16Buf(pc.a1 + uint64_t(h0 * VIS_GRID_SIDE + w0) * row_bytes);
+        U16Buf e01 = U16Buf(pc.a1 + uint64_t(h0 * VIS_GRID_SIDE + w1) * row_bytes);
+        U16Buf e10 = U16Buf(pc.a1 + uint64_t(h1 * VIS_GRID_SIDE + w0) * row_bytes);
+        U16Buf e11 = U16Buf(pc.a1 + uint64_t(h1 * VIS_GRID_SIDE + w1) * row_bytes);
+        F32Buf dst = F32Buf(pc.a0 + uint64_t(p) * uint64_t(VIS_HIDDEN) * 4ul);
+
+        for (uint d = tid; d < VIS_HIDDEN; d += 64u) {
+            float pe = wt00 * bf16_to_f32(e00.data[d])
+                     + wt01 * bf16_to_f32(e01.data[d])
+                     + wt10 * bf16_to_f32(e10.data[d])
+                     + wt11 * bf16_to_f32(e11.data[d]);
+            dst.data[d] += pe;
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // Standard LayerNorm (eps=1e-6) hidden[N, 1152] F32 -> out_h[N, 1152] F16.
+        uint p = gl_WorkGroupID.x;
+        if (p >= pc.N) return;
+        F32Buf src = F32Buf(pc.a0 + uint64_t(p) * uint64_t(VIS_HIDDEN) * 4ul);
+        F32Buf nw = F32Buf(pc.a1);
+        F32Buf nb = F32Buf(pc.a2);
+        F16Buf dst = F16Buf(pc.a3 + uint64_t(p) * uint64_t(VIS_HIDDEN) * 2ul);
+
+        float sum = 0.0;
+        for (uint d = tid; d < VIS_HIDDEN; d += 64u) {
+            sum += src.data[d];
+        }
+        float mean = subgroupAdd(sum) * (1.0 / float(VIS_HIDDEN));
+
+        float var_sum = 0.0;
+        for (uint d = tid; d < VIS_HIDDEN; d += 64u) {
+            float diff = src.data[d] - mean;
+            var_sum += diff * diff;
+        }
+        float inv_std = inversesqrt(subgroupAdd(var_sum) * (1.0 / float(VIS_HIDDEN)) + RMS_EPS);
+
+        for (uint d = tid; d < VIS_HIDDEN; d += 64u) {
+            float y = (src.data[d] - mean) * inv_std * nw.data[d] + nb.data[d];
+            dst.data[d] = float16_t(y);
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // 2D Axial Vision RoPE (head_dim=72, spatial_dim=36) in-place on Q & K inside qkv[N, 3, 16, 72] F16.
+        uint h = gl_WorkGroupID.x;
+        uint p = gl_WorkGroupID.y;
+        if (h >= VIS_HEADS || p >= pc.N || tid >= 36u) return;
+
+        uint r, c;
+        patch_to_rc(p, r, c);
+
+        // First 18 pairs rotate by H coord (r), next 18 pairs rotate by W coord (c)!
+        uint axis_j = (tid < 18u) ? tid : (tid - 18u);
+        float coord = (tid < 18u) ? float(r) : float(c);
+        float inv_freq = pow(VIS_ROPE_THETA, -float(2u * axis_j) / 36.0);
+        float ang = coord * inv_freq;
+        float cs = cos(ang);
+        float sn = sin(ang);
+
+        uint64_t tok_base = uint64_t(p) * uint64_t(VIS_QKV_STRIDE);
+        F16Buf qbuf = F16Buf(pc.a0 + (tok_base + uint64_t(h * VIS_HDIM)) * 2ul);
+        F16Buf kbuf = F16Buf(pc.a0 + (tok_base + uint64_t(VIS_HIDDEN + h * VIS_HDIM)) * 2ul);
+
+        float q0 = float(qbuf.data[tid]);
+        float q1 = float(qbuf.data[tid + 36u]);
+        qbuf.data[tid]       = float16_t(q0 * cs - q1 * sn);
+        qbuf.data[tid + 36u] = float16_t(q1 * cs + q0 * sn);
+
+        float k0 = float(kbuf.data[tid]);
+        float k1 = float(kbuf.data[tid + 36u]);
+        kbuf.data[tid]       = float16_t(k0 * cs - k1 * sn);
+        kbuf.data[tid + 36u] = float16_t(k1 * cs + k0 * sn);
+        return;
+    }
+
+    // mode == 3: Bidirectional Full FlashAttention (4 queries per Wave64, TK=16 LDS tiling, zero reduction barriers!)
+    uint h = gl_WorkGroupID.x;
+    uint qb = gl_WorkGroupID.y * 4u;
+    if (h >= VIS_HEADS || qb >= pc.N) return;
+
+    bool has_hi = (tid < 8u);
+    uint d_hi = 64u + tid;
+
+    // Load up to 4 query vectors into registers (lanes 0..63 hold d=tid; lanes 0..7 also hold d=64+tid!)
+    float q0_lo = 0.0, q0_hi = 0.0;
+    float q1_lo = 0.0, q1_hi = 0.0;
+    float q2_lo = 0.0, q2_hi = 0.0;
+    float q3_lo = 0.0, q3_hi = 0.0;
+
+    if (qb + 0u < pc.N) {
+        F16Buf qb0 = F16Buf(pc.a0 + (uint64_t(qb + 0u) * uint64_t(VIS_QKV_STRIDE) + uint64_t(h * VIS_HDIM)) * 2ul);
+        q0_lo = float(qb0.data[tid]);
+        if (has_hi) q0_hi = float(qb0.data[d_hi]);
+    }
+    if (qb + 1u < pc.N) {
+        F16Buf qb1 = F16Buf(pc.a0 + (uint64_t(qb + 1u) * uint64_t(VIS_QKV_STRIDE) + uint64_t(h * VIS_HDIM)) * 2ul);
+        q1_lo = float(qb1.data[tid]);
+        if (has_hi) q1_hi = float(qb1.data[d_hi]);
+    }
+    if (qb + 2u < pc.N) {
+        F16Buf qb2 = F16Buf(pc.a0 + (uint64_t(qb + 2u) * uint64_t(VIS_QKV_STRIDE) + uint64_t(h * VIS_HDIM)) * 2ul);
+        q2_lo = float(qb2.data[tid]);
+        if (has_hi) q2_hi = float(qb2.data[d_hi]);
+    }
+    if (qb + 3u < pc.N) {
+        F16Buf qb3 = F16Buf(pc.a0 + (uint64_t(qb + 3u) * uint64_t(VIS_QKV_STRIDE) + uint64_t(h * VIS_HDIM)) * 2ul);
+        q3_lo = float(qb3.data[tid]);
+        if (has_hi) q3_hi = float(qb3.data[d_hi]);
+    }
+
+    float m0 = -1e30, l0 = 0.0, o0_lo = 0.0, o0_hi = 0.0;
+    float m1 = -1e30, l1 = 0.0, o1_lo = 0.0, o1_hi = 0.0;
+    float m2 = -1e30, l2 = 0.0, o2_lo = 0.0, o2_hi = 0.0;
+    float m3 = -1e30, l3 = 0.0, o3_lo = 0.0, o3_hi = 0.0;
+
+    uint64_t k_off = uint64_t(VIS_HIDDEN + h * VIS_HDIM);
+    uint64_t v_off = uint64_t(2u * VIS_HIDDEN + h * VIS_HDIM);
+
+    for (uint k0 = 0u; k0 < pc.N; k0 += 16u) {
+        uint tile_n = min(16u, pc.N - k0);
+        // Cooperatively stage tile_n K and V vectors into LDS (64 lanes load d=tid and lanes 0..7 load d=64+tid!)
+        for (uint t = 0u; t < tile_n; ++t) {
+            uint64_t tbase = uint64_t(k0 + t) * uint64_t(VIS_QKV_STRIDE);
+            F16Buf kb = F16Buf(pc.a0 + (tbase + k_off) * 2ul);
+            F16Buf vb = F16Buf(pc.a0 + (tbase + v_off) * 2ul);
+            s_K[t][tid] = kb.data[tid];
+            s_V[t][tid] = vb.data[tid];
+            if (has_hi) {
+                s_K[t][d_hi] = kb.data[d_hi];
+                s_V[t][d_hi] = vb.data[d_hi];
+            }
+        }
+        subgroupMemoryBarrierShared();
+
+        for (uint t = 0u; t < tile_n; ++t) {
+            float k_lo = float(s_K[t][tid]);
+            float k_hi = has_hi ? float(s_K[t][d_hi]) : 0.0;
+            float v_lo = float(s_V[t][tid]);
+            float v_hi = has_hi ? float(s_V[t][d_hi]) : 0.0;
+
+            float s0 = subgroupAdd(fma(q0_lo, k_lo, q0_hi * k_hi)) * VIS_ATTN_SCALE;
+            float mn0 = max(m0, s0);
+            float a0 = exp(m0 - mn0);
+            float p0 = exp(s0 - mn0);
+            l0 = fma(l0, a0, p0);
+            o0_lo = fma(o0_lo, a0, p0 * v_lo);
+            o0_hi = fma(o0_hi, a0, p0 * v_hi);
+            m0 = mn0;
+
+            float s1 = subgroupAdd(fma(q1_lo, k_lo, q1_hi * k_hi)) * VIS_ATTN_SCALE;
+            float mn1 = max(m1, s1);
+            float a1 = exp(m1 - mn1);
+            float p1 = exp(s1 - mn1);
+            l1 = fma(l1, a1, p1);
+            o1_lo = fma(o1_lo, a1, p1 * v_lo);
+            o1_hi = fma(o1_hi, a1, p1 * v_hi);
+            m1 = mn1;
+
+            float s2 = subgroupAdd(fma(q2_lo, k_lo, q2_hi * k_hi)) * VIS_ATTN_SCALE;
+            float mn2 = max(m2, s2);
+            float a2 = exp(m2 - mn2);
+            float p2 = exp(s2 - mn2);
+            l2 = fma(l2, a2, p2);
+            o2_lo = fma(o2_lo, a2, p2 * v_lo);
+            o2_hi = fma(o2_hi, a2, p2 * v_hi);
+            m2 = mn2;
+
+            float s3 = subgroupAdd(fma(q3_lo, k_lo, q3_hi * k_hi)) * VIS_ATTN_SCALE;
+            float mn3 = max(m3, s3);
+            float a3 = exp(m3 - mn3);
+            float p3 = exp(s3 - mn3);
+            l3 = fma(l3, a3, p3);
+            o3_lo = fma(o3_lo, a3, p3 * v_lo);
+            o3_hi = fma(o3_hi, a3, p3 * v_hi);
+            m3 = mn3;
+        }
+        subgroupMemoryBarrierShared();
+    }
+
+    if (qb + 0u < pc.N) {
+        float inv0 = 1.0 / max(l0, 1e-12);
+        F16Buf ob0 = F16Buf(pc.a1 + (uint64_t(qb + 0u) * uint64_t(VIS_HIDDEN) + uint64_t(h * VIS_HDIM)) * 2ul);
+        ob0.data[tid] = float16_t(o0_lo * inv0);
+        if (has_hi) ob0.data[d_hi] = float16_t(o0_hi * inv0);
+    }
+    if (qb + 1u < pc.N) {
+        float inv1 = 1.0 / max(l1, 1e-12);
+        F16Buf ob1 = F16Buf(pc.a1 + (uint64_t(qb + 1u) * uint64_t(VIS_HIDDEN) + uint64_t(h * VIS_HDIM)) * 2ul);
+        ob1.data[tid] = float16_t(o1_lo * inv1);
+        if (has_hi) ob1.data[d_hi] = float16_t(o1_hi * inv1);
+    }
+    if (qb + 2u < pc.N) {
+        float inv2 = 1.0 / max(l2, 1e-12);
+        F16Buf ob2 = F16Buf(pc.a1 + (uint64_t(qb + 2u) * uint64_t(VIS_HIDDEN) + uint64_t(h * VIS_HDIM)) * 2ul);
+        ob2.data[tid] = float16_t(o2_lo * inv2);
+        if (has_hi) ob2.data[d_hi] = float16_t(o2_hi * inv2);
+    }
+    if (qb + 3u < pc.N) {
+        float inv3 = 1.0 / max(l3, 1e-12);
+        F16Buf ob3 = F16Buf(pc.a1 + (uint64_t(qb + 3u) * uint64_t(VIS_HIDDEN) + uint64_t(h * VIS_HDIM)) * 2ul);
+        ob3.data[tid] = float16_t(o3_lo * inv3);
+        if (has_hi) ob3.data[d_hi] = float16_t(o3_hi * inv3);
+    }
+}

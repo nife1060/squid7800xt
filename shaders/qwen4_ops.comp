@@ -35,12 +35,29 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
 
     if (pc.mode == 0u) {
-        // Embed + 4x repeat into hyper[B, 4, 2048] F32.
+        // Embed + 4x repeat into hyper[B, 4, 2048] F32 (with optional visual embedding splice!).
+        // a0 = embed_tokens BF16, a1 = ctrl.tokens[64] I32, a2 = hyper F32,
+        // a3 = &ctrl.vis_embed_base (U64, 0 when text-only), a4 = ctrl.vis_slot[64] I32.
         uint b = gl_WorkGroupID.x;
         if (b >= pc.B) return;
+        Vec4Buf dst = Vec4Buf(pc.a2 + uint64_t(b) * uint64_t(Q4_HC_DIM) * 4ul);
+
+        uint64_t vbase = (pc.a3 != 0ul) ? U64Buf(pc.a3).data[0] : 0ul;
+        int vslot = (vbase != 0ul) ? I32Buf(pc.a4).data[b] : -1;
+        if (vslot >= 0) {
+            Vec4Buf vsrc = Vec4Buf(vbase + uint64_t(vslot) * uint64_t(Q4_HIDDEN) * 4ul);
+            for (uint dv = tid; dv < Q4_HIDDEN_V4; dv += 64u) {
+                vec4 v = vsrc.data[dv];
+                dst.data[0u * Q4_HIDDEN_V4 + dv] = v;
+                dst.data[1u * Q4_HIDDEN_V4 + dv] = v;
+                dst.data[2u * Q4_HIDDEN_V4 + dv] = v;
+                dst.data[3u * Q4_HIDDEN_V4 + dv] = v;
+            }
+            return;
+        }
+
         int tok = I32Buf(pc.a1).data[b];
         Uvec2Buf emb = Uvec2Buf(pc.a0 + uint64_t(tok) * uint64_t(Q4_HIDDEN) * 2ul);
-        Vec4Buf dst = Vec4Buf(pc.a2 + uint64_t(b) * uint64_t(Q4_HC_DIM) * 4ul);
         for (uint dv = tid; dv < Q4_HIDDEN_V4; dv += 64u) {
             uvec2 raw = emb.data[dv];
             vec4 v = vec4(

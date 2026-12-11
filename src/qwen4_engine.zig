@@ -10,6 +10,7 @@ const kernels = @import("kernels.zig");
 const q4c = @import("qwen4_constants.zig");
 const q4df = @import("qwen4_dflash.zig");
 const q4t = @import("qwen4_tokenizer.zig");
+const q4v = @import("qwen4_vision.zig");
 const q4w = @import("qwen4_weights.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const tiger = @import("tiger.zig");
@@ -150,12 +151,39 @@ const Q4MoeB64PC = extern struct {
 const Qwen4ControlBlock = extern struct {
     pos: i32 = 0,
     n_accepted: i32 = 0,
+    rope_delta: i32 = 0,
+    mrope_active: u32 = 0,
     tokens: [64]i32 = @splat(0),
     out_tokens: [8]i32 = @splat(0),
     sample_inv_temp: f32 = 0.0,
     sample_seed: u32 = 42,
-    sample_pad0: u32 = 0,
-    sample_pad1: u32 = 0,
+    vis_embed_base: u64 = 0,
+    vis_slot: [64]i32 = @splat(-1),
+    mrope_thw: [64][4]i32 = @splat(.{ 0, 0, 0, 0 }),
+    mrope_blk_thw: [20][4]i32 = @splat(.{ 0, 0, 0, 0 }),
+};
+
+comptime {
+    if (@offsetOf(Qwen4ControlBlock, "pos") != 0) @compileError("ctrl.pos offset");
+    if (@offsetOf(Qwen4ControlBlock, "rope_delta") != 8) @compileError("ctrl.rope_delta offset");
+    if (@offsetOf(Qwen4ControlBlock, "mrope_active") != 12) @compileError("ctrl.mrope_active offset");
+    if (@offsetOf(Qwen4ControlBlock, "vis_embed_base") != 312) @compileError("ctrl.vis_embed_base offset");
+    if (@offsetOf(Qwen4ControlBlock, "vis_slot") != 320) @compileError("ctrl.vis_slot offset");
+    if (@offsetOf(Qwen4ControlBlock, "mrope_thw") != 576) @compileError("ctrl.mrope_thw offset");
+    if (@offsetOf(Qwen4ControlBlock, "mrope_blk_thw") != 1600) @compileError("ctrl.mrope_blk_thw offset");
+}
+
+pub const ImageSpan = struct {
+    grid_t: u32 = 1,
+    grid_h: u32 = 0,
+    grid_w: u32 = 0,
+    n_merged: u32 = 0,
+    content_hash: u64 = 0,
+    embeds_f32: []const f32 = &.{},
+};
+
+pub const MultimodalInput = struct {
+    images: []const ImageSpan = &.{},
 };
 
 const Qwen4Pipelines = struct {
@@ -299,6 +327,7 @@ const Q4PrefixCheckpoint = struct {
     pos: u32 = 0,
     prev2: i32 = q4c.pad_token_id,
     prev1: i32 = q4c.pad_token_id,
+    rope_delta: i32 = 0,
     state_ram: []u8 = &.{}, // host copy of state_buf (~63.1 MiB)
     df_kv_ram: []u8 = &.{}, // host copy of dflash.kv_buf (10.0 MiB when DFlash2 loaded)
 };
@@ -307,9 +336,12 @@ pub const Q4PrefixCache = struct {
     enabled: bool = true,
     session_tokens: []i32 = &.{},
     session_len: u32 = 0,
+    session_mm_hash: u64 = 0,
+    session_first_vis_pos: u32 = std.math.maxInt(u32),
     gpu_live_at_pos: u32 = 0,
     gpu_live_prev2: i32 = q4c.pad_token_id,
     gpu_live_prev1: i32 = q4c.pad_token_id,
+    gpu_live_rope_delta: i32 = 0,
     stage_buf: vk.GpuBuffer = .{}, // 16 MiB cached host staging for fast D2H & H2D
     checkpoints: [3]Q4PrefixCheckpoint = .{ .{}, .{}, .{} },
 };
@@ -318,6 +350,7 @@ pub const Qwen4Engine = struct {
     ctx: *const vk.Context = undefined,
     weights: *q4w.Qwen4ModelWeights = undefined,
     dflash: ?*q4df.DFlash2 = null,
+    vision: ?*q4v.Qwen4Vision = null,
     pipes: Qwen4Pipelines = .{},
     rt_arena: vram_arena.VRAMArena = .{},
     ctx_cap: u32 = 8192,
@@ -689,12 +722,16 @@ pub const Qwen4Engine = struct {
 
     pub fn invalidate_prefix_cache(self: *Qwen4Engine) void {
         self.prefix_cache.session_len = 0;
+        self.prefix_cache.session_mm_hash = 0;
+        self.prefix_cache.session_first_vis_pos = std.math.maxInt(u32);
         self.prefix_cache.gpu_live_at_pos = 0;
         self.prefix_cache.gpu_live_prev2 = q4c.pad_token_id;
         self.prefix_cache.gpu_live_prev1 = q4c.pad_token_id;
+        self.prefix_cache.gpu_live_rope_delta = 0;
         for (&self.prefix_cache.checkpoints) |*cp| {
             cp.valid = false;
             cp.pos = 0;
+            cp.rope_delta = 0;
         }
     }
 
@@ -738,7 +775,7 @@ pub const Qwen4Engine = struct {
         }
     }
 
-    fn save_prefix_checkpoint(self: *Qwen4Engine, slot: usize, pos: u32, prev2: i32, prev1: i32) void {
+    fn save_prefix_checkpoint(self: *Qwen4Engine, slot: usize, pos: u32, prev2: i32, prev1: i32, rope_delta: i32) void {
         tiger.assert(slot < self.prefix_cache.checkpoints.len);
         self.copy_gpu_to_host(self.state_buf, self.prefix_cache.checkpoints[slot].state_ram);
         if (self.dflash) |df| {
@@ -750,6 +787,7 @@ pub const Qwen4Engine = struct {
         self.prefix_cache.checkpoints[slot].pos = pos;
         self.prefix_cache.checkpoints[slot].prev2 = prev2;
         self.prefix_cache.checkpoints[slot].prev1 = prev1;
+        self.prefix_cache.checkpoints[slot].rope_delta = rope_delta;
     }
 
     fn restore_prefix_checkpoint(self: *Qwen4Engine, slot: usize) void {
@@ -773,6 +811,9 @@ pub const Qwen4Engine = struct {
     fn reset_state(self: *Qwen4Engine) void {
         self.ctx.submit_and_wait(self.cmd_reset);
         self.ctrl.pos = 0;
+        self.ctrl.rope_delta = 0;
+        self.ctrl.mrope_active = 0;
+        self.ctrl.vis_embed_base = 0;
         self.invalidate_prefix_cache();
     }
 
@@ -921,13 +962,16 @@ pub const Qwen4Engine = struct {
         const d_tokens_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "tokens");
         const d_out_tok_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "out_tokens");
         const d_sample_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "sample_inv_temp");
+        const d_vis_base_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "vis_embed_base");
+        const d_vis_slot_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "vis_slot");
 
-        // 0. Embed lookup + 4x stream repeat -> hyper [B, 4, 2048] F32
+        // 0. Embed lookup + 4x stream repeat -> hyper [B, 4, 2048] F32 (splices visual embeddings when vis_slot[b] >= 0!)
         self.pipes.dispatch(cmd, self.pipes.ops, Q4OpsPC{
             .a0 = self.weights.embed_tokens,
             .a1 = d_tokens_addr,
             .a2 = self.hyper,
-            .a3 = 0,
+            .a3 = d_vis_base_addr,
+            .a4 = d_vis_slot_addr,
             .B = B,
             .N = 0,
             .mode = 0,
@@ -1389,6 +1433,30 @@ pub const Qwen4Engine = struct {
         tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
     }
 
+    const PrefillMmPlan = struct {
+        active: bool = false,
+        vis_slot_map: []const i32 = &.{},
+        pos_thw: []const [3]i32 = &.{},
+    };
+
+    inline fn fill_batch_mrope(self: *Qwen4Engine, mm: PrefillMmPlan, pi: usize, B: usize, pos0: i32) void {
+        if (!mm.active) return;
+        for (0..B) |b| {
+            self.ctrl.vis_slot[b] = mm.vis_slot_map[pi + b];
+            const p3 = mm.pos_thw[pi + b];
+            self.ctrl.mrope_thw[b] = .{ p3[0], p3[1], p3[2], 0 };
+        }
+        const blk_first: usize = @as(usize, @intCast(pos0)) >> 2;
+        const blk_last: usize = @as(usize, @intCast(pos0 + @as(i32, @intCast(B)) - 1)) >> 2;
+        var blk: usize = blk_first;
+        while (blk <= blk_last) : (blk += 1) {
+            const rel = blk - blk_first;
+            const tok_idx = blk * 4;
+            const p3 = mm.pos_thw[tok_idx];
+            self.ctrl.mrope_blk_thw[rel] = .{ p3[0], p3[1], p3[2], 0 };
+        }
+    }
+
     fn prefill_range(
         self: *Qwen4Engine,
         prompt_ids: []const i32,
@@ -1398,6 +1466,7 @@ pub const Qwen4Engine = struct {
         prev1: *i32,
         pos: *i32,
         run_final_lm: bool,
+        mm: PrefillMmPlan,
     ) void {
         var pi: usize = start;
         if (self.cmd_b64 != null) {
@@ -1416,6 +1485,7 @@ pub const Qwen4Engine = struct {
                         prev1.* = tok;
                     }
                 }
+                self.fill_batch_mrope(mm, pi, 64, pos.*);
                 self.ctx.submit_and_wait(self.cmd_b64);
                 self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * 64 * q4c.top_k_experts], 64);
                 pos.* += 64;
@@ -1436,6 +1506,7 @@ pub const Qwen4Engine = struct {
                     prev1.* = tok;
                 }
             }
+            self.fill_batch_mrope(mm, pi, 8, pos.*);
             self.ctx.submit_and_wait(self.cmd_b8);
             self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * 8 * q4c.top_k_experts], 8);
             pos.* += 8;
@@ -1453,6 +1524,7 @@ pub const Qwen4Engine = struct {
                 prev2.* = prev1.*;
                 prev1.* = tok;
             }
+            self.fill_batch_mrope(mm, pi, 1, pos.*);
             self.ctx.submit_and_wait(self.cmd_b1);
             self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * q4c.top_k_experts], 1);
             pos.* += 1;
@@ -1468,13 +1540,27 @@ pub const Qwen4Engine = struct {
         cb: ?engine_mod.TokenCallbackFn,
         cb_ctx: ?*anyopaque,
     ) engine_mod.GenerateStats {
-        return self.generate_with_hint(prompt_ids, 0, max_new_tokens, mtp_k, out_ids, cb, cb_ctx);
+        return self.generate_multimodal(prompt_ids, 0, .{}, max_new_tokens, mtp_k, out_ids, cb, cb_ctx);
     }
 
     pub fn generate_with_hint(
         self: *Qwen4Engine,
         prompt_ids: []const i32,
         system_prefix_hint: usize,
+        max_new_tokens: u32,
+        mtp_k: u32,
+        out_ids: []i32,
+        cb: ?engine_mod.TokenCallbackFn,
+        cb_ctx: ?*anyopaque,
+    ) engine_mod.GenerateStats {
+        return self.generate_multimodal(prompt_ids, system_prefix_hint, .{}, max_new_tokens, mtp_k, out_ids, cb, cb_ctx);
+    }
+
+    pub fn generate_multimodal(
+        self: *Qwen4Engine,
+        prompt_ids: []const i32,
+        system_prefix_hint: usize,
+        mm_in: MultimodalInput,
         max_new_tokens: u32,
         mtp_k: u32,
         out_ids: []i32,
@@ -1488,6 +1574,86 @@ pub const Qwen4Engine = struct {
         self.ctrl.sample_inv_temp = if (self.sample_params.temperature > 1e-6) (1.0 / self.sample_params.temperature) else 0.0;
         self.ctrl.sample_seed = self.sample_params.seed;
 
+        // ---- Multimodal M-RoPE & Visual Embedding Plan (zero cost when mm_in.images.len == 0!) ----
+        const has_mm: bool = (mm_in.images.len > 0);
+        var mm_hash: u64 = 0;
+        var first_vis_pos: u32 = std.math.maxInt(u32);
+        var final_rope_delta: i32 = 0;
+        var vis_slot_map: []i32 = &.{};
+        var pos_thw: [][3]i32 = &.{};
+        var vis_emb_buf: vk.GpuBuffer = .{};
+        defer {
+            if (vis_slot_map.len > 0) tiger.free_host_slice(i32, vis_slot_map);
+            if (pos_thw.len > 0) tiger.free_host_slice([3]i32, pos_thw);
+            if (vis_emb_buf.buffer != vk.VK_NULL_HANDLE) self.ctx.destroy_buffer(&vis_emb_buf);
+            self.ctrl.vis_embed_base = 0;
+            self.ctrl.mrope_active = 0;
+        }
+
+        if (has_mm) {
+            var total_img_toks: usize = 0;
+            mm_hash = 0xcbf29ce484222325;
+            for (mm_in.images) |im| {
+                total_img_toks += im.n_merged;
+                mm_hash = (mm_hash ^ im.content_hash) *% 0x100000001b3;
+                mm_hash = (mm_hash ^ (@as(u64, im.grid_h) << 16 | im.grid_w)) *% 0x100000001b3;
+            }
+            if (mm_hash == 0) mm_hash = 1;
+
+            // Upload all visual embeddings [total_img_toks, 2048] F32 into one temporary pinned host buffer
+            const emb_bytes: u64 = @as(u64, total_img_toks) * q4c.hidden_dim * 4;
+            vis_emb_buf = self.ctx.create_host_buffer(emb_bytes, false, true);
+            var dst_f32: [*]f32 = @ptrCast(@alignCast(vis_emb_buf.mapped.?));
+            var off_f: usize = 0;
+            for (mm_in.images) |im| {
+                const cnt = @as(usize, im.n_merged) * q4c.hidden_dim;
+                tiger.assert(im.embeds_f32.len == cnt);
+                @memcpy(dst_f32[off_f .. off_f + cnt], im.embeds_f32);
+                off_f += cnt;
+            }
+
+            // Compute exact Qwen4MoeModel.get_rope_index M-RoPE (t, h, w) triples & vis_slot_map!
+            vis_slot_map = tiger.alloc_host_zeroed(i32, prompt_ids.len);
+            pos_thw = tiger.alloc_host_zeroed([3]i32, prompt_ids.len);
+            @memset(vis_slot_map, -1);
+
+            var cur_pos: i32 = 0;
+            var img_idx: usize = 0;
+            var next_vis_slot: i32 = 0;
+            var idx: usize = 0;
+            while (idx < prompt_ids.len) {
+                const tok = prompt_ids[idx];
+                if (tok == q4c.vision_start_token_id or tok == q4c.image_pad_token_id) {
+                    if (first_vis_pos == std.math.maxInt(u32)) first_vis_pos = @intCast(idx);
+                }
+                if (tok == q4c.image_pad_token_id and img_idx < mm_in.images.len) {
+                    const im = mm_in.images[img_idx];
+                    const llm_h: i32 = @intCast(im.grid_h / q4c.vis_spatial_merge_size);
+                    const llm_w: i32 = @intCast(im.grid_w / q4c.vis_spatial_merge_size);
+                    var h: i32 = 0;
+                    while (h < llm_h) : (h += 1) {
+                        var w: i32 = 0;
+                        while (w < llm_w) : (w += 1) {
+                            tiger.assert(idx < prompt_ids.len and prompt_ids[idx] == q4c.image_pad_token_id);
+                            pos_thw[idx] = .{ cur_pos, cur_pos + h, cur_pos + w };
+                            vis_slot_map[idx] = next_vis_slot;
+                            next_vis_slot += 1;
+                            idx += 1;
+                        }
+                    }
+                    cur_pos += @max(llm_h, llm_w);
+                    img_idx += 1;
+                } else {
+                    pos_thw[idx] = .{ cur_pos, cur_pos, cur_pos };
+                    vis_slot_map[idx] = -1;
+                    cur_pos += 1;
+                    idx += 1;
+                }
+            }
+            tiger.assert(img_idx == mm_in.images.len);
+            final_rope_delta = cur_pos - @as(i32, @intCast(prompt_ids.len));
+        }
+
         // ---- 3-Slot Host-RAM + Live-GPU Prefix Cache Lookup ----
         const t_pf0 = tiger.clock_monotonic_ns();
         var start_pos: usize = 0;
@@ -1495,7 +1661,11 @@ pub const Qwen4Engine = struct {
         var prev1: i32 = q4c.pad_token_id;
 
         if (self.prefix_cache.enabled and self.prefix_cache.session_len > 0 and prompt_ids.len > 1) {
-            const max_cmp = @min(@as(usize, self.prefix_cache.session_len), prompt_ids.len - 1);
+            var max_cmp = @min(@as(usize, self.prefix_cache.session_len), prompt_ids.len - 1);
+            // If multimodal content changed, never match across any vision tokens (Slot 0 sys/tools still hits!)
+            if (self.prefix_cache.session_mm_hash != mm_hash) {
+                max_cmp = @min(max_cmp, @min(@as(usize, self.prefix_cache.session_first_vis_pos), @as(usize, first_vis_pos)));
+            }
             var common: usize = 0;
             while (common < max_cmp and self.prefix_cache.session_tokens[common] == prompt_ids[common]) : (common += 1) {}
 
@@ -1517,6 +1687,7 @@ pub const Qwen4Engine = struct {
                 if (cp.valid and cp.pos > common) {
                     cp.valid = false;
                     cp.pos = 0;
+                    cp.rope_delta = 0;
                 }
             }
 
@@ -1540,6 +1711,16 @@ pub const Qwen4Engine = struct {
         }
         stats.cached_tokens = @intCast(start_pos);
 
+        // Configure prefill M-RoPE / visual embedding injection state
+        const mm_plan: PrefillMmPlan = if (has_mm) .{
+            .active = true,
+            .vis_slot_map = vis_slot_map,
+            .pos_thw = pos_thw,
+        } else .{};
+        self.ctrl.vis_embed_base = if (has_mm) vis_emb_buf.address else 0;
+        self.ctrl.mrope_active = if (has_mm) 1 else 0;
+        self.ctrl.rope_delta = 0;
+
         // ---- Prefill uncached suffix [start_pos .. prompt_ids.len) with Checkpoint Saves ----
         var pos: i32 = @intCast(start_pos);
         var cur_pos: usize = start_pos;
@@ -1547,32 +1728,42 @@ pub const Qwen4Engine = struct {
         // Slot 0: System + tools prefix boundary
         const sys_end: usize = if (system_prefix_hint >= 64 and system_prefix_hint < prompt_ids.len) system_prefix_hint else 0;
         if (self.prefix_cache.enabled and sys_end > cur_pos) {
-            self.prefill_range(prompt_ids, cur_pos, sys_end, &prev2, &prev1, &pos, false);
-            self.save_prefix_checkpoint(0, @intCast(sys_end), prev2, prev1);
+            self.prefill_range(prompt_ids, cur_pos, sys_end, &prev2, &prev1, &pos, false, mm_plan);
+            const sys_delta: i32 = if (has_mm) (pos_thw[sys_end - 1][0] + 1 - @as(i32, @intCast(sys_end))) else 0;
+            self.save_prefix_checkpoint(0, @intCast(sys_end), prev2, prev1, sys_delta);
             cur_pos = sys_end;
         }
 
         // Slot 1: Deepest 2048-token boundary before prompt end
         const p2k: usize = ((prompt_ids.len - 1) / 2048) * 2048;
         if (self.prefix_cache.enabled and p2k >= 2048 and p2k > cur_pos) {
-            self.prefill_range(prompt_ids, cur_pos, p2k, &prev2, &prev1, &pos, false);
-            self.save_prefix_checkpoint(1, @intCast(p2k), prev2, prev1);
+            self.prefill_range(prompt_ids, cur_pos, p2k, &prev2, &prev1, &pos, false, mm_plan);
+            const p2k_delta: i32 = if (has_mm) (pos_thw[p2k - 1][0] + 1 - @as(i32, @intCast(p2k))) else 0;
+            self.save_prefix_checkpoint(1, @intCast(p2k), prev2, prev1, p2k_delta);
             cur_pos = p2k;
         }
 
         // Final uncached suffix ending with cmd_b1 (run_lm_head = true)
-        self.prefill_range(prompt_ids, cur_pos, prompt_ids.len, &prev2, &prev1, &pos, true);
+        self.prefill_range(prompt_ids, cur_pos, prompt_ids.len, &prev2, &prev1, &pos, true, mm_plan);
+
+        // Switch cleanly to fast 1D decode mode with exact `final_rope_delta` (0 for text-only)!
+        self.ctrl.vis_embed_base = 0;
+        self.ctrl.mrope_active = 0;
+        self.ctrl.rope_delta = final_rope_delta;
 
         // Record full prompt into session_tokens and save Slot 2 (prefill end) before decode mutates state!
         if (self.prefix_cache.enabled) {
             const copy_len = @min(prompt_ids.len, self.prefix_cache.session_tokens.len);
             @memcpy(self.prefix_cache.session_tokens[start_pos..copy_len], prompt_ids[start_pos..copy_len]);
             self.prefix_cache.session_len = @intCast(copy_len);
+            self.prefix_cache.session_mm_hash = mm_hash;
+            self.prefix_cache.session_first_vis_pos = first_vis_pos;
             self.prefix_cache.gpu_live_at_pos = @intCast(pos);
             self.prefix_cache.gpu_live_prev2 = prev2;
             self.prefix_cache.gpu_live_prev1 = prev1;
+            self.prefix_cache.gpu_live_rope_delta = final_rope_delta;
             if (prompt_ids.len >= 32) {
-                self.save_prefix_checkpoint(2, @intCast(pos), prev2, prev1);
+                self.save_prefix_checkpoint(2, @intCast(pos), prev2, prev1, final_rope_delta);
             }
         }
 

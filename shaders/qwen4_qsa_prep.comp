@@ -47,9 +47,15 @@ shared float s_sg[4];
 shared float s_vec[256];
 shared float s_tail[4][128]; // Used in mode==2 (verify) so tail_buf is never mutated!
 
-void apply_partial_rope_64(uint tid, float pos_f) {
+const uint64_t CTRL_OFF_MROPE_THW = 576ul;
+const uint64_t CTRL_OFF_MROPE_BLK = 1600ul;
+
+void apply_partial_mrope_64(uint tid, vec3 pos_thw) {
     // s_vec[0..63] holds the rotary prefix; NeoX rotate_half pairs (j, j+32).
+    // Interleaved M-RoPE mrope_section = [11, 11, 10] -> tid % 3 == 0: T, 1: H, 2: W (exact for all tid < 32!).
     if (tid < 32u) {
+        uint rem = tid % 3u;
+        float pos_f = (rem == 0u) ? pos_thw.x : ((rem == 1u) ? pos_thw.y : pos_thw.z);
         float inv_freq = pow(Q4_ROPE_THETA, -float(2u * tid) / float(QSA_ROPE_DIM));
         float ang = pos_f * inv_freq;
         float c = cos(ang);
@@ -59,6 +65,15 @@ void apply_partial_rope_64(uint tid, float pos_f) {
         s_vec[tid]       = x0 * c - x1 * s;
         s_vec[tid + 32u] = x1 * c + x0 * s;
     }
+}
+
+vec3 load_tok_mrope(uint64_t ctrl_addr, int pos0, int rdelta, uint mactive, uint b) {
+    if (mactive != 0u) {
+        I32Buf mt = I32Buf(ctrl_addr + CTRL_OFF_MROPE_THW);
+        return vec3(float(mt.data[b * 4u + 0u]), float(mt.data[b * 4u + 1u]), float(mt.data[b * 4u + 2u]));
+    }
+    float pf = float(pos0 + int(b) + rdelta);
+    return vec3(pf, pf, pf);
 }
 
 void main() {
@@ -71,8 +86,10 @@ void main() {
         if (b >= pc.B) return;
 
         int pos0 = I32Buf(pc.a9).data[0];
+        int rdelta = I32Buf(pc.a9).data[2];
+        uint mactive = uint(I32Buf(pc.a9).data[3]);
         uint pos = uint(pos0) + b;
-        float pos_f = float(pos);
+        vec3 pos_thw = load_tok_mrope(pc.a9, pos0, rdelta, mactive, b);
 
         if (h < QSA_HEADS) {
             // Interleaved [q(256), gate(256)] per head in q_proj!
@@ -91,7 +108,7 @@ void main() {
             s_vec[tid] = qv * inv * nw;
             barrier();
 
-            apply_partial_rope_64(tid, pos_f);
+            apply_partial_mrope_64(tid, pos_thw);
             barrier();
             F32Buf(pc.a5).data[(b * QSA_HEADS + h) * QSA_HDIM + tid] = s_vec[tid];
         } else {
@@ -110,7 +127,7 @@ void main() {
             s_vec[tid] = kv * inv * nw;
             barrier();
 
-            apply_partial_rope_64(tid, pos_f);
+            apply_partial_mrope_64(tid, pos_thw);
             barrier();
 
             // Head-major KV cache: BF16 (512 B/slot) or asymmetric Q4_1 (160 B/slot: 128 B nibbles + 8x FP16 (lo,sc)).
@@ -166,6 +183,8 @@ void main() {
     F32Buf iq_out = F32Buf(pc.a3);
     F32Buf tail_buf = F32Buf(pc.a4);
     int pos0 = I32Buf(pc.a6).data[0];
+    int rdelta = I32Buf(pc.a6).data[2];
+    uint mactive = uint(I32Buf(pc.a6).data[3]);
 
     float qnw = (tid < IDX_HDIM) ? (1.0 + qn_buf.data[tid]) : 0.0;
     float knw = (tid < IDX_HDIM) ? (1.0 + kn_buf.data[tid]) : 0.0;
@@ -179,7 +198,7 @@ void main() {
 
     for (uint b = 0u; b < pc.B; ++b) {
         uint pos = uint(pos0) + b;
-        float pos_f = float(pos);
+        vec3 pos_thw = load_tok_mrope(pc.a6, pos0, rdelta, mactive, b);
         uint base = b * ((IDX_Q_HEADS + 1u) * IDX_HDIM);
 
         // 4 Indexer Q heads
@@ -193,7 +212,7 @@ void main() {
                 s_vec[tid] = v * inv * qnw;
             }
             barrier();
-            apply_partial_rope_64(tid, pos_f);
+            apply_partial_mrope_64(tid, pos_thw);
             barrier();
             if (tid < IDX_HDIM) {
                 iq_out.data[(b * IDX_Q_HEADS + qh) * IDX_HDIM + tid] = s_vec[tid];
@@ -201,7 +220,7 @@ void main() {
             barrier();
         }
 
-        // Indexer K -> append to 4-token tail; on pos % 4 == 3, mean-pool + norm + RoPE(blk*4)!
+        // Indexer K -> append to 4-token tail; on pos % 4 == 3, mean-pool + norm + M-RoPE(blk*4)!
         uint sub = pos & 3u;
         if (tid < IDX_HDIM) {
             float raw_k = iqk.data[base + IDX_Q_HEADS * IDX_HDIM + tid];
@@ -237,7 +256,16 @@ void main() {
             }
             barrier();
             uint blk = pos >> 2u;
-            apply_partial_rope_64(tid, float(blk * 4u));
+            vec3 blk_thw;
+            if (mactive != 0u) {
+                uint blk_rel = blk - (uint(pos0) >> 2u);
+                I32Buf mb = I32Buf(pc.a6 + CTRL_OFF_MROPE_BLK);
+                blk_thw = vec3(float(mb.data[blk_rel * 4u + 0u]), float(mb.data[blk_rel * 4u + 1u]), float(mb.data[blk_rel * 4u + 2u]));
+            } else {
+                float bf = float(int(blk * 4u) + rdelta);
+                blk_thw = vec3(bf, bf, bf);
+            }
+            apply_partial_mrope_64(tid, blk_thw);
             barrier();
             if (tid < IDX_HDIM) {
                 F16Buf(pc.a5 + uint64_t(blk) * uint64_t(IDX_HDIM) * 2ul).data[tid] = float16_t(s_vec[tid]);
