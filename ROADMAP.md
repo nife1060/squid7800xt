@@ -15,10 +15,12 @@ B=1 byte roofline ≈ `5.3 ms` (experts `566 MB` + dense `~1.1 GB` + FP8 head `0
 
 ## Order of work
 
-### Track 6 — Large-chunk expert-grouped WMMA prefill (A, lossless) — **next**
-- Problem: `qwen4_moe_prefill_b64.comp` is scalar f16 FMA; at B=64 each routed expert sees ~2 tokens, so every chunk re-reads ~87% of the 17 GiB bank for almost no math.
-- Plan: prefill chunks of 512–2048 tokens; route all tokens, build per-expert token lists (count → prefix-sum → scatter), run `VK_KHR_cooperative_matrix` grouped GEMM per expert (gate+up SwiGLU, then down with weighted scatter-add). Stream cold experts from DDR5 once per chunk per layer. Dense projections/GDN/QSA move to the same larger chunk where scratch allows.
-- Target: `≥ 2,000 tok/s` cold prefill (from `405`), bit-close logits vs B=64 path (`dflashcheck`/`score` parity), no decode regression.
+### Track 6 — Large-chunk expert-grouped WMMA prefill (A) — **phase 1 done (Exp 21)**
+- Finding: real cold prefill (2,775-token prompt) ran at `385 tok/s` with a ~72% expert hit rate; each 64-token chunk touched ~87% of experts and pulled ~4.4 GB of cold experts zero-copy over PCIe (~80% of prefill time).
+- Done: layer-major super-chunks (`16×64` + `4×64` tail). Attention/GDN + routing run per 64-token view in order (exact B=64 numerics); one routed-expert pass per layer covers all tokens. New `qwen4_moe_wmma.comp` expert-grouped WMMA GEMM (gate+up + fused SwiGLU, chunked down + deterministic reduce), used for B=64 too so both paths stay bit-identical (`squid7800xt sccheck`).
+- Result: `385 → 678 tok/s` cold, `418 → 803 tok/s` warm on 2,775 tokens; `~1,007 tok/s` inside a 1,024-token super-chunk; B=64 `405 → 481 tok/s`; decode unchanged (`12.5 ms` B=1, `38 ms` B=8 verify).
+- Next (phase 2): attention/GDN views are now 55% of super-chunk time (`~550 ms` / 1,024 tok) → run the per-token projections (`hc_read`, `gdn_proj`, `qsa_proj`, `out_proj`, router) at B=N with weight tiles reused across M-tiles; keep only conv/state/attention sequential. Tune WMMA MoE (`~190 ms` up, `~94 ms` down per 1,024 tok). Target `≥ 2,000 tok/s`.
+- Open: WMMA accumulates in F32 where the scalar kernel used F16 partial sums (single-layer rel_l2 ~4e-4); confirm with Track 7 KLD.
 
 ### Track 7 — Qwen4 KLD quality harness (C, prerequisite)
 - `score.zig` only reports PPL/top-1 for Qwen4. Add KLD vs a BF16 reference (top-k logits stored once), paired bootstrap CIs, per-category breakdown (chat / code / reasoning / tools / long). Optionally align with basalt's public `jesdga/basalt-kld-bases` for a cross-engine number (basalt NVFP4 pack: `0.0721`).

@@ -33,6 +33,7 @@ const spv_qwen4_route_topk align(4) = @embedFile("spv_qwen4_route_topk");
 const spv_qwen4_qsa_prep align(4) = @embedFile("spv_qwen4_qsa_prep");
 const spv_qwen4_qsa_attn align(4) = @embedFile("spv_qwen4_qsa_attn");
 const spv_qwen4_moe_prefill_b64 align(4) = @embedFile("spv_qwen4_moe_prefill_b64");
+const spv_qwen4_moe_wmma align(4) = @embedFile("spv_qwen4_moe_wmma");
 const spv_qwen4_spec_commit align(4) = @embedFile("spv_qwen4_spec_commit");
 
 const Q4OpsPC = extern struct {
@@ -145,6 +146,19 @@ const Q4MoeB64PC = extern struct {
     a4: u64,
     a5: u64,
     mode: u32,
+    n_tok: u32 = 0, // 0 => 64-token chunk; else super-chunk token count (multiple of 64)
+};
+
+const Q4MoeWmmaPC = extern struct {
+    w_tab: u64,
+    s_tab: u64,
+    exp_sc: u64,
+    x_addr: u64,
+    table: u64,
+    out_addr: u64,
+    mode: u32,
+    n_tok: u32,
+    chunk0: u32 = 0,
     pad: u32 = 0,
 };
 
@@ -203,6 +217,7 @@ const Qwen4Pipelines = struct {
     qsa_prep: kernels.PipePair = .{},
     qsa_attn: kernels.PipePair = .{},
     moe_b64: kernels.PipePair = .{},
+    moe_wmma: kernels.PipePair = .{},
     spec_commit: kernels.PipePair = .{},
 
     fn init(ctx: *const vk.Context) Qwen4Pipelines {
@@ -234,6 +249,7 @@ const Qwen4Pipelines = struct {
             .qsa_prep = kernels.PipePair.create(ctx, @sizeOf(Q4QsaPrepPC), spv_qwen4_qsa_prep, 64),
             .qsa_attn = kernels.PipePair.create(ctx, @sizeOf(Q4QsaAttnPC), spv_qwen4_qsa_attn, 64),
             .moe_b64 = kernels.PipePair.create(ctx, @sizeOf(Q4MoeB64PC), spv_qwen4_moe_prefill_b64, 64),
+            .moe_wmma = if (ctx.has_coop_matrix) kernels.PipePair.create(ctx, @sizeOf(Q4MoeWmmaPC), spv_qwen4_moe_wmma, 32) else .{},
             .spec_commit = kernels.PipePair.create(ctx, @sizeOf(Q4SpecCommitPC), spv_qwen4_spec_commit, 64),
         };
     }
@@ -253,6 +269,7 @@ const Qwen4Pipelines = struct {
         self.qsa_prep.destroy(self.ctx);
         self.qsa_attn.destroy(self.ctx);
         self.moe_b64.destroy(self.ctx);
+        self.moe_wmma.destroy(self.ctx);
         self.spec_commit.destroy(self.ctx);
     }
 
@@ -442,8 +459,57 @@ pub const Qwen4Engine = struct {
     cmd_spec_commit: vk.VkCommandBuffer = null,
     cmd_b64: vk.VkCommandBuffer = null,
     cmd_reset: vk.VkCommandBuffer = null,
+
+    // Track 6: layer-major super-chunk prefill (sc_S x 64 tokens per submit). Every routed expert -- including
+    // cold DDR5 experts read zero-copy over PCIe -- is read once per layer per super-chunk instead of once per
+    // 64-token chunk. Per-token scratch buffers hold sc_S views of 64 rows; view 0 is the regular B<=64 scratch.
+    sc_S: u32 = 0,
+    use_sc: bool = true,
+    cmd_sc: vk.VkCommandBuffer = null,
+    cmd_sc_small: vk.VkCommandBuffer = null, // sc_small_S x 64-token super-chunk for prompt tails
+    expert_table_sc: u64 = 0,
+    // Expert-grouped WMMA MoE for 64-token chunks and super-chunks (else scalar qwen4_moe_prefill_b64 modes 1/2).
+    moe_wmma: bool = false,
+    dbg_wmma_mask: u32 = 3, // bit0: WMMA gate+up, bit1: WMMA down (debug A/B)
+    moe_dslot: u64 = 0, // [SC*64*8, 512] F32 per-(token,slot) down_proj chunk outputs
     score_logits_buf: vk.GpuBuffer = .{},
     spec_threshold: f32 = 0.35,
+
+    pub const sc_sub_chunks: u32 = 16; // 16 x 64 = 1024-token super-chunks
+    pub const sc_small_S: u32 = 4; // 256-token super-chunks for the remainder
+
+    fn sc_view_bytes_per_token(with_dflash: bool) u64 {
+        const h: u64 = q4c.hidden_dim;
+        var b: u64 = @as(u64, q4c.hc_dim) * 4 + h * 2 + h * 4 + q4c.hc_count * 4 + q4c.top_k_experts * 4 +
+            @as(u64, q4c.top_k_experts) * q4c.moe_intermediate_dim * 2 + (2 * @as(u64, q4c.shared_intermediate_dim) + 1) * 4 +
+            @as(u64, q4c.shared_intermediate_dim) * 2 + h * 4;
+        if (with_dflash) b += 5 * h * 2;
+        return b;
+    }
+
+    fn sc_table_bytes() u64 {
+        return (@as(u64, q4c.expert_count) * (1 + 3 * 64 * @as(u64, sc_sub_chunks))) * 4;
+    }
+
+    /// Shallow engine copy whose per-token scratch / control / PLE addresses point at super-chunk view `s`.
+    /// Shared temporaries (projection outputs, attention scratch) stay aliased: views run strictly in order.
+    fn sc_view(self: *const Qwen4Engine, s: u32) Qwen4Engine {
+        var v = self.*;
+        const r: u64 = @as(u64, s) * 64;
+        v.hyper += r * q4c.hc_dim * 4;
+        v.sub_in_h += r * q4c.hidden_dim * 2;
+        v.sub_out += r * q4c.hidden_dim * 4;
+        v.hc_inj += r * q4c.hc_count * 4;
+        v.router_w += r * q4c.top_k_experts * 4;
+        v.moe_act_h += r * q4c.top_k_experts * q4c.moe_intermediate_dim * 2;
+        v.shared_gu += @as(u64, s) * (64 * 2 * q4c.shared_intermediate_dim + 64) * 4;
+        v.shared_act_h += r * q4c.shared_intermediate_dim * 2;
+        v.shared_down += r * q4c.hidden_dim * 4;
+        if (v.aux_h != 0) v.aux_h += r * 5 * q4c.hidden_dim * 2;
+        v.ple_in_h_buf.address += r * q4c.ple_embed_dim * 2;
+        v.ctrl_buf.address += @as(u64, s) * @sizeOf(Qwen4ControlBlock);
+        return v;
+    }
 
     pub fn estimate_runtime_vram_bytes(ctx_tokens: u32, kv_fmt: constants.KVFormat, with_dflash: bool) u64 {
         const cap: u64 = tiger.align_up_u64(@max(ctx_tokens, 256), 256);
@@ -453,7 +519,9 @@ pub const Qwen4Engine = struct {
         const idx_bytes = @as(u64, q4c.qsa_layer_count) * ((cap / 4) * q4c.idx_head_dim * 2);
         const scores_bytes = 64 * (cap / 4) * 4;
         const spec_bytes: u64 = if (with_dflash) (24 * 1024 * 1024 + q4df.DFlash2.estimate_vram_bytes()) else 0;
-        return 112 * 1024 * 1024 + kv_bytes + idx_bytes + scores_bytes + spec_bytes;
+        const sc_bytes: u64 = @as(u64, sc_sub_chunks - 1) * 64 * sc_view_bytes_per_token(with_dflash) + sc_table_bytes() +
+            @as(u64, sc_sub_chunks) * 64 * q4c.top_k_experts * 512 * 4;
+        return 112 * 1024 * 1024 + kv_bytes + idx_bytes + scores_bytes + spec_bytes + sc_bytes;
     }
 
     pub fn init(self: *Qwen4Engine, ctx: *const vk.Context, weights: *q4w.Qwen4ModelWeights, dflash: ?*q4df.DFlash2, ctx_tokens: u32, kv_fmt: constants.KVFormat) void {
@@ -469,14 +537,19 @@ pub const Qwen4Engine = struct {
         self.rt_arena.slab_size_max = 64 * 1024 * 1024;
 
         // Coherent host-visible buffers
-        self.ctrl_buf = ctx.create_host_buffer(@sizeOf(Qwen4ControlBlock), true, true);
+        self.sc_S = if (ctx.has_coop_matrix) sc_sub_chunks else 1;
+        const SC: u64 = self.sc_S;
+        self.ctrl_buf = ctx.create_host_buffer(SC * @sizeOf(Qwen4ControlBlock), true, true);
         self.ctrl = @ptrCast(@alignCast(self.ctrl_buf.mapped.?));
-        self.ctrl.* = .{};
+        {
+            const blocks: [*]Qwen4ControlBlock = @ptrCast(self.ctrl);
+            for (0..@intCast(SC)) |si| blocks[si] = .{};
+        }
 
-        self.ple_in_h_buf = ctx.create_host_buffer(64 * q4c.ple_embed_dim * 2, false, true);
+        self.ple_in_h_buf = ctx.create_host_buffer(SC * 64 * q4c.ple_embed_dim * 2, false, true);
         self.ple_in_h = @ptrCast(@alignCast(self.ple_in_h_buf.mapped.?));
 
-        self.routed_log_buf = ctx.create_host_buffer(@as(u64, q4c.layer_count) * 64 * q4c.top_k_experts * 4, true, true);
+        self.routed_log_buf = ctx.create_host_buffer(@as(u64, q4c.layer_count) * SC * 64 * q4c.top_k_experts * 4, true, true);
         self.routed_log = @ptrCast(@alignCast(self.routed_log_buf.mapped.?));
 
         // Contiguous zero-able state buffer in VRAM (GDN S + GDN conv + PLE conv + QSA tails).
@@ -515,15 +588,15 @@ pub const Qwen4Engine = struct {
 
         // Scratch buffers (B_max = 64 for WMMA prefill!)
         const B: u64 = 64;
-        self.hyper = self.rt_arena.alloc_addr(B * q4c.hc_dim * 4);
+        self.hyper = self.rt_arena.alloc_addr(SC * B * q4c.hc_dim * 4);
         self.h_norm_h = self.rt_arena.alloc_addr(B * q4c.hc_dim * 2);
         self.h_norm_f = self.rt_arena.alloc_addr(B * q4c.hc_dim * 4);
         self.hc_mid = self.rt_arena.alloc_addr(B * q4c.hc_lowrank * 4);
         self.hc_mid_h = self.rt_arena.alloc_addr(B * q4c.hc_lowrank * 2);
         self.hc_up = self.rt_arena.alloc_addr(B * q4c.hc_dim * 4);
-        self.hc_inj = self.rt_arena.alloc_addr(B * q4c.hc_count * 4);
-        self.sub_in_h = self.rt_arena.alloc_addr(B * q4c.hidden_dim * 2);
-        self.sub_out = self.rt_arena.alloc_addr(B * q4c.hidden_dim * 4);
+        self.hc_inj = self.rt_arena.alloc_addr(SC * B * q4c.hc_count * 4);
+        self.sub_in_h = self.rt_arena.alloc_addr(SC * B * q4c.hidden_dim * 2);
+        self.sub_out = self.rt_arena.alloc_addr(SC * B * q4c.hidden_dim * 4);
 
         self.ple_k = self.rt_arena.alloc_addr(B * q4c.hc_dim * 4);
         self.ple_v = self.rt_arena.alloc_addr(B * q4c.hidden_dim * 4);
@@ -551,19 +624,29 @@ pub const Qwen4Engine = struct {
         self.idx_sel = self.rt_arena.alloc_addr(B * q4c.idx_block_budget * 4);
 
         self.router_logits = self.rt_arena.alloc_addr(B * q4c.expert_count * 4);
-        self.router_w = self.rt_arena.alloc_addr(B * q4c.top_k_experts * 4);
+        self.router_w = self.rt_arena.alloc_addr(SC * B * q4c.top_k_experts * 4);
         self.expert_groups = self.rt_arena.alloc_addr(256 * 1024);
-        self.moe_act_h = self.rt_arena.alloc_addr(B * q4c.top_k_experts * q4c.moe_intermediate_dim * 2);
-        self.shared_gu = self.rt_arena.alloc_addr((B * 2 * q4c.shared_intermediate_dim + B) * 4);
-        self.shared_act_h = self.rt_arena.alloc_addr(B * q4c.shared_intermediate_dim * 2);
-        self.shared_down = self.rt_arena.alloc_addr(B * q4c.hidden_dim * 4);
+        if (self.sc_S > 1) self.expert_table_sc = self.rt_arena.alloc_addr(sc_table_bytes());
+        {
+            var ev: [16]u8 = undefined;
+            const n_ev = tiger.GetEnvironmentVariableA("SQUID_WMMA_MASK", &ev, ev.len);
+            if (n_ev > 0 and n_ev < ev.len) self.dbg_wmma_mask = std.fmt.parseInt(u32, ev[0..n_ev], 10) catch 3;
+        }
+        if (ctx.has_coop_matrix) {
+            self.moe_wmma = true;
+            self.moe_dslot = self.rt_arena.alloc_addr(SC * 64 * q4c.top_k_experts * 512 * 4);
+        }
+        self.moe_act_h = self.rt_arena.alloc_addr(SC * B * q4c.top_k_experts * q4c.moe_intermediate_dim * 2);
+        self.shared_gu = self.rt_arena.alloc_addr(SC * (B * 2 * q4c.shared_intermediate_dim + B) * 4);
+        self.shared_act_h = self.rt_arena.alloc_addr(SC * B * q4c.shared_intermediate_dim * 2);
+        self.shared_down = self.rt_arena.alloc_addr(SC * B * q4c.hidden_dim * 4);
 
         self.lm_blk_val = self.rt_arena.alloc_addr(B * 512 * 4);
         self.lm_blk_idx = self.rt_arena.alloc_addr(B * 512 * 4);
 
         // Speculative verify rollback + DFlash2 target feature tap buffers
         if (self.dflash != null) {
-            self.aux_h = self.rt_arena.alloc_addr(64 * 5 * q4c.hidden_dim * 2);
+            self.aux_h = self.rt_arena.alloc_addr(SC * 64 * 5 * q4c.hidden_dim * 2);
             self.gdn_s_scratch = self.rt_arena.alloc_addr(q4c.gdn_state_floats_per_layer * 4);
             self.gdn_vlog_qkv_in = self.rt_arena.alloc_addr(@as(u64, q4c.gdn_layer_count) * 8 * q4c.gdn_conv_dim * 4);
             self.gdn_vlog_qkv_conv = self.rt_arena.alloc_addr(@as(u64, q4c.gdn_layer_count) * 8 * q4c.gdn_conv_dim * 4);
@@ -597,6 +680,10 @@ pub const Qwen4Engine = struct {
         self.cmd_b1 = ctx.alloc_command_buffer();
         self.cmd_b8 = ctx.alloc_command_buffer();
         if (ctx.has_coop_matrix) self.cmd_b64 = ctx.alloc_command_buffer();
+        if (self.sc_S > 1) {
+            self.cmd_sc = ctx.alloc_command_buffer();
+            self.cmd_sc_small = ctx.alloc_command_buffer();
+        }
         if (self.dflash != null) {
             self.cmd_b2_verify = ctx.alloc_command_buffer();
             self.cmd_b4_verify = ctx.alloc_command_buffer();
@@ -664,7 +751,7 @@ pub const Qwen4Engine = struct {
 
         fn mark(self: *Q4StageProfiler, cmd: vk.VkCommandBuffer, stage: Q4StageId) void {
             if (self.n_queries >= 2046) return;
-            self.stage_ids[self.n_queries] = @intFromEnum(stage);
+            self.stage_ids[self.n_queries] = @backingInt(stage);
             self.ctx.vkCmdWriteTimestamp(cmd, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, self.pool, self.n_queries);
             self.n_queries += 1;
         }
@@ -680,6 +767,8 @@ pub const Qwen4Engine = struct {
         if (self.cmd_b64 != null) {
             self.record_forward(self.cmd_b64, 64, false, false, null);
         }
+        if (self.cmd_sc != null) self.record_superchunk(self.cmd_sc, self.sc_S, null);
+        if (self.cmd_sc_small != null) self.record_superchunk(self.cmd_sc_small, sc_small_S, null);
         if (self.dflash) |df| {
             self.record_forward(self.cmd_b2_verify, 2, true, true, null);
             self.record_forward(self.cmd_b4_verify, 4, true, true, null);
@@ -733,6 +822,23 @@ pub const Qwen4Engine = struct {
             cp.pos = 0;
             cp.rope_delta = 0;
         }
+    }
+
+    /// Debug helper: copy `dst.len` bytes starting at a runtime-arena device address back to host memory.
+    fn copy_addr_to_host(self: *Qwen4Engine, addr: u64, dst: []u8) void {
+        var i: usize = 0;
+        while (i < self.rt_arena.slab_count) : (i += 1) {
+            const sb = self.rt_arena.slabs[i];
+            if (addr >= sb.address and addr + dst.len <= sb.address + sb.size) {
+                const view: vk.GpuBuffer = .{ .buffer = sb.buffer, .address = sb.address, .size = (addr - sb.address) + dst.len };
+                const tmp = tiger.alloc_host_zeroed(u8, @intCast(view.size));
+                defer tiger.free_host_slice(u8, tmp);
+                self.copy_gpu_to_host(view, tmp);
+                @memcpy(dst, tmp[@intCast(addr - sb.address)..]);
+                return;
+            }
+        }
+        tiger.print_stdout("[copy_addr_to_host] address not in runtime arena\n", .{});
     }
 
     fn copy_gpu_to_host(self: *Qwen4Engine, src: vk.GpuBuffer, dst: []u8) void {
@@ -962,422 +1068,16 @@ pub const Qwen4Engine = struct {
         const d_tokens_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "tokens");
         const d_out_tok_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "out_tokens");
         const d_sample_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "sample_inv_temp");
-        const d_vis_base_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "vis_embed_base");
-        const d_vis_slot_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "vis_slot");
 
-        // 0. Embed lookup + 4x stream repeat -> hyper [B, 4, 2048] F32 (splices visual embeddings when vis_slot[b] >= 0!)
-        self.pipes.dispatch(cmd, self.pipes.ops, Q4OpsPC{
-            .a0 = self.weights.embed_tokens,
-            .a1 = d_tokens_addr,
-            .a2 = self.hyper,
-            .a3 = d_vis_base_addr,
-            .a4 = d_vis_slot_addr,
-            .B = B,
-            .N = 0,
-            .mode = 0,
-        }, B, 1, 1);
-        self.ctx.cmd_compute_barrier(cmd);
-        prof_mark(prof, cmd, .embed);
+        self.rec_embed(cmd, B, prof);
 
         var l: u32 = 0;
         while (l < q4c.layer_count) : (l += 1) {
-            const lw = &self.weights.layers[l];
-            const tap_idx_opt = if (self.dflash != null) find_dflash_tap_idx(l) else null;
-
-            // Optional pre-layer DFlash2 tap (when tap_after_layer == false and tap_mode != 2)
-            if (self.dflash) |df| {
-                if (tap_idx_opt) |ti| {
-                    if (!df.tap_after_layer and df.tap_mode != 2) {
-                        self.emit_dflash_tap(cmd, df, B, ti, self.hyper);
-                    }
-                }
-            }
-
-            // Layer 1 PLE / Engram injection (before attn_hyper_connection!)
-            if (l == q4c.ple_layer_idx) {
-                const ple = &self.weights.ple;
-                self.pipes.cmd_linear(cmd, &ple.key_proj, self.ple_in_h_buf.address, self.ple_k, B, false);
-                self.pipes.cmd_linear(cmd, &ple.value_proj, self.ple_in_h_buf.address, self.ple_v, B, false);
-                self.ctx.cmd_compute_barrier(cmd);
-
-                self.pipes.dispatch(cmd, self.pipes.ple, Q4PlePC{
-                    .a0 = self.ple_k,
-                    .a1 = self.ple_v,
-                    .a2 = self.hyper,
-                    .a3 = ple.norm_key,
-                    .a4 = ple.norm_query,
-                    .a5 = ple.norm_conv,
-                    .a6 = self.ple_gv,
-                    .a7 = self.ple_gvn,
-                    .B = B,
-                    .mode = 0,
-                }, q4c.hc_count, B, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-
-                self.pipes.dispatch(cmd, self.pipes.ple, Q4PlePC{
-                    .a0 = self.hyper,
-                    .a1 = self.ple_gv,
-                    .a2 = self.ple_gvn,
-                    .a3 = ple.conv1d_w,
-                    .a4 = self.ple_conv_state,
-                    .a5 = 0,
-                    .a6 = 0,
-                    .a7 = 0,
-                    .B = B,
-                    .mode = if (verify_mode) 2 else 1,
-                }, q4c.hc_dim / 64, 1, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-                prof_mark(prof, cmd, .ple);
-            }
-
-            // ---- Attention / GDN Block ----
-            self.record_hc_read(cmd, &lw.attn_hc, B, true);
-            prof_mark(prof, cmd, .hc_read);
-
-            // Zero-overhead DFlash2 target tap: captures layers[19,23,27,31,35] output via next layer's attn_hc sub_in_h!
-            if (self.dflash) |df| {
-                if (df.tap_mode == 2 and df.tap_after_layer) {
-                    if (find_dflash_next_tap_idx(l)) |ti| {
-                        self.emit_dflash_tap(cmd, df, B, ti, self.sub_in_h);
-                    }
-                } else if (tap_idx_opt) |ti| {
-                    if (df.tap_mode == 2 and !df.tap_after_layer) {
-                        self.emit_dflash_tap(cmd, df, B, ti, self.sub_in_h);
-                    }
-                }
-            }
-
-            if (!lw.is_qsa) {
-                const gs = q4c.gdn_slot_of_layer(l);
-                const g = &lw.gdn;
-                const qkv_in_addr = if (verify_mode) (self.gdn_vlog_qkv_in + @as(u64, gs) * 8 * q4c.gdn_conv_dim * 4) else self.qkv_buf;
-                const qkv_cv_addr = if (verify_mode) (self.gdn_vlog_qkv_conv + @as(u64, gs) * 8 * q4c.gdn_conv_dim * 4) else self.qkv_conv;
-                const a_addr = if (verify_mode) (self.gdn_vlog_a + @as(u64, gs) * 8 * q4c.gdn_v_heads * 4) else self.a_buf;
-                const b_addr = if (verify_mode) (self.gdn_vlog_b + @as(u64, gs) * 8 * q4c.gdn_v_heads * 4) else self.b_buf;
-
-                // All 4 input projections read sub_in_h -> issue together before barrier!
-                self.pipes.cmd_linear(cmd, &g.in_proj_qkv, self.sub_in_h, qkv_in_addr, B, false);
-                self.pipes.cmd_linear(cmd, &g.in_proj_z, self.sub_in_h, self.z_buf, B, false);
-                self.pipes.cmd_linear_bf16(cmd, &g.in_proj_a, self.sub_in_h, a_addr, B);
-                self.pipes.cmd_linear_bf16(cmd, &g.in_proj_b, self.sub_in_h, b_addr, B);
-                self.ctx.cmd_compute_barrier(cmd);
-                prof_mark(prof, cmd, .gdn_proj);
-
-                // Causal conv1d (k=4) + SiLU
-                self.pipes.dispatch(cmd, self.pipes.gdn, Q4GdnPC{
-                    .a0 = qkv_in_addr,
-                    .a1 = g.conv1d_w,
-                    .a2 = self.gdn_conv_state[gs],
-                    .a3 = qkv_cv_addr,
-                    .a4 = 0,
-                    .a5 = 0,
-                    .a6 = 0,
-                    .a7 = 0,
-                    .a8 = 0,
-                    .a9 = 0,
-                    .B = B,
-                    .mode = if (verify_mode) 3 else 0,
-                }, q4c.gdn_conv_dim / 512, 1, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-                prof_mark(prof, cmd, .gdn_conv);
-
-                // Gated Delta Rule state update + RMSNormGated -> gdn_out_h
-                self.pipes.dispatch(cmd, self.pipes.gdn, Q4GdnPC{
-                    .a0 = qkv_cv_addr,
-                    .a1 = self.z_buf,
-                    .a2 = a_addr,
-                    .a3 = b_addr,
-                    .a4 = g.a_log,
-                    .a5 = g.dt_bias,
-                    .a6 = g.norm_w,
-                    .a7 = self.gdn_state[gs],
-                    .a8 = self.gdn_out_h,
-                    .a9 = if (verify_mode) self.gdn_s_scratch else 0,
-                    .B = B,
-                    .mode = if (verify_mode) 2 else 1,
-                }, q4c.gdn_v_heads, 1, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-                prof_mark(prof, cmd, .gdn_state);
-
-                // out_proj -> sub_out
-                self.pipes.cmd_linear(cmd, &g.out_proj, self.gdn_out_h, self.sub_out, B, false);
-                self.ctx.cmd_compute_barrier(cmd);
-                prof_mark(prof, cmd, .gdn_proj);
-            } else {
-                const qs = q4c.qsa_slot_of_layer(l);
-                const q = &lw.qsa;
-                // Q/K/V + Indexer QK projections in parallel!
-                self.pipes.cmd_linear(cmd, &q.q_proj, self.sub_in_h, self.qkv_buf, B, false);
-                self.pipes.cmd_linear(cmd, &q.k_proj, self.sub_in_h, self.qsa_k, B, false);
-                self.pipes.cmd_linear(cmd, &q.v_proj, self.sub_in_h, self.qsa_v, B, false);
-                self.pipes.cmd_linear(cmd, &q.idx_qk_proj, self.sub_in_h, self.idx_qk, B, false);
-                self.ctx.cmd_compute_barrier(cmd);
-                prof_mark(prof, cmd, .qsa_proj);
-
-                const kv_fmt_u32: u32 = @intFromEnum(self.kv_format);
-                // Main QSA prep (split Q/gate, norm, RoPE, KV store) + Indexer prep (4-tok block compress)
-                self.pipes.dispatch(cmd, self.pipes.qsa_prep, Q4QsaPrepPC{
-                    .a0 = self.qkv_buf,
-                    .a1 = self.qsa_k,
-                    .a2 = self.qsa_v,
-                    .a3 = q.q_norm,
-                    .a4 = q.k_norm,
-                    .a5 = self.qsa_q,
-                    .a6 = self.qsa_gate,
-                    .a7 = self.qsa_k_cache[qs],
-                    .a8 = self.qsa_v_cache[qs],
-                    .a9 = d_pos_addr,
-                    .B = B,
-                    .cap = self.ctx_cap,
-                    .mode = 0,
-                    .kv_fmt = kv_fmt_u32,
-                }, q4c.head_count + q4c.kv_head_count, B, 1);
-
-                self.pipes.dispatch(cmd, self.pipes.qsa_prep, Q4QsaPrepPC{
-                    .a0 = self.idx_qk,
-                    .a1 = q.idx_q_norm,
-                    .a2 = q.idx_k_norm,
-                    .a3 = self.idx_q,
-                    .a4 = self.qsa_idx_tail[qs],
-                    .a5 = self.qsa_idx_k_cache[qs],
-                    .a6 = d_pos_addr,
-                    .a7 = if (verify_mode) (self.qsa_vlog_idx_k + @as(u64, qs) * 8 * q4c.idx_head_dim * 4) else 0,
-                    .a8 = 0,
-                    .a9 = 0,
-                    .B = B,
-                    .cap = self.ctx_cap,
-                    .mode = if (verify_mode) 2 else 1,
-                    .kv_fmt = kv_fmt_u32,
-                }, 1, 1, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-                prof_mark(prof, cmd, .qsa_prep);
-
-                // QSA Indexer scoring (4 rows share each idx_k load!) + O(N) Radix Top-512 block selection
-                const score_wgs: u32 = @min((self.ctx_cap / 4 + 3) / 4, 256);
-                self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
-                    .a0 = self.idx_q,
-                    .a1 = self.qsa_idx_k_cache[qs],
-                    .a2 = self.idx_scores,
-                    .a3 = d_pos_addr,
-                    .a4 = 0,
-                    .a5 = 0,
-                    .a6 = 0,
-                    .B = B,
-                    .cap = self.ctx_cap,
-                    .mode = 0,
-                    .kv_fmt = kv_fmt_u32,
-                }, score_wgs, (B + 3) / 4, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-                prof_mark(prof, cmd, .qsa_idx_score);
-
-                self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
-                    .a0 = self.idx_scores,
-                    .a1 = self.idx_sel,
-                    .a2 = d_pos_addr,
-                    .a3 = 0,
-                    .a4 = 0,
-                    .a5 = 0,
-                    .a6 = 0,
-                    .B = B,
-                    .cap = self.ctx_cap,
-                    .mode = 1,
-                    .kv_fmt = kv_fmt_u32,
-                }, B, 1, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-                prof_mark(prof, cmd, .qsa_idx_top512);
-
-                // GQA-8 Shared Split-K Sparse FlashAttention + sigmoid output gate -> qsa_attn_h
-                const n_splits: u32 = if (B == 1) 16 else if (B <= 4) 8 else if (B <= 8) 4 else 1;
-                self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
-                    .a0 = self.qsa_q,
-                    .a1 = self.qsa_gate,
-                    .a2 = self.qsa_k_cache[qs],
-                    .a3 = self.qsa_v_cache[qs],
-                    .a4 = self.idx_sel,
-                    .a5 = if (n_splits == 1) self.qsa_attn_h else self.qsa_split_buf,
-                    .a6 = d_pos_addr,
-                    .B = B,
-                    .cap = self.ctx_cap,
-                    .mode = 2,
-                    .kv_fmt = kv_fmt_u32,
-                    .n_splits = n_splits,
-                }, q4c.kv_head_count * n_splits, B, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-                if (n_splits > 1) {
-                    self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
-                        .a0 = self.qsa_split_buf,
-                        .a1 = self.qsa_gate,
-                        .a2 = self.qsa_attn_h,
-                        .a3 = 0,
-                        .a4 = 0,
-                        .a5 = 0,
-                        .a6 = 0,
-                        .B = B,
-                        .cap = self.ctx_cap,
-                        .mode = 3,
-                        .kv_fmt = kv_fmt_u32,
-                        .n_splits = n_splits,
-                    }, q4c.head_count, B, 1);
-                    self.ctx.cmd_compute_barrier(cmd);
-                }
-                prof_mark(prof, cmd, .qsa_attn);
-
-                // o_proj -> sub_out
-                self.pipes.cmd_linear(cmd, &q.o_proj, self.qsa_attn_h, self.sub_out, B, false);
-                self.ctx.cmd_compute_barrier(cmd);
-                prof_mark(prof, cmd, .qsa_proj);
-            }
-
-            self.record_hc_inject(cmd, B, false);
-            prof_mark(prof, cmd, .hc_inject);
-
-            // ---- MoE + Shared Expert Block ----
-            self.record_hc_read(cmd, &lw.mlp_hc, B, true);
-            prof_mark(prof, cmd, .hc_read);
-
-            // Optional mlp_hc sub_in_h tap (tap_mode == 4)
-            if (self.dflash) |df| {
-                if (tap_idx_opt) |ti| {
-                    if (df.tap_mode == 4) {
-                        self.emit_dflash_tap(cmd, df, B, ti, self.sub_in_h);
-                    }
-                }
-            }
-
-            // Router (BF16 exact) + Shared expert gate_up (NVFP4) in parallel!
-            self.pipes.cmd_linear_bf16(cmd, &lw.router, self.sub_in_h, self.router_logits, B);
-            self.pipes.cmd_linear(cmd, &lw.shared_gate_up, self.sub_in_h, self.shared_gu, B, false);
-            self.ctx.cmd_compute_barrier(cmd);
-            prof_mark(prof, cmd, .router_sh);
-
-            // 256-expert softmax top-8 routing (logs routed IDs for CPU LRU cache!) + shared SwiGLU/gate
+            self.rec_attn_block(cmd, l, B, verify_mode, prof);
             const log_addr = self.routed_log_buf.address + @as(u64, l) * B * q4c.top_k_experts * 4;
-            if (B == 64) {
-                // Parallel 64-WG softmax+top-8 + shared SwiGLU/gate, then zero-barrier 1-WG ExpertTable64 scatter!
-                self.pipes.dispatch(cmd, self.pipes.moe_b64, Q4MoeB64PC{
-                    .a0 = self.router_logits,
-                    .a1 = log_addr,
-                    .a2 = self.router_w,
-                    .a3 = 0,
-                    .a4 = 0,
-                    .a5 = 0,
-                    .mode = 0,
-                }, 64, 1, 1);
-                self.pipes.dispatch(cmd, self.pipes.ops, Q4OpsPC{
-                    .a0 = self.sub_in_h,
-                    .a1 = lw.shared_expert_gate,
-                    .a2 = self.shared_gu,
-                    .a3 = self.shared_act_h,
-                    .B = B,
-                    .N = 0,
-                    .mode = 5,
-                }, B, 1, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-                self.pipes.dispatch(cmd, self.pipes.moe_b64, Q4MoeB64PC{
-                    .a0 = log_addr,
-                    .a1 = self.router_w,
-                    .a2 = self.expert_groups,
-                    .a3 = 0,
-                    .a4 = 0,
-                    .a5 = 0,
-                    .mode = 3,
-                }, 1, 1, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-            } else {
-                self.pipes.dispatch(cmd, self.pipes.route_topk, Q4RoutePC{
-                    .logits_addr = self.router_logits,
-                    .out_ids_addr = log_addr,
-                    .out_w_addr = self.router_w,
-                    .groups_addr = self.expert_groups,
-                    .B = B,
-                }, 1, 1, 1);
-                self.pipes.dispatch(cmd, self.pipes.ops, Q4OpsPC{
-                    .a0 = self.sub_in_h,
-                    .a1 = lw.shared_expert_gate,
-                    .a2 = self.shared_gu,
-                    .a3 = self.shared_act_h,
-                    .B = B,
-                    .N = 0,
-                    .mode = 5,
-                }, B, 1, 1);
-                self.ctx.cmd_compute_barrier(cmd);
-            }
-            prof_mark(prof, cmd, .route_topk);
-
-            // Routed MoE gate+up (indirect LRU table!) + shared expert down_proj in parallel!
-            if (B == 64) {
-                self.pipes.dispatch(cmd, self.pipes.moe_b64, Q4MoeB64PC{
-                    .a0 = self.weights.experts.layer_w13_w_table(l),
-                    .a1 = self.weights.experts.layer_w13_s_table(l),
-                    .a2 = lw.w13_exp_scales,
-                    .a3 = self.sub_in_h,
-                    .a4 = self.expert_groups,
-                    .a5 = self.moe_act_h,
-                    .mode = 1,
-                }, 240, 1, 1);
-            } else {
-                self.pipes.dispatch(cmd, self.pipes.moe_up.pair(B), kernels.MoeUpPC{
-                    .w_addr = 0,
-                    .s_addr = 0,
-                    .exp_sc_addr = lw.w13_exp_scales,
-                    .x_h_addr = self.sub_in_h,
-                    .groups_addr = self.expert_groups,
-                    .out_act_h_addr = self.moe_act_h,
-                    .B = B,
-                    .n_lo = 0,
-                    .w_hi_addr = self.weights.experts.layer_w13_w_table(l),
-                    .s_hi_addr = self.weights.experts.layer_w13_s_table(l),
-                }, 240, 1, 1);
-            }
-            self.pipes.cmd_linear(cmd, &lw.shared_down, self.shared_act_h, self.shared_down, B, false);
-            self.ctx.cmd_compute_barrier(cmd);
-            prof_mark(prof, cmd, .moe_up);
-
-            // Routed MoE down_proj (indirect LRU table!) -> sub_out
-            if (B == 64) {
-                self.pipes.dispatch(cmd, self.pipes.moe_b64, Q4MoeB64PC{
-                    .a0 = self.weights.experts.layer_w2_w_table(l),
-                    .a1 = self.weights.experts.layer_w2_s_table(l),
-                    .a2 = lw.w2_exp_scales,
-                    .a3 = self.moe_act_h,
-                    .a4 = self.expert_groups,
-                    .a5 = self.sub_out,
-                    .mode = 2,
-                }, q4c.hidden_dim / 16, 1, 1);
-            } else {
-                self.pipes.dispatch(cmd, self.pipes.moe_down.pair(B), kernels.MoeDownPC{
-                    .w_addr = 0,
-                    .s_addr = 0,
-                    .exp_sc_addr = lw.w2_exp_scales,
-                    .act_h_addr = self.moe_act_h,
-                    .groups_addr = self.expert_groups,
-                    .out_down_addr = self.sub_out,
-                    .B = B,
-                    .n_lo = 0,
-                    .w_hi_addr = self.weights.experts.layer_w2_w_table(l),
-                    .s_hi_addr = self.weights.experts.layer_w2_s_table(l),
-                }, q4c.hidden_dim / 16, 1, 1);
-            }
-            self.ctx.cmd_compute_barrier(cmd);
-            prof_mark(prof, cmd, .moe_down);
-
-            // Fused gated shared-expert add + HC residual inject (eliminates 40 dispatches + 40 barriers!)
-            self.record_hc_inject(cmd, B, true);
-            prof_mark(prof, cmd, .hc_inject);
-
-            // Optional post-layer DFlash2 tap (for non-default diagnostic modes)
-            if (self.dflash) |df| {
-                if (tap_idx_opt) |ti| {
-                    if (df.tap_after_layer and df.tap_mode != 2 and df.tap_mode != 4) {
-                        if (df.tap_mode == 5) {
-                            self.record_hc_read(cmd, &self.weights.final_hc, B, false);
-                            self.emit_dflash_tap(cmd, df, B, ti, self.sub_in_h);
-                        } else {
-                            self.emit_dflash_tap(cmd, df, B, ti, self.hyper);
-                        }
-                    }
-                }
-            }
+            self.rec_mlp_pre(cmd, l, B, prof, log_addr, true);
+            self.rec_mlp_experts(cmd, l, B, prof);
+            self.rec_mlp_post(cmd, l, B, prof);
         }
 
         // Non-verify passes (prefill B=64/B=8/B=1 and B=1 decode) append target context into DFlash2 KV immediately!
@@ -1433,6 +1133,581 @@ pub const Qwen4Engine = struct {
         tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
     }
 
+    fn rec_embed(self: *const Qwen4Engine, cmd: vk.VkCommandBuffer, B: u32, prof: ?*Q4StageProfiler) void {
+        const d_tokens_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "tokens");
+        const d_vis_base_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "vis_embed_base");
+        const d_vis_slot_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "vis_slot");
+        // 0. Embed lookup + 4x stream repeat -> hyper [B, 4, 2048] F32 (splices visual embeddings when vis_slot[b] >= 0!)
+        self.pipes.dispatch(cmd, self.pipes.ops, Q4OpsPC{
+            .a0 = self.weights.embed_tokens,
+            .a1 = d_tokens_addr,
+            .a2 = self.hyper,
+            .a3 = d_vis_base_addr,
+            .a4 = d_vis_slot_addr,
+            .B = B,
+            .N = 0,
+            .mode = 0,
+        }, B, 1, 1);
+        self.ctx.cmd_compute_barrier(cmd);
+        prof_mark(prof, cmd, .embed);
+    }
+
+    /// PLE (layer 1) + attention/GDN sub-block + residual inject for one layer.
+    fn rec_attn_block(self: *const Qwen4Engine, cmd: vk.VkCommandBuffer, l: u32, B: u32, verify_mode: bool, prof: ?*Q4StageProfiler) void {
+        const d_pos_addr = self.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "pos");
+        const lw = &self.weights.layers[l];
+        const tap_idx_opt = if (self.dflash != null) find_dflash_tap_idx(l) else null;
+        // Optional pre-layer DFlash2 tap (when tap_after_layer == false and tap_mode != 2)
+        if (self.dflash) |df| {
+            if (tap_idx_opt) |ti| {
+                if (!df.tap_after_layer and df.tap_mode != 2) {
+                    self.emit_dflash_tap(cmd, df, B, ti, self.hyper);
+                }
+            }
+        }
+
+        // Layer 1 PLE / Engram injection (before attn_hyper_connection!)
+        if (l == q4c.ple_layer_idx) {
+            const ple = &self.weights.ple;
+            self.pipes.cmd_linear(cmd, &ple.key_proj, self.ple_in_h_buf.address, self.ple_k, B, false);
+            self.pipes.cmd_linear(cmd, &ple.value_proj, self.ple_in_h_buf.address, self.ple_v, B, false);
+            self.ctx.cmd_compute_barrier(cmd);
+
+            self.pipes.dispatch(cmd, self.pipes.ple, Q4PlePC{
+                .a0 = self.ple_k,
+                .a1 = self.ple_v,
+                .a2 = self.hyper,
+                .a3 = ple.norm_key,
+                .a4 = ple.norm_query,
+                .a5 = ple.norm_conv,
+                .a6 = self.ple_gv,
+                .a7 = self.ple_gvn,
+                .B = B,
+                .mode = 0,
+            }, q4c.hc_count, B, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+
+            self.pipes.dispatch(cmd, self.pipes.ple, Q4PlePC{
+                .a0 = self.hyper,
+                .a1 = self.ple_gv,
+                .a2 = self.ple_gvn,
+                .a3 = ple.conv1d_w,
+                .a4 = self.ple_conv_state,
+                .a5 = 0,
+                .a6 = 0,
+                .a7 = 0,
+                .B = B,
+                .mode = if (verify_mode) 2 else 1,
+            }, q4c.hc_dim / 64, 1, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .ple);
+        }
+
+        // ---- Attention / GDN Block ----
+        self.record_hc_read(cmd, &lw.attn_hc, B, true);
+        prof_mark(prof, cmd, .hc_read);
+
+        // Zero-overhead DFlash2 target tap: captures layers[19,23,27,31,35] output via next layer's attn_hc sub_in_h!
+        if (self.dflash) |df| {
+            if (df.tap_mode == 2 and df.tap_after_layer) {
+                if (find_dflash_next_tap_idx(l)) |ti| {
+                    self.emit_dflash_tap(cmd, df, B, ti, self.sub_in_h);
+                }
+            } else if (tap_idx_opt) |ti| {
+                if (df.tap_mode == 2 and !df.tap_after_layer) {
+                    self.emit_dflash_tap(cmd, df, B, ti, self.sub_in_h);
+                }
+            }
+        }
+
+        if (!lw.is_qsa) {
+            const gs = q4c.gdn_slot_of_layer(l);
+            const g = &lw.gdn;
+            const qkv_in_addr = if (verify_mode) (self.gdn_vlog_qkv_in + @as(u64, gs) * 8 * q4c.gdn_conv_dim * 4) else self.qkv_buf;
+            const qkv_cv_addr = if (verify_mode) (self.gdn_vlog_qkv_conv + @as(u64, gs) * 8 * q4c.gdn_conv_dim * 4) else self.qkv_conv;
+            const a_addr = if (verify_mode) (self.gdn_vlog_a + @as(u64, gs) * 8 * q4c.gdn_v_heads * 4) else self.a_buf;
+            const b_addr = if (verify_mode) (self.gdn_vlog_b + @as(u64, gs) * 8 * q4c.gdn_v_heads * 4) else self.b_buf;
+
+            // All 4 input projections read sub_in_h -> issue together before barrier!
+            self.pipes.cmd_linear(cmd, &g.in_proj_qkv, self.sub_in_h, qkv_in_addr, B, false);
+            self.pipes.cmd_linear(cmd, &g.in_proj_z, self.sub_in_h, self.z_buf, B, false);
+            self.pipes.cmd_linear_bf16(cmd, &g.in_proj_a, self.sub_in_h, a_addr, B);
+            self.pipes.cmd_linear_bf16(cmd, &g.in_proj_b, self.sub_in_h, b_addr, B);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .gdn_proj);
+
+            // Causal conv1d (k=4) + SiLU
+            self.pipes.dispatch(cmd, self.pipes.gdn, Q4GdnPC{
+                .a0 = qkv_in_addr,
+                .a1 = g.conv1d_w,
+                .a2 = self.gdn_conv_state[gs],
+                .a3 = qkv_cv_addr,
+                .a4 = 0,
+                .a5 = 0,
+                .a6 = 0,
+                .a7 = 0,
+                .a8 = 0,
+                .a9 = 0,
+                .B = B,
+                .mode = if (verify_mode) 3 else 0,
+            }, q4c.gdn_conv_dim / 512, 1, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .gdn_conv);
+
+            // Gated Delta Rule state update + RMSNormGated -> gdn_out_h
+            self.pipes.dispatch(cmd, self.pipes.gdn, Q4GdnPC{
+                .a0 = qkv_cv_addr,
+                .a1 = self.z_buf,
+                .a2 = a_addr,
+                .a3 = b_addr,
+                .a4 = g.a_log,
+                .a5 = g.dt_bias,
+                .a6 = g.norm_w,
+                .a7 = self.gdn_state[gs],
+                .a8 = self.gdn_out_h,
+                .a9 = if (verify_mode) self.gdn_s_scratch else 0,
+                .B = B,
+                .mode = if (verify_mode) 2 else 1,
+            }, q4c.gdn_v_heads, 1, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .gdn_state);
+
+            // out_proj -> sub_out
+            self.pipes.cmd_linear(cmd, &g.out_proj, self.gdn_out_h, self.sub_out, B, false);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .gdn_proj);
+        } else {
+            const qs = q4c.qsa_slot_of_layer(l);
+            const q = &lw.qsa;
+            // Q/K/V + Indexer QK projections in parallel!
+            self.pipes.cmd_linear(cmd, &q.q_proj, self.sub_in_h, self.qkv_buf, B, false);
+            self.pipes.cmd_linear(cmd, &q.k_proj, self.sub_in_h, self.qsa_k, B, false);
+            self.pipes.cmd_linear(cmd, &q.v_proj, self.sub_in_h, self.qsa_v, B, false);
+            self.pipes.cmd_linear(cmd, &q.idx_qk_proj, self.sub_in_h, self.idx_qk, B, false);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .qsa_proj);
+
+            const kv_fmt_u32: u32 = @backingInt(self.kv_format);
+            // Main QSA prep (split Q/gate, norm, RoPE, KV store) + Indexer prep (4-tok block compress)
+            self.pipes.dispatch(cmd, self.pipes.qsa_prep, Q4QsaPrepPC{
+                .a0 = self.qkv_buf,
+                .a1 = self.qsa_k,
+                .a2 = self.qsa_v,
+                .a3 = q.q_norm,
+                .a4 = q.k_norm,
+                .a5 = self.qsa_q,
+                .a6 = self.qsa_gate,
+                .a7 = self.qsa_k_cache[qs],
+                .a8 = self.qsa_v_cache[qs],
+                .a9 = d_pos_addr,
+                .B = B,
+                .cap = self.ctx_cap,
+                .mode = 0,
+                .kv_fmt = kv_fmt_u32,
+            }, q4c.head_count + q4c.kv_head_count, B, 1);
+
+            self.pipes.dispatch(cmd, self.pipes.qsa_prep, Q4QsaPrepPC{
+                .a0 = self.idx_qk,
+                .a1 = q.idx_q_norm,
+                .a2 = q.idx_k_norm,
+                .a3 = self.idx_q,
+                .a4 = self.qsa_idx_tail[qs],
+                .a5 = self.qsa_idx_k_cache[qs],
+                .a6 = d_pos_addr,
+                .a7 = if (verify_mode) (self.qsa_vlog_idx_k + @as(u64, qs) * 8 * q4c.idx_head_dim * 4) else 0,
+                .a8 = 0,
+                .a9 = 0,
+                .B = B,
+                .cap = self.ctx_cap,
+                .mode = if (verify_mode) 2 else 1,
+                .kv_fmt = kv_fmt_u32,
+            }, 1, 1, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .qsa_prep);
+
+            // QSA Indexer scoring (4 rows share each idx_k load!) + O(N) Radix Top-512 block selection
+            const score_wgs: u32 = @min((self.ctx_cap / 4 + 3) / 4, 256);
+            self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
+                .a0 = self.idx_q,
+                .a1 = self.qsa_idx_k_cache[qs],
+                .a2 = self.idx_scores,
+                .a3 = d_pos_addr,
+                .a4 = 0,
+                .a5 = 0,
+                .a6 = 0,
+                .B = B,
+                .cap = self.ctx_cap,
+                .mode = 0,
+                .kv_fmt = kv_fmt_u32,
+            }, score_wgs, (B + 3) / 4, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .qsa_idx_score);
+
+            self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
+                .a0 = self.idx_scores,
+                .a1 = self.idx_sel,
+                .a2 = d_pos_addr,
+                .a3 = 0,
+                .a4 = 0,
+                .a5 = 0,
+                .a6 = 0,
+                .B = B,
+                .cap = self.ctx_cap,
+                .mode = 1,
+                .kv_fmt = kv_fmt_u32,
+            }, B, 1, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .qsa_idx_top512);
+
+            // GQA-8 Shared Split-K Sparse FlashAttention + sigmoid output gate -> qsa_attn_h
+            const n_splits: u32 = if (B == 1) 16 else if (B <= 4) 8 else if (B <= 8) 4 else 1;
+            self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
+                .a0 = self.qsa_q,
+                .a1 = self.qsa_gate,
+                .a2 = self.qsa_k_cache[qs],
+                .a3 = self.qsa_v_cache[qs],
+                .a4 = self.idx_sel,
+                .a5 = if (n_splits == 1) self.qsa_attn_h else self.qsa_split_buf,
+                .a6 = d_pos_addr,
+                .B = B,
+                .cap = self.ctx_cap,
+                .mode = 2,
+                .kv_fmt = kv_fmt_u32,
+                .n_splits = n_splits,
+            }, q4c.kv_head_count * n_splits, B, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+            if (n_splits > 1) {
+                self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
+                    .a0 = self.qsa_split_buf,
+                    .a1 = self.qsa_gate,
+                    .a2 = self.qsa_attn_h,
+                    .a3 = 0,
+                    .a4 = 0,
+                    .a5 = 0,
+                    .a6 = 0,
+                    .B = B,
+                    .cap = self.ctx_cap,
+                    .mode = 3,
+                    .kv_fmt = kv_fmt_u32,
+                    .n_splits = n_splits,
+                }, q4c.head_count, B, 1);
+                self.ctx.cmd_compute_barrier(cmd);
+            }
+            prof_mark(prof, cmd, .qsa_attn);
+
+            // o_proj -> sub_out
+            self.pipes.cmd_linear(cmd, &q.o_proj, self.qsa_attn_h, self.sub_out, B, false);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .qsa_proj);
+        }
+
+        self.record_hc_inject(cmd, B, false);
+        prof_mark(prof, cmd, .hc_inject);
+    }
+
+    /// MLP hyper-connection read + router + shared gate_up + top-8 routing into `log_addr` / router_w.
+    /// `build_table` = false leaves the ExpertTable to the caller (layer-major super-chunk prefill).
+    fn rec_mlp_pre(self: *const Qwen4Engine, cmd: vk.VkCommandBuffer, l: u32, B: u32, prof: ?*Q4StageProfiler, log_addr: u64, build_table: bool) void {
+        const lw = &self.weights.layers[l];
+        const tap_idx_opt = if (self.dflash != null) find_dflash_tap_idx(l) else null;
+        // ---- MoE + Shared Expert Block ----
+        self.record_hc_read(cmd, &lw.mlp_hc, B, true);
+        prof_mark(prof, cmd, .hc_read);
+
+        // Optional mlp_hc sub_in_h tap (tap_mode == 4)
+        if (self.dflash) |df| {
+            if (tap_idx_opt) |ti| {
+                if (df.tap_mode == 4) {
+                    self.emit_dflash_tap(cmd, df, B, ti, self.sub_in_h);
+                }
+            }
+        }
+
+        // Router (BF16 exact) + Shared expert gate_up (NVFP4) in parallel!
+        self.pipes.cmd_linear_bf16(cmd, &lw.router, self.sub_in_h, self.router_logits, B);
+        self.pipes.cmd_linear(cmd, &lw.shared_gate_up, self.sub_in_h, self.shared_gu, B, false);
+        self.ctx.cmd_compute_barrier(cmd);
+        prof_mark(prof, cmd, .router_sh);
+
+        // 256-expert softmax top-8 routing (logs routed IDs for CPU LRU cache!) + shared SwiGLU/gate
+        if (B == 64) {
+            // Parallel 64-WG softmax+top-8 + shared SwiGLU/gate, then zero-barrier 1-WG ExpertTable64 scatter!
+            self.pipes.dispatch(cmd, self.pipes.moe_b64, Q4MoeB64PC{
+                .a0 = self.router_logits,
+                .a1 = log_addr,
+                .a2 = self.router_w,
+                .a3 = 0,
+                .a4 = 0,
+                .a5 = 0,
+                .mode = 0,
+            }, 64, 1, 1);
+            self.pipes.dispatch(cmd, self.pipes.ops, Q4OpsPC{
+                .a0 = self.sub_in_h,
+                .a1 = lw.shared_expert_gate,
+                .a2 = self.shared_gu,
+                .a3 = self.shared_act_h,
+                .B = B,
+                .N = 0,
+                .mode = 5,
+            }, B, 1, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+            if (build_table) {
+                self.pipes.dispatch(cmd, self.pipes.moe_b64, Q4MoeB64PC{
+                    .a0 = log_addr,
+                    .a1 = self.router_w,
+                    .a2 = self.expert_groups,
+                    .a3 = 0,
+                    .a4 = 0,
+                    .a5 = 0,
+                    .mode = 3,
+                }, 1, 1, 1);
+                self.ctx.cmd_compute_barrier(cmd);
+            }
+        } else {
+            self.pipes.dispatch(cmd, self.pipes.route_topk, Q4RoutePC{
+                .logits_addr = self.router_logits,
+                .out_ids_addr = log_addr,
+                .out_w_addr = self.router_w,
+                .groups_addr = self.expert_groups,
+                .B = B,
+            }, 1, 1, 1);
+            self.pipes.dispatch(cmd, self.pipes.ops, Q4OpsPC{
+                .a0 = self.sub_in_h,
+                .a1 = lw.shared_expert_gate,
+                .a2 = self.shared_gu,
+                .a3 = self.shared_act_h,
+                .B = B,
+                .N = 0,
+                .mode = 5,
+            }, B, 1, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+        }
+        prof_mark(prof, cmd, .route_topk);
+    }
+
+    /// Routed gate+up over an NT-token ExpertTable (dispatch only; caller adds the barrier).
+    fn rec_routed_up(self: *const Qwen4Engine, cmd: vk.VkCommandBuffer, l: u32, NT: u32, table: u64) void {
+        const lw = &self.weights.layers[l];
+        if (self.moe_wmma and (self.dbg_wmma_mask & 1) != 0) {
+            self.pipes.dispatch(cmd, self.pipes.moe_wmma, Q4MoeWmmaPC{
+                .w_tab = self.weights.experts.layer_w13_w_table(l),
+                .s_tab = self.weights.experts.layer_w13_s_table(l),
+                .exp_sc = lw.w13_exp_scales,
+                .x_addr = self.sub_in_h,
+                .table = table,
+                .out_addr = self.moe_act_h,
+                .mode = 1,
+                .n_tok = NT,
+            }, 2 * q4c.moe_intermediate_dim / 64, q4c.expert_count, 1);
+        } else {
+            self.pipes.dispatch(cmd, self.pipes.moe_b64, Q4MoeB64PC{
+                .a0 = self.weights.experts.layer_w13_w_table(l),
+                .a1 = self.weights.experts.layer_w13_s_table(l),
+                .a2 = lw.w13_exp_scales,
+                .a3 = self.sub_in_h,
+                .a4 = table,
+                .a5 = self.moe_act_h,
+                .mode = 1,
+                .n_tok = NT,
+            }, 240, 1, 1);
+        }
+    }
+
+    /// Routed down_proj over an NT-token ExpertTable -> sub_out [NT, 2048] F32 (ends with a barrier).
+    fn rec_routed_down(self: *const Qwen4Engine, cmd: vk.VkCommandBuffer, l: u32, NT: u32, table: u64) void {
+        const lw = &self.weights.layers[l];
+        if (self.moe_wmma and (self.dbg_wmma_mask & 2) != 0) {
+            var c0: u32 = 0;
+            while (c0 < q4c.hidden_dim) : (c0 += 512) {
+                self.pipes.dispatch(cmd, self.pipes.moe_wmma, Q4MoeWmmaPC{
+                    .w_tab = self.weights.experts.layer_w2_w_table(l),
+                    .s_tab = self.weights.experts.layer_w2_s_table(l),
+                    .exp_sc = lw.w2_exp_scales,
+                    .x_addr = self.moe_act_h,
+                    .table = table,
+                    .out_addr = self.moe_dslot,
+                    .mode = 2,
+                    .n_tok = NT,
+                    .chunk0 = c0,
+                }, 512 / 64, q4c.expert_count, 1);
+                self.ctx.cmd_compute_barrier(cmd);
+                self.pipes.dispatch(cmd, self.pipes.moe_wmma, Q4MoeWmmaPC{
+                    .w_tab = 0,
+                    .s_tab = 0,
+                    .exp_sc = 0,
+                    .x_addr = self.moe_dslot,
+                    .table = table,
+                    .out_addr = self.sub_out,
+                    .mode = 4,
+                    .n_tok = NT,
+                    .chunk0 = c0,
+                }, NT * 512 / 256, 1, 1);
+                self.ctx.cmd_compute_barrier(cmd);
+            }
+        } else {
+            self.pipes.dispatch(cmd, self.pipes.moe_b64, Q4MoeB64PC{
+                .a0 = self.weights.experts.layer_w2_w_table(l),
+                .a1 = self.weights.experts.layer_w2_s_table(l),
+                .a2 = lw.w2_exp_scales,
+                .a3 = self.moe_act_h,
+                .a4 = table,
+                .a5 = self.sub_out,
+                .mode = 2,
+                .n_tok = NT,
+            }, q4c.hidden_dim / 16, 1, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+        }
+    }
+
+    /// Routed experts (indirect LRU table) + shared expert down_proj for one layer.
+    fn rec_mlp_experts(self: *const Qwen4Engine, cmd: vk.VkCommandBuffer, l: u32, B: u32, prof: ?*Q4StageProfiler) void {
+        const lw = &self.weights.layers[l];
+        // Routed MoE gate+up (indirect LRU table!) + shared expert down_proj in parallel!
+        if (B == 64) {
+            self.rec_routed_up(cmd, l, 64, self.expert_groups);
+        } else {
+            self.pipes.dispatch(cmd, self.pipes.moe_up.pair(B), kernels.MoeUpPC{
+                .w_addr = 0,
+                .s_addr = 0,
+                .exp_sc_addr = lw.w13_exp_scales,
+                .x_h_addr = self.sub_in_h,
+                .groups_addr = self.expert_groups,
+                .out_act_h_addr = self.moe_act_h,
+                .B = B,
+                .n_lo = 0,
+                .w_hi_addr = self.weights.experts.layer_w13_w_table(l),
+                .s_hi_addr = self.weights.experts.layer_w13_s_table(l),
+            }, 240, 1, 1);
+        }
+        self.pipes.cmd_linear(cmd, &lw.shared_down, self.shared_act_h, self.shared_down, B, false);
+        self.ctx.cmd_compute_barrier(cmd);
+        prof_mark(prof, cmd, .moe_up);
+
+        // Routed MoE down_proj (indirect LRU table!) -> sub_out
+        if (B == 64) {
+            self.rec_routed_down(cmd, l, 64, self.expert_groups);
+        } else {
+            self.pipes.dispatch(cmd, self.pipes.moe_down.pair(B), kernels.MoeDownPC{
+                .w_addr = 0,
+                .s_addr = 0,
+                .exp_sc_addr = lw.w2_exp_scales,
+                .act_h_addr = self.moe_act_h,
+                .groups_addr = self.expert_groups,
+                .out_down_addr = self.sub_out,
+                .B = B,
+                .n_lo = 0,
+                .w_hi_addr = self.weights.experts.layer_w2_w_table(l),
+                .s_hi_addr = self.weights.experts.layer_w2_s_table(l),
+            }, q4c.hidden_dim / 16, 1, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+        }
+        prof_mark(prof, cmd, .moe_down);
+    }
+
+    /// Fused shared-expert add + HC residual inject + optional post-layer DFlash2 taps.
+    fn rec_mlp_post(self: *const Qwen4Engine, cmd: vk.VkCommandBuffer, l: u32, B: u32, prof: ?*Q4StageProfiler) void {
+        const tap_idx_opt = if (self.dflash != null) find_dflash_tap_idx(l) else null;
+        // Fused gated shared-expert add + HC residual inject (eliminates 40 dispatches + 40 barriers!)
+        self.record_hc_inject(cmd, B, true);
+        prof_mark(prof, cmd, .hc_inject);
+
+        // Optional post-layer DFlash2 tap (for non-default diagnostic modes)
+        if (self.dflash) |df| {
+            if (tap_idx_opt) |ti| {
+                if (df.tap_after_layer and df.tap_mode != 2 and df.tap_mode != 4) {
+                    if (df.tap_mode == 5) {
+                        self.record_hc_read(cmd, &self.weights.final_hc, B, false);
+                        self.emit_dflash_tap(cmd, df, B, ti, self.sub_in_h);
+                    } else {
+                        self.emit_dflash_tap(cmd, df, B, ti, self.hyper);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Layer-major super-chunk prefill: sc_S sub-chunks of 64 tokens. Per layer, the attention/GDN blocks and
+    /// MLP routing run per sub-chunk in order (exact B=64 numerics, sequential recurrent/KV state), then ONE
+    /// routed-expert pass covers all sc_S * 64 tokens so each expert matrix is streamed once per layer.
+    fn record_superchunk(self: *const Qwen4Engine, cmd: vk.VkCommandBuffer, S: u32, prof: ?*Q4StageProfiler) void {
+        const N: u32 = 64 * S;
+        const bi: vk.VkCommandBufferBeginInfo = .{};
+        tiger.assert_vk(self.ctx.vkResetCommandBuffer(cmd, 0));
+        tiger.assert_vk(self.ctx.vkBeginCommandBuffer(cmd, &bi));
+        if (prof) |pr| pr.begin(cmd);
+
+        var s: u32 = 0;
+        while (s < S) : (s += 1) {
+            const v = self.sc_view(s);
+            v.rec_embed(cmd, 64, null);
+        }
+        prof_mark(prof, cmd, .embed);
+
+        var l: u32 = 0;
+        while (l < q4c.layer_count) : (l += 1) {
+            const lw = &self.weights.layers[l];
+            s = 0;
+            while (s < S) : (s += 1) {
+                const v = self.sc_view(s);
+                v.rec_attn_block(cmd, l, 64, false, null);
+            }
+            prof_mark(prof, cmd, .gdn_state);
+            const log_l = self.routed_log_buf.address + @as(u64, l) * N * q4c.top_k_experts * 4;
+            s = 0;
+            while (s < S) : (s += 1) {
+                const v = self.sc_view(s);
+                v.rec_mlp_pre(cmd, l, 64, null, log_l + @as(u64, s) * 64 * q4c.top_k_experts * 4, false);
+            }
+            prof_mark(prof, cmd, .router_sh);
+
+            // N-token ExpertTable (ascending (token, slot) order == per-chunk order)
+            self.pipes.dispatch(cmd, self.pipes.moe_b64, Q4MoeB64PC{
+                .a0 = log_l,
+                .a1 = self.router_w,
+                .a2 = self.expert_table_sc,
+                .a3 = 0,
+                .a4 = 0,
+                .a5 = 0,
+                .mode = 3,
+                .n_tok = N,
+            }, 1, 1, 1);
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .route_topk);
+
+            // Routed gate+up over all N tokens + per-view shared expert down_proj in parallel
+            self.rec_routed_up(cmd, l, N, self.expert_table_sc);
+            s = 0;
+            while (s < S) : (s += 1) {
+                const v = self.sc_view(s);
+                v.pipes.cmd_linear(cmd, &lw.shared_down, v.shared_act_h, v.shared_down, 64, false);
+            }
+            self.ctx.cmd_compute_barrier(cmd);
+            prof_mark(prof, cmd, .moe_up);
+
+            self.rec_routed_down(cmd, l, N, self.expert_table_sc);
+            prof_mark(prof, cmd, .moe_down);
+
+            s = 0;
+            while (s < S) : (s += 1) {
+                const v = self.sc_view(s);
+                v.rec_mlp_post(cmd, l, 64, null);
+            }
+            prof_mark(prof, cmd, .hc_inject);
+        }
+
+        if (self.dflash) |df| {
+            s = 0;
+            while (s < S) : (s += 1) {
+                const v = self.sc_view(s);
+                const d_pos_v = v.ctrl_buf.address + @offsetOf(Qwen4ControlBlock, "pos");
+                df.emit_ctx_append(cmd, 64, &self.pipes.linear, self.pipes.linear_wmma, v.aux_h, d_pos_v, 0);
+            }
+            prof_mark(prof, cmd, .df_ctx);
+        }
+
+        tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
+    }
+
     const PrefillMmPlan = struct {
         active: bool = false,
         vis_slot_map: []const i32 = &.{},
@@ -1469,6 +1744,40 @@ pub const Qwen4Engine = struct {
         mm: PrefillMmPlan,
     ) void {
         var pi: usize = start;
+        if (self.cmd_sc != null and self.use_sc) {
+            for ([_]usize{ self.sc_S, sc_small_S }) |S| {
+                const sc_cmd = if (S == self.sc_S) self.cmd_sc else self.cmd_sc_small;
+                const N: usize = 64 * S;
+                const blocks: [*]Qwen4ControlBlock = @ptrCast(self.ctrl);
+                const ctrl0 = self.ctrl;
+                while (if (run_final_lm) (pi + N < end) else (pi + N <= end)) : (pi += N) {
+                    for (0..S) |si| {
+                        if (si > 0) blocks[si] = ctrl0.*;
+                        self.ctrl = &blocks[si];
+                        const p0: i32 = pos.* + @as(i32, @intCast(si * 64));
+                        self.ctrl.pos = p0;
+                        for (0..64) |b| {
+                            const tok = prompt_ids[pi + si * 64 + b];
+                            self.ctrl.tokens[b] = tok;
+                            self.lookup_idx.push(tok);
+                            self.weights.ple.lookup_token_f16(prev2.*, prev1.*, tok, self.ple_in_h + (si * 64 + b) * q4c.ple_embed_dim);
+                            if (tok == q4c.pad_token_id) {
+                                prev2.* = q4c.pad_token_id;
+                                prev1.* = q4c.pad_token_id;
+                            } else {
+                                prev2.* = prev1.*;
+                                prev1.* = tok;
+                            }
+                        }
+                        self.fill_batch_mrope(mm, pi + si * 64, 64, p0);
+                    }
+                    self.ctrl = ctrl0;
+                    self.ctx.submit_and_wait(sc_cmd);
+                    self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * N * q4c.top_k_experts], @intCast(N));
+                    pos.* += @intCast(N);
+                }
+            }
+        }
         if (self.cmd_b64 != null) {
             while (if (run_final_lm) (pi + 64 < end) else (pi + 64 <= end)) : (pi += 64) {
                 self.ctrl.pos = pos.*;
@@ -2115,15 +2424,29 @@ pub const Qwen4Engine = struct {
                 self.pipes.cmd_linear(cmd, &ple.value_proj, self.ple_in_h_buf.address, self.ple_v, B, false);
                 self.ctx.cmd_compute_barrier(cmd);
                 self.pipes.dispatch(cmd, self.pipes.ple, Q4PlePC{
-                    .a0 = self.ple_k, .a1 = self.ple_v, .a2 = self.hyper, .a3 = ple.norm_key,
-                    .a4 = ple.norm_query, .a5 = ple.norm_conv, .a6 = self.ple_gv, .a7 = self.ple_gvn,
-                    .B = B, .mode = 0,
+                    .a0 = self.ple_k,
+                    .a1 = self.ple_v,
+                    .a2 = self.hyper,
+                    .a3 = ple.norm_key,
+                    .a4 = ple.norm_query,
+                    .a5 = ple.norm_conv,
+                    .a6 = self.ple_gv,
+                    .a7 = self.ple_gvn,
+                    .B = B,
+                    .mode = 0,
                 }, q4c.hc_count, B, 1);
                 self.ctx.cmd_compute_barrier(cmd);
                 self.pipes.dispatch(cmd, self.pipes.ple, Q4PlePC{
-                    .a0 = self.hyper, .a1 = self.ple_gv, .a2 = self.ple_gvn, .a3 = ple.conv1d_w,
-                    .a4 = self.ple_conv_state, .a5 = 0, .a6 = 0, .a7 = 0,
-                    .B = B, .mode = if (verify_mode) 2 else 1,
+                    .a0 = self.hyper,
+                    .a1 = self.ple_gv,
+                    .a2 = self.ple_gvn,
+                    .a3 = ple.conv1d_w,
+                    .a4 = self.ple_conv_state,
+                    .a5 = 0,
+                    .a6 = 0,
+                    .a7 = 0,
+                    .B = B,
+                    .mode = if (verify_mode) 2 else 1,
                 }, q4c.hc_dim / 64, 1, 1);
                 self.ctx.cmd_compute_barrier(cmd);
             }
@@ -2137,14 +2460,33 @@ pub const Qwen4Engine = struct {
                 self.pipes.cmd_linear_bf16(cmd, &g.in_proj_b, self.sub_in_h, self.b_buf, B);
                 self.ctx.cmd_compute_barrier(cmd);
                 self.pipes.dispatch(cmd, self.pipes.gdn, Q4GdnPC{
-                    .a0 = self.qkv_buf, .a1 = g.conv1d_w, .a2 = self.gdn_conv_state[gs], .a3 = self.qkv_conv,
-                    .a4 = 0, .a5 = 0, .a6 = 0, .a7 = 0, .a8 = 0, .a9 = 0, .B = B, .mode = 0,
+                    .a0 = self.qkv_buf,
+                    .a1 = g.conv1d_w,
+                    .a2 = self.gdn_conv_state[gs],
+                    .a3 = self.qkv_conv,
+                    .a4 = 0,
+                    .a5 = 0,
+                    .a6 = 0,
+                    .a7 = 0,
+                    .a8 = 0,
+                    .a9 = 0,
+                    .B = B,
+                    .mode = 0,
                 }, q4c.gdn_conv_dim / 512, 1, 1);
                 self.ctx.cmd_compute_barrier(cmd);
                 self.pipes.dispatch(cmd, self.pipes.gdn, Q4GdnPC{
-                    .a0 = self.qkv_conv, .a1 = self.z_buf, .a2 = self.a_buf, .a3 = self.b_buf,
-                    .a4 = g.a_log, .a5 = g.dt_bias, .a6 = g.norm_w, .a7 = self.gdn_state[gs],
-                    .a8 = self.gdn_out_h, .a9 = 0, .B = B, .mode = 1,
+                    .a0 = self.qkv_conv,
+                    .a1 = self.z_buf,
+                    .a2 = self.a_buf,
+                    .a3 = self.b_buf,
+                    .a4 = g.a_log,
+                    .a5 = g.dt_bias,
+                    .a6 = g.norm_w,
+                    .a7 = self.gdn_state[gs],
+                    .a8 = self.gdn_out_h,
+                    .a9 = 0,
+                    .B = B,
+                    .mode = 1,
                 }, q4c.gdn_v_heads, 1, 1);
                 self.ctx.cmd_compute_barrier(cmd);
                 self.pipes.cmd_linear(cmd, &g.out_proj, self.gdn_out_h, self.sub_out, B, false);
@@ -2152,45 +2494,104 @@ pub const Qwen4Engine = struct {
             } else {
                 const qs = q4c.qsa_slot_of_layer(l);
                 const q = &lw.qsa;
-                const kv_fmt_u32: u32 = @intFromEnum(self.kv_format);
+                const kv_fmt_u32: u32 = @backingInt(self.kv_format);
                 self.pipes.cmd_linear(cmd, &q.q_proj, self.sub_in_h, self.qkv_buf, B, false);
                 self.pipes.cmd_linear(cmd, &q.k_proj, self.sub_in_h, self.qsa_k, B, false);
                 self.pipes.cmd_linear(cmd, &q.v_proj, self.sub_in_h, self.qsa_v, B, false);
                 self.pipes.cmd_linear(cmd, &q.idx_qk_proj, self.sub_in_h, self.idx_qk, B, false);
                 self.ctx.cmd_compute_barrier(cmd);
                 self.pipes.dispatch(cmd, self.pipes.qsa_prep, Q4QsaPrepPC{
-                    .a0 = self.qkv_buf, .a1 = self.qsa_k, .a2 = self.qsa_v, .a3 = q.q_norm, .a4 = q.k_norm,
-                    .a5 = self.qsa_q, .a6 = self.qsa_gate, .a7 = self.qsa_k_cache[qs], .a8 = self.qsa_v_cache[qs],
-                    .a9 = d_pos_addr, .B = B, .cap = self.ctx_cap, .mode = 0, .kv_fmt = kv_fmt_u32,
+                    .a0 = self.qkv_buf,
+                    .a1 = self.qsa_k,
+                    .a2 = self.qsa_v,
+                    .a3 = q.q_norm,
+                    .a4 = q.k_norm,
+                    .a5 = self.qsa_q,
+                    .a6 = self.qsa_gate,
+                    .a7 = self.qsa_k_cache[qs],
+                    .a8 = self.qsa_v_cache[qs],
+                    .a9 = d_pos_addr,
+                    .B = B,
+                    .cap = self.ctx_cap,
+                    .mode = 0,
+                    .kv_fmt = kv_fmt_u32,
                 }, q4c.head_count + q4c.kv_head_count, B, 1);
                 self.pipes.dispatch(cmd, self.pipes.qsa_prep, Q4QsaPrepPC{
-                    .a0 = self.idx_qk, .a1 = q.idx_q_norm, .a2 = q.idx_k_norm, .a3 = self.idx_q,
-                    .a4 = self.qsa_idx_tail[qs], .a5 = self.qsa_idx_k_cache[qs], .a6 = d_pos_addr,
-                    .a7 = 0, .a8 = 0, .a9 = 0, .B = B, .cap = self.ctx_cap, .mode = 1, .kv_fmt = kv_fmt_u32,
+                    .a0 = self.idx_qk,
+                    .a1 = q.idx_q_norm,
+                    .a2 = q.idx_k_norm,
+                    .a3 = self.idx_q,
+                    .a4 = self.qsa_idx_tail[qs],
+                    .a5 = self.qsa_idx_k_cache[qs],
+                    .a6 = d_pos_addr,
+                    .a7 = 0,
+                    .a8 = 0,
+                    .a9 = 0,
+                    .B = B,
+                    .cap = self.ctx_cap,
+                    .mode = 1,
+                    .kv_fmt = kv_fmt_u32,
                 }, 1, 1, 1);
                 self.ctx.cmd_compute_barrier(cmd);
                 const score_wgs: u32 = @min((self.ctx_cap / 4 + 3) / 4, 256);
                 self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
-                    .a0 = self.idx_q, .a1 = self.qsa_idx_k_cache[qs], .a2 = self.idx_scores, .a3 = d_pos_addr,
-                    .a4 = 0, .a5 = 0, .a6 = 0, .B = B, .cap = self.ctx_cap, .mode = 0, .kv_fmt = kv_fmt_u32,
+                    .a0 = self.idx_q,
+                    .a1 = self.qsa_idx_k_cache[qs],
+                    .a2 = self.idx_scores,
+                    .a3 = d_pos_addr,
+                    .a4 = 0,
+                    .a5 = 0,
+                    .a6 = 0,
+                    .B = B,
+                    .cap = self.ctx_cap,
+                    .mode = 0,
+                    .kv_fmt = kv_fmt_u32,
                 }, score_wgs, (B + 3) / 4, 1);
                 self.ctx.cmd_compute_barrier(cmd);
                 self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
-                    .a0 = self.idx_scores, .a1 = self.idx_sel, .a2 = d_pos_addr,
-                    .a3 = 0, .a4 = 0, .a5 = 0, .a6 = 0, .B = B, .cap = self.ctx_cap, .mode = 1, .kv_fmt = kv_fmt_u32,
+                    .a0 = self.idx_scores,
+                    .a1 = self.idx_sel,
+                    .a2 = d_pos_addr,
+                    .a3 = 0,
+                    .a4 = 0,
+                    .a5 = 0,
+                    .a6 = 0,
+                    .B = B,
+                    .cap = self.ctx_cap,
+                    .mode = 1,
+                    .kv_fmt = kv_fmt_u32,
                 }, B, 1, 1);
                 self.ctx.cmd_compute_barrier(cmd);
                 const n_splits: u32 = if (B == 1) 16 else if (B <= 4) 8 else if (B <= 8) 4 else 1;
                 self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
-                    .a0 = self.qsa_q, .a1 = self.qsa_gate, .a2 = self.qsa_k_cache[qs], .a3 = self.qsa_v_cache[qs],
-                    .a4 = self.idx_sel, .a5 = if (n_splits == 1) self.qsa_attn_h else self.qsa_split_buf, .a6 = d_pos_addr,
-                    .B = B, .cap = self.ctx_cap, .mode = 2, .kv_fmt = kv_fmt_u32, .n_splits = n_splits,
+                    .a0 = self.qsa_q,
+                    .a1 = self.qsa_gate,
+                    .a2 = self.qsa_k_cache[qs],
+                    .a3 = self.qsa_v_cache[qs],
+                    .a4 = self.idx_sel,
+                    .a5 = if (n_splits == 1) self.qsa_attn_h else self.qsa_split_buf,
+                    .a6 = d_pos_addr,
+                    .B = B,
+                    .cap = self.ctx_cap,
+                    .mode = 2,
+                    .kv_fmt = kv_fmt_u32,
+                    .n_splits = n_splits,
                 }, q4c.kv_head_count * n_splits, B, 1);
                 self.ctx.cmd_compute_barrier(cmd);
                 if (n_splits > 1) {
                     self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
-                        .a0 = self.qsa_split_buf, .a1 = self.qsa_gate, .a2 = self.qsa_attn_h,
-                        .a3 = 0, .a4 = 0, .a5 = 0, .a6 = 0, .B = B, .cap = self.ctx_cap, .mode = 3, .kv_fmt = kv_fmt_u32, .n_splits = n_splits,
+                        .a0 = self.qsa_split_buf,
+                        .a1 = self.qsa_gate,
+                        .a2 = self.qsa_attn_h,
+                        .a3 = 0,
+                        .a4 = 0,
+                        .a5 = 0,
+                        .a6 = 0,
+                        .B = B,
+                        .cap = self.ctx_cap,
+                        .mode = 3,
+                        .kv_fmt = kv_fmt_u32,
+                        .n_splits = n_splits,
                     }, q4c.head_count, B, 1);
                     self.ctx.cmd_compute_barrier(cmd);
                 }
@@ -2204,25 +2605,47 @@ pub const Qwen4Engine = struct {
             self.ctx.cmd_compute_barrier(cmd);
             const log_addr = self.routed_log_buf.address + @as(u64, l) * B * q4c.top_k_experts * 4;
             self.pipes.dispatch(cmd, self.pipes.route_topk, Q4RoutePC{
-                .logits_addr = self.router_logits, .out_ids_addr = log_addr, .out_w_addr = self.router_w,
-                .groups_addr = self.expert_groups, .B = B,
+                .logits_addr = self.router_logits,
+                .out_ids_addr = log_addr,
+                .out_w_addr = self.router_w,
+                .groups_addr = self.expert_groups,
+                .B = B,
             }, 1, 1, 1);
             self.pipes.dispatch(cmd, self.pipes.ops, Q4OpsPC{
-                .a0 = self.sub_in_h, .a1 = lw.shared_expert_gate, .a2 = self.shared_gu, .a3 = self.shared_act_h,
-                .B = B, .N = 0, .mode = 5,
+                .a0 = self.sub_in_h,
+                .a1 = lw.shared_expert_gate,
+                .a2 = self.shared_gu,
+                .a3 = self.shared_act_h,
+                .B = B,
+                .N = 0,
+                .mode = 5,
             }, B, 1, 1);
             self.ctx.cmd_compute_barrier(cmd);
             self.pipes.dispatch(cmd, self.pipes.moe_up.pair(B), kernels.MoeUpPC{
-                .w_addr = 0, .s_addr = 0, .exp_sc_addr = lw.w13_exp_scales, .x_h_addr = self.sub_in_h,
-                .groups_addr = self.expert_groups, .out_act_h_addr = self.moe_act_h, .B = B, .n_lo = 0,
-                .w_hi_addr = self.weights.experts.layer_w13_w_table(l), .s_hi_addr = self.weights.experts.layer_w13_s_table(l),
+                .w_addr = 0,
+                .s_addr = 0,
+                .exp_sc_addr = lw.w13_exp_scales,
+                .x_h_addr = self.sub_in_h,
+                .groups_addr = self.expert_groups,
+                .out_act_h_addr = self.moe_act_h,
+                .B = B,
+                .n_lo = 0,
+                .w_hi_addr = self.weights.experts.layer_w13_w_table(l),
+                .s_hi_addr = self.weights.experts.layer_w13_s_table(l),
             }, 240, 1, 1);
             self.pipes.cmd_linear(cmd, &lw.shared_down, self.shared_act_h, self.shared_down, B, false);
             self.ctx.cmd_compute_barrier(cmd);
             self.pipes.dispatch(cmd, self.pipes.moe_down.pair(B), kernels.MoeDownPC{
-                .w_addr = 0, .s_addr = 0, .exp_sc_addr = lw.w2_exp_scales, .act_h_addr = self.moe_act_h,
-                .groups_addr = self.expert_groups, .out_down_addr = self.sub_out, .B = B, .n_lo = 0,
-                .w_hi_addr = self.weights.experts.layer_w2_w_table(l), .s_hi_addr = self.weights.experts.layer_w2_s_table(l),
+                .w_addr = 0,
+                .s_addr = 0,
+                .exp_sc_addr = lw.w2_exp_scales,
+                .act_h_addr = self.moe_act_h,
+                .groups_addr = self.expert_groups,
+                .out_down_addr = self.sub_out,
+                .B = B,
+                .n_lo = 0,
+                .w_hi_addr = self.weights.experts.layer_w2_w_table(l),
+                .s_hi_addr = self.weights.experts.layer_w2_s_table(l),
             }, q4c.hidden_dim / 16, 1, 1);
             self.ctx.cmd_compute_barrier(cmd);
             self.record_hc_inject(cmd, B, true);
@@ -2230,6 +2653,216 @@ pub const Qwen4Engine = struct {
     }
 
     /// Stage-by-stage latency profiler for Qwen4-35B-A3B + DFlash2 on RX 7800 XT!
+    /// Track 6 parity + speed check: prefill the same prompt through the 64-token path and the layer-major
+    /// super-chunk path (cold prefix cache each time), then compare recurrent state bytes and the next token.
+    pub fn sc_check(self: *Qwen4Engine, prompt_ids: []const i32) void {
+        if (self.cmd_sc == null) {
+            tiger.print_stdout("[sccheck] super-chunk prefill unavailable (no cooperative matrix)\n", .{});
+            return;
+        }
+        const n: usize = @intCast(self.state_buf.size);
+        const st_s = tiger.alloc_host_zeroed(u8, n);
+        defer tiger.free_host_slice(u8, st_s);
+        const st_a = tiger.alloc_host_zeroed(u8, n);
+        defer tiger.free_host_slice(u8, st_a);
+        const st_b = tiger.alloc_host_zeroed(u8, n);
+        defer tiger.free_host_slice(u8, st_b);
+        var out_s: [128]i32 = @splat(0);
+        var out_a: [128]i32 = @splat(0);
+        var out_b: [128]i32 = @splat(0);
+        const np: f64 = @floatFromInt(prompt_ids.len);
+        tiger.print_stdout("[sccheck] prompt={d} S={d} (N={d})\n", .{ prompt_ids.len, self.sc_S, 64 * self.sc_S });
+
+        // Warm the LRU expert cache once so all timed runs see the same residency regime.
+        self.use_sc = false;
+        self.invalidate_prefix_cache();
+        _ = self.generate(prompt_ids, 1, 0, &out_s, null, null);
+
+        // (1) Legacy scalar MoE, 64-token chunks (reference numerics)
+        const had_wmma = self.moe_wmma;
+        self.moe_wmma = false;
+        self.re_record_all();
+        self.invalidate_prefix_cache();
+        const rs = self.generate(prompt_ids, 1, 0, &out_s, null, null);
+        self.copy_gpu_to_host(self.state_buf, st_s);
+        self.moe_wmma = had_wmma;
+        self.re_record_all();
+
+        // (2) Current MoE kernels, 64-token chunks
+        self.invalidate_prefix_cache();
+        const ra = self.generate(prompt_ids, 1, 0, &out_a, null, null);
+        self.copy_gpu_to_host(self.state_buf, st_a);
+
+        // (3) Current MoE kernels, layer-major super-chunks
+        self.use_sc = true;
+        self.invalidate_prefix_cache();
+        const rb = self.generate(prompt_ids, 1, 0, &out_b, null, null);
+        self.copy_gpu_to_host(self.state_buf, st_b);
+
+        const Cmp = struct {
+            fn run(x: []const u8, y: []const u8) struct { bytes: usize, max_abs: f32, rel: f32 } {
+                var db: usize = 0;
+                for (x, y) |p, q| {
+                    if (p != q) db += 1;
+                }
+                const fx: []const f32 = @as([*]const f32, @ptrCast(@alignCast(x.ptr)))[0 .. x.len / 4];
+                const fy: []const f32 = @as([*]const f32, @ptrCast(@alignCast(y.ptr)))[0 .. y.len / 4];
+                var ma: f32 = 0.0;
+                var num: f64 = 0.0;
+                var den: f64 = 0.0;
+                for (fx, fy) |p, q| {
+                    const d = @abs(p - q);
+                    if (d > ma) ma = d;
+                    num += @as(f64, d) * d;
+                    den += @as(f64, p) * p;
+                }
+                return .{ .bytes = db, .max_abs = ma, .rel = @floatCast(@sqrt(num / @max(den, 1e-30))) };
+            }
+        };
+        tiger.print_stdout("[sccheck] scalar  B=64:  prefill={d:.1} ms ({d:.1} tok/s) next_tok={d}\n", .{ rs.prefill_ms, np * 1000.0 / @max(rs.prefill_ms, 0.01), out_s[0] });
+        tiger.print_stdout("[sccheck] {s}  B=64:  prefill={d:.1} ms ({d:.1} tok/s) next_tok={d}\n", .{ if (self.moe_wmma) "wmma  " else "scalar", ra.prefill_ms, np * 1000.0 / @max(ra.prefill_ms, 0.01), out_a[0] });
+        tiger.print_stdout("[sccheck] {s}  super: prefill={d:.1} ms ({d:.1} tok/s) next_tok={d}\n", .{ if (self.moe_wmma) "wmma  " else "scalar", rb.prefill_ms, np * 1000.0 / @max(rb.prefill_ms, 0.01), out_b[0] });
+        const c_ab = Cmp.run(st_a, st_b);
+        tiger.print_stdout("[sccheck] B=64 vs super-chunk: differing bytes {d}/{d} max|d|={e} -> {s}\n", .{ c_ab.bytes, n, c_ab.max_abs, if (c_ab.bytes == 0 and out_a[0] == out_b[0]) "BIT-EXACT" else "MISMATCH" });
+        const c_sa = Cmp.run(st_s, st_a);
+        tiger.print_stdout("[sccheck] scalar vs current MoE (B=64): rel_l2(state)={e} max|d|={e} next_tok {s}\n", .{ c_sa.rel, c_sa.max_abs, if (out_s[0] == out_a[0]) "same" else "DIFFERENT" });
+
+        // Single-layer MoE kernel check on identical inputs: run one B=64 chunk so moe_act_h / sub_in_h /
+        // expert_groups hold layer 39's routed data, then compare scalar vs WMMA gate+up and down outputs.
+        {
+            for (0..64) |b| self.ctrl.tokens[b] = prompt_ids[b % prompt_ids.len];
+            self.ctrl.pos = 0;
+            self.reset_state();
+            self.ctx.submit_and_wait(self.cmd_b64);
+            const L: u32 = q4c.layer_count - 1;
+            const nout: usize = 64 * q4c.hidden_dim;
+            const nact: usize = 64 * q4c.top_k_experts * q4c.moe_intermediate_dim;
+            const ref_out = tiger.alloc_host_zeroed(f32, nout);
+            defer tiger.free_host_slice(f32, ref_out);
+            const got_out = tiger.alloc_host_zeroed(f32, nout);
+            defer tiger.free_host_slice(f32, got_out);
+            const ref_act = tiger.alloc_host_zeroed(u16, nact);
+            defer tiger.free_host_slice(u16, ref_act);
+            const got_act = tiger.alloc_host_zeroed(u16, nact);
+            defer tiger.free_host_slice(u16, got_act);
+            const dcmd = self.ctx.alloc_command_buffer();
+            defer self.ctx.vkFreeCommandBuffers(self.ctx.device, self.ctx.cmd_pool, 1, &.{dcmd});
+            const Run = struct {
+                fn go(eng: *Qwen4Engine, c: vk.VkCommandBuffer, wmma: bool, up: bool, l: u32) void {
+                    const bi: vk.VkCommandBufferBeginInfo = .{};
+                    tiger.assert_vk(eng.ctx.vkResetCommandBuffer(c, 0));
+                    tiger.assert_vk(eng.ctx.vkBeginCommandBuffer(c, &bi));
+                    const saved = eng.moe_wmma;
+                    const saved_mask = eng.dbg_wmma_mask;
+                    eng.moe_wmma = wmma;
+                    eng.dbg_wmma_mask = 3;
+                    if (up) {
+                        eng.rec_routed_up(c, l, 64, eng.expert_groups);
+                        eng.ctx.cmd_compute_barrier(c);
+                    } else {
+                        eng.rec_routed_down(c, l, 64, eng.expert_groups);
+                    }
+                    eng.moe_wmma = saved;
+                    eng.dbg_wmma_mask = saved_mask;
+                    tiger.assert_vk(eng.ctx.vkEndCommandBuffer(c));
+                    eng.ctx.submit_and_wait(c);
+                }
+            };
+            const act_bytes: u64 = nact * 2;
+            const out_bytes: u64 = nout * 4;
+            _ = act_bytes;
+            Run.go(self, dcmd, false, true, L);
+            self.copy_addr_to_host(self.moe_act_h, std.mem.sliceAsBytes(ref_act));
+            Run.go(self, dcmd, true, true, L);
+            self.copy_addr_to_host(self.moe_act_h, std.mem.sliceAsBytes(got_act));
+            Run.go(self, dcmd, false, false, L);
+            self.copy_addr_to_host(self.sub_out, std.mem.sliceAsBytes(ref_out));
+            Run.go(self, dcmd, true, false, L);
+            self.copy_addr_to_host(self.sub_out, std.mem.sliceAsBytes(got_out));
+            _ = out_bytes;
+            var num: f64 = 0.0;
+            var den: f64 = 0.0;
+            for (ref_act, got_act) |a, b| {
+                const fa: f64 = @floatCast(@as(f16, @bitCast(a)));
+                const fb: f64 = @floatCast(@as(f16, @bitCast(b)));
+                num += (fa - fb) * (fa - fb);
+                den += fa * fa;
+            }
+            tiger.print_stdout("[sccheck] L{d} gate+up  scalar vs wmma rel_l2={e}\n", .{ L, @sqrt(num / @max(den, 1e-30)) });
+            num = 0.0;
+            den = 0.0;
+            for (ref_out, got_out) |a, b| {
+                num += @as(f64, a - b) * (a - b);
+                den += @as(f64, a) * a;
+            }
+            tiger.print_stdout("[sccheck] L{d} down     scalar vs wmma rel_l2={e}  ref[0..4]={d:.4} {d:.4} {d:.4} {d:.4} got={d:.4} {d:.4} {d:.4} {d:.4}\n", .{ L, @sqrt(num / @max(den, 1e-30)), ref_out[0], ref_out[1], ref_out[2], ref_out[3], got_out[0], got_out[1], got_out[2], got_out[3] });
+        }
+
+        // Coarse per-layer stage profile of one super-chunk over the prompt's first N real tokens.
+        const N: usize = 64 * @as(usize, self.sc_S);
+        if (prompt_ids.len < N) return;
+        const qp_ci: vk.VkQueryPoolCreateInfo = .{ .queryType = vk.VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2048 };
+        var pool: vk.VkQueryPool = vk.VK_NULL_HANDLE;
+        tiger.assert_vk(self.ctx.vkCreateQueryPool(self.ctx.device, &qp_ci, null, &pool));
+        defer self.ctx.vkDestroyQueryPool(self.ctx.device, pool, null);
+        const pcmd = self.ctx.alloc_command_buffer();
+        defer self.ctx.vkFreeCommandBuffers(self.ctx.device, self.ctx.cmd_pool, 1, &.{pcmd});
+        var prof: Q4StageProfiler = .{ .ctx = self.ctx, .pool = pool };
+        self.record_superchunk(pcmd, self.sc_S, &prof);
+        const blocks: [*]Qwen4ControlBlock = @ptrCast(self.ctrl);
+        const ctrl0 = self.ctrl;
+        for (0..self.sc_S) |si| {
+            if (si > 0) blocks[si] = ctrl0.*;
+            blocks[si].pos = @intCast(si * 64);
+            for (0..64) |b| blocks[si].tokens[b] = prompt_ids[si * 64 + b];
+        }
+        var ts: [2048]u64 = @splat(0);
+        const ex = &self.weights.experts;
+        const tab_elems: usize = @as(usize, q4c.layer_count) * q4c.expert_count * 4;
+        const saved_tab = tiger.alloc_host_zeroed(u64, tab_elems);
+        defer tiger.free_host_slice(u64, saved_tab);
+        @memcpy(saved_tab, ex.table_u64[0..tab_elems]);
+        for (0..3) |run| {
+            if (run == 2) {
+                // Timing-only upper bound: alias every cold (DDR5) expert to a VRAM-resident expert of its layer.
+                const stride: usize = @as(usize, q4c.layer_count) * q4c.expert_count;
+                for (0..q4c.layer_count) |li| {
+                    var hot: usize = 0;
+                    while (!ex.is_in_vram[li][hot]) hot += 1;
+                    for (0..q4c.expert_count) |e| {
+                        if (ex.is_in_vram[li][e]) continue;
+                        for (0..4) |t| ex.table_u64[t * stride + li * q4c.expert_count + e] = ex.table_u64[t * stride + li * q4c.expert_count + hot];
+                    }
+                }
+                tiger.print_stdout("[sccheck] run 2 = ALL-VRAM timing bound (cold experts aliased, numerics invalid)\n", .{});
+            }
+            self.reset_state();
+            const wt0 = tiger.clock_monotonic_ns();
+            self.ctx.submit_and_wait(pcmd);
+            const wall_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - wt0)) / 1_000_000.0;
+            tiger.assert_vk(self.ctx.vkGetQueryPoolResults(self.ctx.device, pool, 0, prof.n_queries, prof.n_queries * @sizeOf(u64), &ts, @sizeOf(u64), vk.VK_QUERY_RESULT_64_BIT | vk.VK_QUERY_RESULT_WAIT_BIT));
+            var sums: [q4_stage_count]f64 = @splat(0.0);
+            var qi: u32 = 1;
+            while (qi < prof.n_queries) : (qi += 1) sums[prof.stage_ids[qi]] += @as(f64, @floatFromInt(ts[qi] - ts[qi - 1]));
+            const scale = wall_ms / @max(@as(f64, @floatFromInt(ts[prof.n_queries - 1] - ts[0])), 1.0);
+            tiger.print_stdout("[sccheck] profile run {d}: {d:.1} ms for {d} tok ({d:.1} tok/s)\n", .{ run, wall_ms, N, @as(f64, @floatFromInt(N)) * 1000.0 / wall_ms });
+            const names = [_]struct { id: Q4StageId, n: []const u8 }{
+                .{ .id = .embed, .n = "embed" },                 .{ .id = .gdn_state, .n = "attn+gdn (S views)" },
+                .{ .id = .router_sh, .n = "hc_read+route (S)" }, .{ .id = .route_topk, .n = "expert table" },
+                .{ .id = .moe_up, .n = "moe_up (N) + sh_dn" },   .{ .id = .moe_down, .n = "moe_down (N)" },
+                .{ .id = .hc_inject, .n = "inject+taps (S)" },   .{ .id = .df_ctx, .n = "dflash ctx (S)" },
+            };
+            for (names) |nm| {
+                const ms = sums[@backingInt(nm.id)] * scale;
+                tiger.print_stdout("    {s: <20} {d: >8.1} ms ({d: >5.1}%)\n", .{ nm.n, ms, 100.0 * ms / @max(wall_ms, 0.001) });
+            }
+        }
+        @memcpy(ex.table_u64[0..tab_elems], saved_tab);
+        self.ctrl = ctrl0;
+        self.reset_state();
+        self.invalidate_prefix_cache();
+    }
+
     pub fn profile_stages(self: *Qwen4Engine, prompt_ids: []const i32) void {
         var out_buf: [128]i32 = @splat(0);
         // Warm up LRU cache first
@@ -2305,11 +2938,11 @@ pub const Qwen4Engine = struct {
 
         // Detailed GPU-timestamped per-stage breakdown!
         const stage_names = [q4_stage_count][]const u8{
-            "embed", "ple", "hc_read", "hc_inject",
-            "gdn_proj", "gdn_conv", "gdn_state",
-            "qsa_proj", "qsa_prep", "qsa_idx_score", "qsa_idx_top512", "qsa_attn",
-            "router_sh", "route_topk", "moe_up", "moe_down", "shared_add",
-            "df_ctx", "lm_head",
+            "embed",      "ple",           "hc_read",        "hc_inject",
+            "gdn_proj",   "gdn_conv",      "gdn_state",      "qsa_proj",
+            "qsa_prep",   "qsa_idx_score", "qsa_idx_top512", "qsa_attn",
+            "router_sh",  "route_topk",    "moe_up",         "moe_down",
+            "shared_add", "df_ctx",        "lm_head",
         };
         const qp_ci: vk.VkQueryPoolCreateInfo = .{
             .queryType = vk.VK_QUERY_TYPE_TIMESTAMP,

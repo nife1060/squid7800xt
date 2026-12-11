@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
 
 // Qwen4-35B-A3B Batched B=64 MoE Prefill Shader (3 modes, Wave64, indirect LRU table):
@@ -13,7 +14,7 @@
 // mode == 0: route_b64_par (Grid=(64,1,1), Local=256) -> ALL 64 tokens softmax+top-8 in parallel!
 // mode == 3: route_b64_tbl (Grid=(1,1,1), Local=256)  -> zero-barrier LDS scatter into ExpertTable64!
 // mode == 1: moe_up_b64    (Grid=(240,1,1), Local=256)-> persistent SwiGLU over active experts x 64 tiles (4 toks/pass)
-// mode == 2: moe_down_b64  (Grid=(128,1,1), Local=256)-> zero-atomic LDS s_out[64][16] reduction across active experts
+// mode == 2: moe_down      (Grid=(128,1,1), Local=256)-> one writer per (token,row), expert-ordered global accumulation
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,7 +26,7 @@ layout(push_constant) uniform PC {
     uint64_t a4; // mode1/2: groups_addr
     uint64_t a5; // mode1: out_act_h      | mode2: out_down[64,2048]
     uint mode;
-    uint pad;
+    uint n_tok; // 0 => 64 (legacy B=64 chunk); otherwise any multiple of 64 (layer-major super-chunk)
 } pc;
 
 const uint B64 = 64u;
@@ -34,14 +35,16 @@ const uint Q4_TOPK = 8u;
 const uint Q4_HIDDEN = 2048u;
 const uint Q4_INTER = 512u;
 
+// ExpertTable layout is strided by NT (tokens per call): [count 256][tok 256*NT][slot 256*NT][rw 256*NT].
+// NT == 64 reproduces the original ExpertTable64 offsets exactly.
+uint NT_tokens() { return (pc.n_tok == 0u) ? B64 : pc.n_tok; }
 const uint OFF_COUNT = 0u;
 const uint OFF_TOK   = Q4_EXPERTS;
-const uint OFF_SLOT  = Q4_EXPERTS + Q4_EXPERTS * B64;
-const uint OFF_RW    = Q4_EXPERTS + 2u * Q4_EXPERTS * B64;
+uint OFF_SLOT_of(uint NT) { return Q4_EXPERTS + Q4_EXPERTS * NT; }
+uint OFF_RW_of(uint NT)   { return Q4_EXPERTS + 2u * Q4_EXPERTS * NT; }
 
 shared f16vec2 s_e2m1x2[256];
 shared float s_e4m3[256];
-shared float s_out[64][16]; // 4096 B for moe_down_b64
 shared int s_r_ids[512];    // 2048 B for mode 3 table scatter
 shared float s_r_ws[512];   // 2048 B for mode 3 table scatter
 shared float s_sg_val[4];
@@ -143,29 +146,36 @@ void main() {
     }
 
     if (pc.mode == 3u) {
-        // mode 3: Zero-barrier LDS compaction into ExpertTable64!
-        // Grid: (1, 1, 1), Local: 256 (1 thread per expert e = tid).
-        // a0 = out_ids[64, 8] I32, a1 = out_w[64, 8] F32, a2 = groups_addr (ExpertTable64).
+        // mode 3: LDS-chunked compaction into the NT-strided ExpertTable (1 thread per expert e = tid).
+        // Scans routed (token, slot) pairs in ascending order 512 at a time, so NT == 64 is bit-identical
+        // to the original single-chunk scatter. a0 = out_ids[NT, 8] I32, a1 = out_w[NT, 8] F32, a2 = table.
+        uint NT = NT_tokens();
+        uint OFF_SLOT = OFF_SLOT_of(NT);
+        uint OFF_RW = OFF_RW_of(NT);
         I32Buf ids_in = I32Buf(pc.a0);
         F32Buf ws_in = F32Buf(pc.a1);
-        s_r_ids[tid] = ids_in.data[tid];
-        s_r_ids[tid + 256u] = ids_in.data[tid + 256u];
-        s_r_ws[tid] = ws_in.data[tid];
-        s_r_ws[tid + 256u] = ws_in.data[tid + 256u];
-        barrier();
-
         U32Buf g_u32 = U32Buf(pc.a2);
         F32Buf g_f32 = F32Buf(pc.a2);
         int my_e = int(tid);
         uint my_cnt = 0u;
-        uint base_e = tid * B64;
-        for (uint i = 0u; i < 512u; ++i) {
-            if (s_r_ids[i] == my_e) {
-                uint idx = base_e + my_cnt;
-                g_u32.data[OFF_TOK + idx] = i >> 3u;
-                g_u32.data[OFF_SLOT + idx] = i & 7u;
-                g_f32.data[OFF_RW + idx] = s_r_ws[i];
-                my_cnt += 1u;
+        uint base_e = tid * NT;
+        uint total = NT * Q4_TOPK;
+        for (uint c0 = 0u; c0 < total; c0 += 512u) {
+            barrier();
+            s_r_ids[tid] = ids_in.data[c0 + tid];
+            s_r_ids[tid + 256u] = ids_in.data[c0 + tid + 256u];
+            s_r_ws[tid] = ws_in.data[c0 + tid];
+            s_r_ws[tid + 256u] = ws_in.data[c0 + tid + 256u];
+            barrier();
+            for (uint i = 0u; i < 512u; ++i) {
+                if (s_r_ids[i] == my_e) {
+                    uint idx = base_e + my_cnt;
+                    uint gi = c0 + i;
+                    g_u32.data[OFF_TOK + idx] = gi >> 3u;
+                    g_u32.data[OFF_SLOT + idx] = gi & 7u;
+                    g_f32.data[OFF_RW + idx] = s_r_ws[i];
+                    my_cnt += 1u;
+                }
             }
         }
         g_u32.data[OFF_COUNT + tid] = my_cnt;
@@ -177,6 +187,10 @@ void main() {
 
     uint row_in_wg = tid >> 4u;
     uint lane16 = tid & 15u;
+
+    uint NT = NT_tokens();
+    uint OFF_SLOT = OFF_SLOT_of(NT);
+    uint OFF_RW = OFF_RW_of(NT);
 
     if (pc.mode == 1u) {
         barrier();
@@ -203,18 +217,28 @@ void main() {
             U8Buf s_buf = U8Buf(s_tab.data[e] + uint64_t(row) * uint64_t(N_BLK16));
             float es = exp_sc.data[2u * e + (row_in_wg & 1u)];
 
+            // Hoist this lane's 8 NVFP4 blocks + scales out of the token loop: each weight byte is read
+            // once per call (critical for cold experts read zero-copy over PCIe in large super-chunks).
+            uvec2 wv[8];
+            float sv[8];
+            [[unroll]] for (uint iter = 0u; iter < 8u; ++iter) {
+                uint blk = lane16 + iter * 16u;
+                wv[iter] = w_buf.data[blk];
+                sv[iter] = s_e4m3[uint(s_buf.data[blk])];
+            }
+
             for (uint t0 = 0u; t0 < cnt; t0 += 4u) {
                 uint n4 = min(4u, cnt - t0);
-                uint b0 = g_u32.data[OFF_TOK + e * B64 + t0 + 0u];
-                uint b1 = (n4 >= 2u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 1u] : 0u;
-                uint b2 = (n4 >= 3u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 2u] : 0u;
-                uint b3 = (n4 >= 4u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 3u] : 0u;
+                uint b0 = g_u32.data[OFF_TOK + e * NT + t0 + 0u];
+                uint b1 = (n4 >= 2u) ? g_u32.data[OFF_TOK + e * NT + t0 + 1u] : 0u;
+                uint b2 = (n4 >= 3u) ? g_u32.data[OFF_TOK + e * NT + t0 + 2u] : 0u;
+                uint b3 = (n4 >= 4u) ? g_u32.data[OFF_TOK + e * NT + t0 + 3u] : 0u;
 
                 float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-                for (uint iter = 0u; iter < 8u; ++iter) {
+                [[unroll]] for (uint iter = 0u; iter < 8u; ++iter) {
                     uint blk = lane16 + iter * 16u;
-                    uvec2 w8 = w_buf.data[blk];
-                    float sc = s_e4m3[uint(s_buf.data[blk])];
+                    uvec2 w8 = wv[iter];
+                    float sc = sv[iter];
 
                     f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
                     f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
@@ -232,23 +256,26 @@ void main() {
                     if (n4 >= 4u) a3 = fma(dot16_h2(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, b3 * cols_h2 + xb), sc, a3);
                 }
 
-                swiglu_store64(out_act, b0, g_u32.data[OFF_SLOT + e * B64 + t0 + 0u], tile, row_in_wg, lane16, a0, es);
-                if (n4 >= 2u) swiglu_store64(out_act, b1, g_u32.data[OFF_SLOT + e * B64 + t0 + 1u], tile, row_in_wg, lane16, a1, es);
-                if (n4 >= 3u) swiglu_store64(out_act, b2, g_u32.data[OFF_SLOT + e * B64 + t0 + 2u], tile, row_in_wg, lane16, a2, es);
-                if (n4 >= 4u) swiglu_store64(out_act, b3, g_u32.data[OFF_SLOT + e * B64 + t0 + 3u], tile, row_in_wg, lane16, a3, es);
+                swiglu_store64(out_act, b0, g_u32.data[OFF_SLOT + e * NT + t0 + 0u], tile, row_in_wg, lane16, a0, es);
+                if (n4 >= 2u) swiglu_store64(out_act, b1, g_u32.data[OFF_SLOT + e * NT + t0 + 1u], tile, row_in_wg, lane16, a1, es);
+                if (n4 >= 3u) swiglu_store64(out_act, b2, g_u32.data[OFF_SLOT + e * NT + t0 + 2u], tile, row_in_wg, lane16, a2, es);
+                if (n4 >= 4u) swiglu_store64(out_act, b3, g_u32.data[OFF_SLOT + e * NT + t0 + 3u], tile, row_in_wg, lane16, a3, es);
             }
         }
         return;
     }
 
-    // mode == 2: moe_down_b64 (Grid = (128, 1, 1), zero-atomic LDS s_out[64][16])
-    for (uint i = tid; i < 64u * 16u; i += 256u) {
-        s_out[i >> 4u][i & 15u] = 0.0;
-    }
+    // mode == 2: moe_down (Grid = (128, 1, 1)). The single lane16==0 thread owning (row) zeroes and then
+    // accumulates out_down[b][row] in ascending expert order: one writer per (token, row), zero atomics, and
+    // identical numerics for 64-token chunks and NT-token super-chunks (bit-exact sccheck parity).
     barrier();
 
     uint row = gl_WorkGroupID.x * 16u + row_in_wg;
     if (row >= Q4_HIDDEN) return;
+    F32Buf out_g = F32Buf(pc.a5);
+    if (lane16 == 0u) {
+        for (uint b = 0u; b < NT; ++b) out_g.data[b * Q4_HIDDEN + row] = 0.0;
+    }
 
     U64Buf w_tab = U64Buf(pc.a0);
     U64Buf s_tab = U64Buf(pc.a1);
@@ -266,23 +293,28 @@ void main() {
         float es = exp_sc.data[e];
         Uvec2Buf w_buf = Uvec2Buf(w_tab.data[e] + uint64_t(row) * uint64_t(N_BLK16) * 8ul);
         U8Buf s_buf = U8Buf(s_tab.data[e] + uint64_t(row) * uint64_t(N_BLK16));
+        uvec2 wv0 = w_buf.data[lane16];
+        uvec2 wv1 = w_buf.data[lane16 + 16u];
+        float sv0 = s_e4m3[uint(s_buf.data[lane16])];
+        float sv1 = s_e4m3[uint(s_buf.data[lane16 + 16u])];
 
         for (uint t0 = 0u; t0 < cnt; t0 += 4u) {
             uint n4 = min(4u, cnt - t0);
-            uint b0 = g_u32.data[OFF_TOK + e * B64 + t0 + 0u];
-            uint b1 = (n4 >= 2u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 1u] : 0u;
-            uint b2 = (n4 >= 3u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 2u] : 0u;
-            uint b3 = (n4 >= 4u) ? g_u32.data[OFF_TOK + e * B64 + t0 + 3u] : 0u;
+            uint b0 = g_u32.data[OFF_TOK + e * NT + t0 + 0u];
+            uint b1 = (n4 >= 2u) ? g_u32.data[OFF_TOK + e * NT + t0 + 1u] : 0u;
+            uint b2 = (n4 >= 3u) ? g_u32.data[OFF_TOK + e * NT + t0 + 2u] : 0u;
+            uint b3 = (n4 >= 4u) ? g_u32.data[OFF_TOK + e * NT + t0 + 3u] : 0u;
 
-            uint s0 = (b0 * Q4_TOPK + g_u32.data[OFF_SLOT + e * B64 + t0 + 0u]) * K_H2;
-            uint s1 = (n4 >= 2u) ? (b1 * Q4_TOPK + g_u32.data[OFF_SLOT + e * B64 + t0 + 1u]) * K_H2 : 0u;
-            uint s2 = (n4 >= 3u) ? (b2 * Q4_TOPK + g_u32.data[OFF_SLOT + e * B64 + t0 + 2u]) * K_H2 : 0u;
-            uint s3 = (n4 >= 4u) ? (b3 * Q4_TOPK + g_u32.data[OFF_SLOT + e * B64 + t0 + 3u]) * K_H2 : 0u;
+            uint s0 = (b0 * Q4_TOPK + g_u32.data[OFF_SLOT + e * NT + t0 + 0u]) * K_H2;
+            uint s1 = (n4 >= 2u) ? (b1 * Q4_TOPK + g_u32.data[OFF_SLOT + e * NT + t0 + 1u]) * K_H2 : 0u;
+            uint s2 = (n4 >= 3u) ? (b2 * Q4_TOPK + g_u32.data[OFF_SLOT + e * NT + t0 + 2u]) * K_H2 : 0u;
+            uint s3 = (n4 >= 4u) ? (b3 * Q4_TOPK + g_u32.data[OFF_SLOT + e * NT + t0 + 3u]) * K_H2 : 0u;
 
             float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-            for (uint blk = lane16; blk < N_BLK16; blk += 16u) {
-                uvec2 w8 = w_buf.data[blk];
-                float sc = s_e4m3[uint(s_buf.data[blk])];
+            [[unroll]] for (uint hb = 0u; hb < 2u; ++hb) {
+                uint blk = lane16 + hb * 16u;
+                uvec2 w8 = (hb == 0u) ? wv0 : wv1;
+                float sc = (hb == 0u) ? sv0 : sv1;
 
                 f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
                 f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
@@ -301,27 +333,19 @@ void main() {
             }
 
             a0 += subgroupShuffleXor(a0, 8u); a0 += subgroupShuffleXor(a0, 4u); a0 += subgroupShuffleXor(a0, 2u); a0 += subgroupShuffleXor(a0, 1u);
-            if (lane16 == 0u) s_out[b0][row_in_wg] += a0 * es * g_f32.data[OFF_RW + e * B64 + t0 + 0u];
+            if (lane16 == 0u) out_g.data[b0 * Q4_HIDDEN + row] += a0 * es * g_f32.data[OFF_RW + e * NT + t0 + 0u];
             if (n4 >= 2u) {
                 a1 += subgroupShuffleXor(a1, 8u); a1 += subgroupShuffleXor(a1, 4u); a1 += subgroupShuffleXor(a1, 2u); a1 += subgroupShuffleXor(a1, 1u);
-                if (lane16 == 0u) s_out[b1][row_in_wg] += a1 * es * g_f32.data[OFF_RW + e * B64 + t0 + 1u];
+                if (lane16 == 0u) out_g.data[b1 * Q4_HIDDEN + row] += a1 * es * g_f32.data[OFF_RW + e * NT + t0 + 1u];
             }
             if (n4 >= 3u) {
                 a2 += subgroupShuffleXor(a2, 8u); a2 += subgroupShuffleXor(a2, 4u); a2 += subgroupShuffleXor(a2, 2u); a2 += subgroupShuffleXor(a2, 1u);
-                if (lane16 == 0u) s_out[b2][row_in_wg] += a2 * es * g_f32.data[OFF_RW + e * B64 + t0 + 2u];
+                if (lane16 == 0u) out_g.data[b2 * Q4_HIDDEN + row] += a2 * es * g_f32.data[OFF_RW + e * NT + t0 + 2u];
             }
             if (n4 >= 4u) {
                 a3 += subgroupShuffleXor(a3, 8u); a3 += subgroupShuffleXor(a3, 4u); a3 += subgroupShuffleXor(a3, 2u); a3 += subgroupShuffleXor(a3, 1u);
-                if (lane16 == 0u) s_out[b3][row_in_wg] += a3 * es * g_f32.data[OFF_RW + e * B64 + t0 + 3u];
+                if (lane16 == 0u) out_g.data[b3 * Q4_HIDDEN + row] += a3 * es * g_f32.data[OFF_RW + e * NT + t0 + 3u];
             }
         }
-    }
-    barrier();
-
-    F32Buf out_d = F32Buf(pc.a5);
-    for (uint i = tid; i < 64u * 16u; i += 256u) {
-        uint b = i >> 4u;
-        uint r = i & 15u;
-        out_d.data[b * Q4_HIDDEN + gl_WorkGroupID.x * 16u + r] = s_out[b][r];
     }
 }

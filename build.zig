@@ -42,6 +42,7 @@ const shaders = [_]ShaderSpec{
     .{ .name = "spv_qwen4_qsa_prep", .src = "shaders/qwen4_qsa_prep.comp", .out = "qwen4_qsa_prep.spv" },
     .{ .name = "spv_qwen4_qsa_attn", .src = "shaders/qwen4_qsa_attn.comp", .out = "qwen4_qsa_attn.spv" },
     .{ .name = "spv_qwen4_moe_prefill_b64", .src = "shaders/qwen4_moe_prefill_b64.comp", .out = "qwen4_moe_prefill_b64.spv" },
+    .{ .name = "spv_qwen4_moe_wmma", .src = "shaders/qwen4_moe_wmma.comp", .out = "qwen4_moe_wmma.spv" },
     .{ .name = "spv_qwen4_dflash", .src = "shaders/qwen4_dflash.comp", .out = "qwen4_dflash.spv" },
     .{ .name = "spv_qwen4_dflash_lm_top16", .src = "shaders/qwen4_dflash_lm_top16.comp", .out = "qwen4_dflash_lm_top16.spv" },
     .{ .name = "spv_qwen4_spec_commit", .src = "shaders/qwen4_spec_commit.comp", .out = "qwen4_spec_commit.spv" },

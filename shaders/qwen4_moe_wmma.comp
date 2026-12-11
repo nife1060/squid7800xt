@@ -1,0 +1,230 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#include "common.glsl"
+
+// Qwen4 expert-grouped MoE prefill GEMM on RDNA 3 WMMA (VK_KHR_cooperative_matrix 16x16x16 FP16->FP32, Wave32).
+// Works on the NT-strided ExpertTable built by qwen4_moe_prefill_b64.comp mode 3 (NT = 64 chunk or super-chunk):
+//   [count 256][tok 256*NT][slot 256*NT][rw 256*NT]
+// One workgroup = (64-row weight tile, expert e); it walks e's routed (token, slot) list in 32-row M-tiles, so each
+// expert weight tile is dequantized once per M-tile and fed to 4 Wave32 subgroups (each 32 rows x 16 cols).
+//
+// mode 1: gate+up  Grid = (1024/64 = 16, 256, 1). A = x_h[tok, 2048] (FP16), B = w13 [1024 interleaved gate/up rows].
+//         Epilogue: act[(tok*8+slot)*512 + row/2] = silu(g*es_g) * (u*es_u)  (FP16).
+// mode 2: down     Grid = (512/64 = 8, 256, 1) per 512-row output chunk `chunk0`. A = act[(tok*8+slot), 512],
+//         B = w2 [2048 rows, 512]. Epilogue: dslot[(tok*8+slot)*512 + (row - chunk0)] = acc * es * rw  (F32).
+// mode 4: reduce   Grid = (NT * 512 / 256, 1, 1): out[tok*2048 + chunk0 + c] = sum_{k=0..7} dslot[(tok*8+k)*512 + c]
+//         (fixed slot order -> deterministic, identical for 64-token chunks and super-chunks).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t w_tab;   // [256] U64 expert weight base addresses (indirect LRU table)
+    uint64_t s_tab;   // [256] U64 expert block-scale base addresses
+    uint64_t exp_sc;  // mode1: [256, 2] F32 (gate, up) | mode2: [256] F32
+    uint64_t x_addr;  // mode1: x_h [NT, 2048] F16 | mode2: act [NT*8, 512] F16 | mode4: dslot [NT*8, 512] F32
+    uint64_t table;   // ExpertTable (NT-strided)
+    uint64_t out_addr;// mode1: act F16 | mode2: dslot F32 | mode4: out [NT, 2048] F32
+    uint mode;
+    uint n_tok;       // NT (multiple of 64)
+    uint chunk0;      // mode2/4: first output row of this 512-row chunk
+    uint pad;
+} pc;
+
+const uint Q4_EXPERTS = 256u;
+const uint Q4_TOPK = 8u;
+const uint Q4_HIDDEN = 2048u;
+const uint Q4_INTER = 512u;
+const uint CHUNK = 512u;
+const uint KS = 64u;        // K columns staged per barrier pair
+const uint LDA = KS + 8u;   // FP16 row pitch in LDS (bank-conflict padding)
+const uint MT = 32u;        // routed rows per M-tile (avg ~32 tokens/expert in a 1024-token super-chunk)
+
+shared float16_t smA[MT * LDA];
+shared float16_t smB[64 * LDA];
+shared float smC[4 * 256];
+shared f16vec2 s_e2m1x2[256];
+shared float s_e4m3[256];
+shared uint s_arow[MT];  // A-row base (in FP16 elements) per M-tile row
+shared uint s_orow[MT];  // output row id (tok*8 + slot) per M-tile row
+shared float s_rw[MT];
+
+void dequant_block(uvec2 w8, float16_t sc, uint bb) {
+    f16vec2 v0 = s_e2m1x2[w8.x & 0xFFu] * sc;
+    f16vec2 v1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu] * sc;
+    f16vec2 v2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu] * sc;
+    f16vec2 v3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu] * sc;
+    f16vec2 v4 = s_e2m1x2[w8.y & 0xFFu] * sc;
+    f16vec2 v5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu] * sc;
+    f16vec2 v6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu] * sc;
+    f16vec2 v7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu] * sc;
+    smB[bb + 0u] = v0.x;  smB[bb + 1u] = v0.y;  smB[bb + 2u] = v1.x;  smB[bb + 3u] = v1.y;
+    smB[bb + 4u] = v2.x;  smB[bb + 5u] = v2.y;  smB[bb + 6u] = v3.x;  smB[bb + 7u] = v3.y;
+    smB[bb + 8u] = v4.x;  smB[bb + 9u] = v4.y;  smB[bb + 10u] = v5.x; smB[bb + 11u] = v5.y;
+    smB[bb + 12u] = v6.x; smB[bb + 13u] = v6.y; smB[bb + 14u] = v7.x; smB[bb + 15u] = v7.y;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint NT = pc.n_tok;
+
+    if (pc.mode == 4u) {
+        uint i = gl_WorkGroupID.x * 128u + tid;
+        // Two outputs per thread (Grid.x = NT*512/256, 128 threads)
+        for (uint h = 0u; h < 2u; ++h) {
+            uint idx = i * 2u + h;
+            uint tok = idx / CHUNK;
+            uint c = idx - tok * CHUNK;
+            if (tok >= NT) return;
+            F32Buf ds = F32Buf(pc.x_addr);
+            float s = 0.0;
+            for (uint k = 0u; k < Q4_TOPK; ++k) s += ds.data[(tok * Q4_TOPK + k) * CHUNK + c];
+            F32Buf(pc.out_addr).data[tok * Q4_HIDDEN + pc.chunk0 + c] = s;
+        }
+        return;
+    }
+
+    uint e = gl_WorkGroupID.y;
+    U32Buf g_u32 = U32Buf(pc.table);
+    F32Buf g_f32 = F32Buf(pc.table);
+    uint cnt = g_u32.data[e];
+    if (cnt == 0u) return; // uniform per workgroup
+
+    uint OFF_TOK = Q4_EXPERTS;
+    uint OFF_SLOT = Q4_EXPERTS + Q4_EXPERTS * NT;
+    uint OFF_RW = Q4_EXPERTS + 2u * Q4_EXPERTS * NT;
+
+    uint wave_id = tid >> 5u;
+    uint lane = tid & 31u;
+
+    for (uint i = tid; i < 256u; i += 128u) {
+        s_e2m1x2[i] = f16vec2(E2M1_LUT[i & 0xFu], E2M1_LUT[(i >> 4u) & 0xFu]);
+        s_e4m3[i] = decode_e4m3(i);
+    }
+
+    bool is_up = (pc.mode == 1u);
+    uint K = is_up ? Q4_HIDDEN : Q4_INTER;
+    uint n_blocks16 = K >> 4u;
+    uint n0 = is_up ? (gl_WorkGroupID.x * 64u) : (pc.chunk0 + gl_WorkGroupID.x * 64u);
+
+    // Each thread dequantizes 2 block16s (32 cols) of one weight row per 64-col K stage.
+    uint w_row = tid >> 1u;   // 0..63
+    uint w_half = tid & 1u;   // which 32-col half of the 64-col stage
+    U64Buf wt = U64Buf(pc.w_tab);
+    U64Buf st = U64Buf(pc.s_tab);
+    Uvec2Buf w_buf = Uvec2Buf(wt.data[e] + uint64_t(n0 + w_row) * uint64_t(n_blocks16) * 8ul);
+    U8Buf s_buf = U8Buf(st.data[e] + uint64_t(n0 + w_row) * uint64_t(n_blocks16));
+
+    float es_g = 0.0, es_u = 0.0, es_d = 0.0;
+    F32Buf esb = F32Buf(pc.exp_sc);
+    if (is_up) { es_g = esb.data[2u * e + 0u]; es_u = esb.data[2u * e + 1u]; }
+    else { es_d = esb.data[e]; }
+
+    // Wave w owns output cols [w*16, w*16+16) of the 64-col N tile, all MT=32 rows (2 accumulators).
+    uint wc = wave_id * 16u;
+
+    for (uint m0 = 0u; m0 < cnt; m0 += MT) {
+        uint rows_valid = min(MT, cnt - m0);
+        barrier();
+        if (tid < MT) {
+            uint rv = 0u, orow = 0u;
+            float rw = 0.0;
+            if (tid < rows_valid) {
+                uint j = e * NT + m0 + tid;
+                uint tok = g_u32.data[OFF_TOK + j];
+                uint slot = g_u32.data[OFF_SLOT + j];
+                orow = tok * Q4_TOPK + slot;
+                rv = is_up ? (tok * Q4_HIDDEN) : (orow * Q4_INTER);
+                rw = g_f32.data[OFF_RW + j];
+            }
+            s_arow[tid] = rv;
+            s_orow[tid] = orow;
+            s_rw[tid] = rw;
+        }
+        barrier();
+
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        // Register prefetch of this thread's first stage of weights
+        uint blk = w_half * 2u;
+        uvec2 wa = w_buf.data[blk];
+        uvec2 wb = w_buf.data[blk + 1u];
+        uint sa = uint(s_buf.data[blk]);
+        uint sb = uint(s_buf.data[blk + 1u]);
+
+        for (uint k0 = 0u; k0 < K; k0 += KS) {
+            // 1. Gather MT x 64 A tile: 2048 FP16 = 512 f16vec4 -> 4 per thread
+            for (uint idx = tid; idx < MT * (KS / 4u); idx += 128u) {
+                uint r = idx / (KS / 4u);
+                uint c4 = (idx - r * (KS / 4u)) * 4u;
+                uint base = r * LDA + c4;
+                f16vec4 v = f16vec4(0.0);
+                if (r < rows_valid) v = F16Vec4Buf(pc.x_addr + uint64_t(s_arow[r] + k0 + c4) * 2ul).data[0];
+                smA[base + 0u] = v.x; smA[base + 1u] = v.y; smA[base + 2u] = v.z; smA[base + 3u] = v.w;
+            }
+            // 2. Dequantize prefetched weights; prefetch next stage
+            uint bb = w_row * LDA + w_half * 32u;
+            dequant_block(wa, float16_t(s_e4m3[sa]), bb);
+            dequant_block(wb, float16_t(s_e4m3[sb]), bb + 16u);
+            if (k0 + KS < K) {
+                uint nb = ((k0 + KS) >> 4u) + w_half * 2u;
+                wa = w_buf.data[nb];
+                wb = w_buf.data[nb + 1u];
+                sa = uint(s_buf.data[nb]);
+                sb = uint(s_buf.data[nb + 1u]);
+            }
+            barrier();
+
+            // 3. Four K-steps of 16x16x16 WMMA
+            [[unroll]] for (uint ks = 0u; ks < KS; ks += 16u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+                coopMatLoad(a0, smA, 0u * LDA + ks, LDA, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a1, smA, 16u * LDA + ks, LDA, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b0, smB, wc * LDA + ks, LDA, gl_CooperativeMatrixLayoutColumnMajor);
+                acc0 = coopMatMulAdd(a0, b0, acc0);
+                acc1 = coopMatMulAdd(a1, b0, acc1);
+            }
+            barrier();
+        }
+
+        // 4. Epilogue through per-wave smC[wave_id * 256]
+        uint c_off = wave_id * 256u;
+        for (uint i = 0u; i < 2u; ++i) {
+            if (i == 0u) coopMatStore(acc0, smC, c_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            else coopMatStore(acc1, smC, c_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            uint row_base = i * 16u;
+            uint col_base = n0 + wc;
+            if (is_up) {
+                for (uint q = lane; q < 128u; q += 32u) {
+                    uint r = q >> 3u;
+                    uint cp = (q & 7u) * 2u;
+                    uint mr = row_base + r;
+                    if (mr < rows_valid) {
+                        float g = smC[c_off + r * 16u + cp] * es_g;
+                        float u = smC[c_off + r * 16u + cp + 1u] * es_u;
+                        float act = (g * fast_sigmoid(g)) * u;
+                        F16Buf(pc.out_addr).data[s_orow[mr] * Q4_INTER + ((col_base + cp) >> 1u)] = float16_t(act);
+                    }
+                }
+            } else {
+                for (uint q = lane; q < 256u; q += 32u) {
+                    uint r = q >> 4u;
+                    uint c = q & 15u;
+                    uint mr = row_base + r;
+                    if (mr < rows_valid) {
+                        float val = smC[c_off + q] * es_d * s_rw[mr];
+                        F32Buf(pc.out_addr).data[s_orow[mr] * CHUNK + (col_base + c - pc.chunk0)] = val;
+                    }
+                }
+            }
+            subgroupMemoryBarrierShared();
+        }
+    }
+}

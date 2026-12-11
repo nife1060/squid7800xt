@@ -380,7 +380,7 @@ pub fn main() void {
         return;
     }
 
-    if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "dflashcheck") or std.mem.eql(u8, subcmd, "score")) {
+    if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "dflashcheck") or std.mem.eql(u8, subcmd, "sccheck") or std.mem.eql(u8, subcmd, "score")) {
         const is_score = std.mem.eql(u8, subcmd, "score");
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
@@ -653,6 +653,10 @@ pub fn main() void {
 
             if (std.mem.eql(u8, subcmd, "dflashcheck")) {
                 qeng.probe_dflash_taps(prompt_ids[0..n_prompt]);
+                return;
+            }
+            if (std.mem.eql(u8, subcmd, "sccheck")) {
+                qeng.sc_check(prompt_ids[0..n_prompt]);
                 return;
             }
             if (std.mem.eql(u8, subcmd, "profile")) {
