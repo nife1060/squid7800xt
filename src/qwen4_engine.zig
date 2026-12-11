@@ -280,6 +280,11 @@ const Qwen4Pipelines = struct {
     }
 
     inline fn cmd_linear(self: *const Qwen4Pipelines, cmd: vk.VkCommandBuffer, lw: *const weights_mod.LinearWeight, x_h: u64, y: u64, B: u32, add_res: bool) void {
+        if (lw.kind == .bf16) { // SQUID_DENSE_BF16 ablation: exact BF16 weights
+            tiger.assert(!add_res);
+            self.cmd_linear_bf16(cmd, lw, x_h, y, B);
+            return;
+        }
         if (B == 64) {
             if (lw.rows <= 512) {
                 // Narrow-row B=64 (e.g. hc.down [256, 8192]): linear_wmma only launches 4..8 WGs (leaving 52+ CUs idle!).
@@ -473,6 +478,10 @@ pub const Qwen4Engine = struct {
     dbg_wmma_mask: u32 = 3, // bit0: WMMA gate+up, bit1: WMMA down (debug A/B)
     moe_dslot: u64 = 0, // [SC*64*8, 512] F32 per-(token,slot) down_proj chunk outputs
     score_logits_buf: vk.GpuBuffer = .{},
+    // Prefill-path scoring (Track 7 KLD): full logits for every row of a 64-token view after each prefill submit.
+    score_logits64: vk.GpuBuffer = .{},
+    cmd_score_head: [sc_sub_chunks]vk.VkCommandBuffer = @splat(null),
+    score_hook: ?ScoreHook = null,
     spec_threshold: f32 = 0.35,
 
     pub const sc_sub_chunks: u32 = 16; // 16 x 64 = 1024-token super-chunks
@@ -798,6 +807,7 @@ pub const Qwen4Engine = struct {
         self.ctx.destroy_buffer(&self.routed_log_buf);
         self.ctx.destroy_buffer(&self.meta_buf);
         self.ctx.destroy_buffer(&self.score_logits_buf);
+        self.ctx.destroy_buffer(&self.score_logits64);
         self.ctx.destroy_buffer(&self.prefix_cache.stage_buf);
         if (self.prefix_cache.session_tokens.len > 0) {
             tiger.free_host_slice(i32, self.prefix_cache.session_tokens);
@@ -1774,6 +1784,7 @@ pub const Qwen4Engine = struct {
                     self.ctrl = ctrl0;
                     self.ctx.submit_and_wait(sc_cmd);
                     self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * N * q4c.top_k_experts], @intCast(N));
+                    if (self.score_hook != null) self.score_views(pi, @intCast(S));
                     pos.* += @intCast(N);
                 }
             }
@@ -1797,6 +1808,7 @@ pub const Qwen4Engine = struct {
                 self.fill_batch_mrope(mm, pi, 64, pos.*);
                 self.ctx.submit_and_wait(self.cmd_b64);
                 self.weights.experts.record_hits(self.routed_log[0 .. q4c.layer_count * 64 * q4c.top_k_experts], 64);
+                if (self.score_hook != null) self.score_views(pi, 1);
                 pos.* += 64;
             }
         }
@@ -2340,6 +2352,85 @@ pub const Qwen4Engine = struct {
     }
 
     pub const ScoreRowFn = *const fn (cb_ctx: ?*anyopaque, pos: usize, logits: []const f32) void;
+    pub const ScoreHook = struct { on_row: ScoreRowFn, cb_ctx: ?*anyopaque, n_valid: usize };
+
+    /// Record the final-norm + full-vocab LM head for 64-token view `s` (8 x B=8 LM head dispatches).
+    fn record_score_head(self: *const Qwen4Engine, cmd: vk.VkCommandBuffer, s: u32) void {
+        const V: u64 = q4c.vocab_size;
+        const v = self.sc_view(s);
+        const bi: vk.VkCommandBufferBeginInfo = .{};
+        tiger.assert_vk(self.ctx.vkBeginCommandBuffer(cmd, &bi));
+        v.record_hc_read(cmd, &self.weights.final_hc, 64, false);
+        var j: u64 = 0;
+        while (j < 8) : (j += 1) {
+            self.pipes.dispatch(cmd, self.pipes.lm_head.pair(8), kernels.LmHeadPC{
+                .w_addr = self.weights.lm_head.data,
+                .s_addr = self.weights.lm_head.scales,
+                .x_addr = v.sub_in_h + j * 8 * q4c.hidden_dim * 2,
+                .blk_val_addr = self.score_logits64.address + j * 8 * V * 4,
+                .blk_idx_addr = 0,
+                .out_tokens_addr = 0,
+                .d_pos_addr = 0,
+                .d_tokens_addr = 0,
+                .sample_cfg_addr = 0,
+                .V = q4c.vocab_size,
+                .global_scale = 1.0,
+                .B = 8,
+                .stage = 2,
+                .advance_b1 = 0,
+            }, 512, 1, 1);
+        }
+        tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
+    }
+
+    /// After a prefill submit covering tokens [first, first + 64*S): read full logits row by row and hand them
+    /// to the score hook (rows at or past n_valid are padding and skipped).
+    fn score_views(self: *Qwen4Engine, first: usize, S: u32) void {
+        const hook = self.score_hook.?;
+        const V: usize = q4c.vocab_size;
+        const logits_all: [*]const f32 = @ptrCast(@alignCast(self.score_logits64.mapped.?));
+        var s: u32 = 0;
+        while (s < S) : (s += 1) {
+            const base = first + @as(usize, s) * 64;
+            if (base >= hook.n_valid) break;
+            self.ctx.submit_and_wait(self.cmd_score_head[s]);
+            for (0..64) |b| {
+                if (base + b >= hook.n_valid) break;
+                hook.on_row(hook.cb_ctx, base + b, logits_all[b * V ..][0..V]);
+            }
+        }
+    }
+
+    /// Teacher-forced scoring through the real prefill path (super-chunks / B=64 with the WMMA MoE).
+    /// `tokens` is padded to a multiple of 64 with pad tokens; padding only follows the scored rows (causal).
+    pub fn score_tokens_prefill(self: *Qwen4Engine, tokens: []const i32, on_row: ScoreRowFn, cb_ctx: ?*anyopaque) void {
+        const V: u64 = q4c.vocab_size;
+        if (self.score_logits64.buffer == vk.VK_NULL_HANDLE) {
+            self.score_logits64 = self.ctx.create_host_buffer(64 * V * 4, true, true);
+            for (0..sc_sub_chunks) |s| {
+                self.cmd_score_head[s] = self.ctx.alloc_command_buffer();
+                self.record_score_head(self.cmd_score_head[s], @intCast(s));
+            }
+        }
+        const n_pad = (tokens.len + 63) / 64 * 64;
+        tiger.assert(n_pad < self.ctx_cap);
+        const padded = tiger.alloc_host_zeroed(i32, n_pad);
+        defer tiger.free_host_slice(i32, padded);
+        @memcpy(padded[0..tokens.len], tokens);
+        for (padded[tokens.len..]) |*t| t.* = q4c.pad_token_id;
+
+        self.reset_state();
+        self.ctrl.sample_inv_temp = 0.0;
+        self.ctrl.vis_embed_base = 0;
+        self.ctrl.mrope_active = 0;
+        self.lookup_idx.reset();
+        var prev2: i32 = q4c.pad_token_id;
+        var prev1: i32 = q4c.pad_token_id;
+        var pos: i32 = 0;
+        self.score_hook = .{ .on_row = on_row, .cb_ctx = cb_ctx, .n_valid = tokens.len };
+        defer self.score_hook = null;
+        self.prefill_range(padded, 0, n_pad, &prev2, &prev1, &pos, false, .{});
+    }
 
     /// Teacher-forced full-vocab logit scoring over `tokens` in B=8 chunks (exact decode numerics).
     pub fn score_tokens(self: *Qwen4Engine, tokens: []const i32, on_row: ScoreRowFn, cb_ctx: ?*anyopaque) void {

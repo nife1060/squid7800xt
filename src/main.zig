@@ -380,8 +380,9 @@ pub fn main() void {
         return;
     }
 
-    if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "dflashcheck") or std.mem.eql(u8, subcmd, "sccheck") or std.mem.eql(u8, subcmd, "score")) {
+    if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "dflashcheck") or std.mem.eql(u8, subcmd, "sccheck") or std.mem.eql(u8, subcmd, "score") or std.mem.eql(u8, subcmd, "kld")) {
         const is_score = std.mem.eql(u8, subcmd, "score");
+        const is_kld = std.mem.eql(u8, subcmd, "kld");
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
         var prompt_text: []const u8 = "Write a Python LRU cache with tests.";
@@ -406,6 +407,7 @@ pub fn main() void {
         var score_out_path: []const u8 = "";
         var score_window: u32 = 1024;
         var score_top_k: u32 = 20;
+        var kld_path: score_mod.KldPath = .prefill;
         var draft_model_dir: []const u8 = "";
         var no_squid_cache: bool = false;
         var save_squid_cache: bool = false;
@@ -471,6 +473,9 @@ pub fn main() void {
             } else if (std.mem.eql(u8, flag, "--window") and ai + 1 < args.count) {
                 ai += 1;
                 score_window = std.fmt.parseInt(u32, args.slices[ai], 10) catch 1024;
+            } else if (std.mem.eql(u8, flag, "--kld-path") and ai + 1 < args.count) {
+                ai += 1;
+                kld_path = if (std.mem.eql(u8, args.slices[ai], "verify")) .verify else .prefill;
             } else if (std.mem.eql(u8, flag, "--topk") and ai + 1 < args.count) {
                 ai += 1;
                 score_top_k = std.fmt.parseInt(u32, args.slices[ai], 10) catch 20;
@@ -509,6 +514,13 @@ pub fn main() void {
                 }
                 mtp = 0;
                 ctx_len = @max(ctx_len, score_window + 64);
+            }
+            if (is_kld) {
+                if (score_tokens_path.len == 0 or score_out_path.len == 0) {
+                    tiger.print_stderr("Usage: squid7800xt kld <qwen4_dir> --tokens ref.qkld --out ours.bin --ctx N [--kld-path prefill|verify]\n", .{});
+                    std.process.exit(2);
+                }
+                mtp = 0;
             }
             var qtok: qwen4_tokenizer.Qwen4Tokenizer = .{};
             tiger.assert(qtok.load(model_dir));
@@ -577,6 +589,10 @@ pub fn main() void {
             }
             if (std.mem.eql(u8, subcmd, "longctx")) {
                 qeng.bench_longctx(&qtok);
+                return;
+            }
+            if (is_kld) {
+                score_mod.run_qwen4_kld(&qeng, .{ .ref_path = score_tokens_path, .out_path = score_out_path, .path = kld_path });
                 return;
             }
             if (is_score) {

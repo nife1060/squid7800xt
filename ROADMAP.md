@@ -22,8 +22,10 @@ B=1 byte roofline ≈ `5.3 ms` (experts `566 MB` + dense `~1.1 GB` + FP8 head `0
 - Next (phase 2): attention/GDN views are now 55% of super-chunk time (`~550 ms` / 1,024 tok) → run the per-token projections (`hc_read`, `gdn_proj`, `qsa_proj`, `out_proj`, router) at B=N with weight tiles reused across M-tiles; keep only conv/state/attention sequential. Tune WMMA MoE (`~190 ms` up, `~94 ms` down per 1,024 tok). Target `≥ 2,000 tok/s`.
 - Open: WMMA accumulates in F32 where the scalar kernel used F16 partial sums (single-layer rel_l2 ~4e-4); confirm with Track 7 KLD.
 
-### Track 7 — Qwen4 KLD quality harness (C, prerequisite)
-- `score.zig` only reports PPL/top-1 for Qwen4. Add KLD vs a BF16 reference (top-k logits stored once), paired bootstrap CIs, per-category breakdown (chat / code / reasoning / tools / long). Optionally align with basalt's public `jesdga/basalt-kld-bases` for a cross-engine number (basalt NVFP4 pack: `0.0721`).
+### Track 7 — Qwen4 KLD quality harness (C, prerequisite) — **harness done**
+- `squid7800xt kld` + `eval/kld.py` score against basalt's BF16 Qwen4 reference (`jesdga/basalt-quality-v2`, 417 conversations, 205,459 assistant rows) through the real prefill path (or `--kld-path verify`); KLD / top-1 / PPL ratio with conversation-cluster bootstrap CIs per category and paired dKLD between runs.
+- Baseline (Exp 21 build): KLD `0.160` [0.146, 0.175], top-1 `90.1%`, PPL ratio `1.150` vs basalt's NVFP4 pack `0.072` / `93.7%`. WMMA vs scalar MoE: dKLD `-0.0003` (no effect); BF16 KV: `-0.004`; error flat over position.
+- Next: attribute the gap. Suspect load-time NVFP4 rounding of the BF16 dense weights (basalt keeps them int8-row). `SQUID_DENSE_BF16=<mask>` keeps groups in BF16 for ablation; run one group at a time (all groups at once crashed the machine).
 
 ### Track 8 — Next-layer expert prefetch (A, lossless)
 - Apply layer `l+1`'s router to layer `l`'s hidden state, promote predicted VRAM misses on the transfer queue while layer `l` computes. Wrong predictions fall back to today's zero-copy path.

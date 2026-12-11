@@ -262,3 +262,179 @@ pub fn run_qwen4(eng: *q4e.Qwen4Engine, tok: *const q4t.Qwen4Tokenizer, opt: Opt
     const final_acc = 100.0 * @as(f64, @floatFromInt(rc.top1_hits)) / @as(f64, @floatFromInt(@max(rc.n_scored, 1)));
     tiger.print_stdout("[qwen4 score] {d} positions in {d:.1}s, ppl={d:.4}, top1_acc={d:.2}%\n", .{ rc.n_scored, secs, final_ppl, final_acc });
 }
+
+// ---------------------------------------------------------------- Track 7: KLD vs a BF16 reference
+//
+// --tokens FILE.qkld (written by eval/kld.py prepare from basalt-quality-v2 reference safetensors):
+//   "QKLD" u32 version=1  u64 n_conv  u64 n_tok  u64 n_ids
+//   i64 conv_off[n_conv+1]  i64 row_off[n_tok+1]  i32 tokens[n_tok]  i32 ref_ids[n_ids]
+//   Row i of a conversation (global index g) predicts token g+1; it is scored iff row_off[g+1] > row_off[g],
+//   and ref_ids[row_off[g]..row_off[g+1]] are the reference's top token ids for it.
+// --out FILE: for every scored row in order: i32 our_top1, f32 our_logprob(true next token),
+//   f32 our_logprob(ref_ids[j]) for each of the row's reference ids. Metrics are computed by eval/kld.py.
+
+pub const KldPath = enum { prefill, verify };
+
+pub const KldOptions = struct {
+    ref_path: []const u8,
+    out_path: []const u8,
+    path: KldPath = .prefill,
+};
+
+const KldConvCtx = struct {
+    tokens: []const i32,
+    row_off: []const i64, // this conversation's n_tok+1 absolute offsets
+    ids: []const i32,
+    out: []u8,
+    out_len: usize = 0,
+    rows: u64 = 0,
+    nll: f64 = 0.0,
+    top1_ref: u64 = 0,
+};
+
+const VL = 16;
+const Vf = @Vector(VL, f32);
+
+fn on_row_kld(cb_ctx: ?*anyopaque, pos: usize, logits: []const f32) void {
+    const c: *KldConvCtx = @ptrCast(@alignCast(cb_ctx.?));
+    if (pos + 1 >= c.tokens.len) return;
+    const r0: usize = @intCast(c.row_off[pos]);
+    const r1: usize = @intCast(c.row_off[pos + 1]);
+    if (r1 == r0) return;
+
+    // Full-vocab log-softmax (f32 lanes, f64 reduction)
+    const n = logits.len;
+    const nv = n / VL * VL;
+    var vmax_v: Vf = @splat(-std.math.inf(f32));
+    var i: usize = 0;
+    while (i < nv) : (i += VL) vmax_v = @max(vmax_v, @as(Vf, logits[i..][0..VL].*));
+    var vmax: f32 = @reduce(.Max, vmax_v);
+    while (i < n) : (i += 1) vmax = @max(vmax, logits[i]);
+    const vm: Vf = @splat(vmax);
+    var sum: f64 = 0.0;
+    i = 0;
+    while (i < nv) {
+        var acc: Vf = @splat(0.0);
+        const end = @min(i + 4096, nv);
+        while (i < end) : (i += VL) acc += @exp(@as(Vf, logits[i..][0..VL].*) - vm);
+        sum += @reduce(.Add, acc);
+    }
+    while (i < n) : (i += 1) sum += @exp(logits[i] - vmax);
+    const lse: f64 = @as(f64, vmax) + @log(sum);
+    var top1: usize = 0;
+    for (logits, 0..) |v, k| {
+        if (v == vmax) {
+            top1 = k;
+            break;
+        }
+    }
+
+    const target: usize = @intCast(c.tokens[pos + 1]);
+    const lp_true: f64 = @as(f64, logits[target]) - lse;
+    c.nll -= lp_true;
+    c.rows += 1;
+    if (@as(i32, @intCast(top1)) == c.ids[r0]) c.top1_ref += 1;
+
+    const rec = c.out[c.out_len..];
+    std.mem.writeInt(u32, rec[0..4], @bitCast(@as(i32, @intCast(top1))), .little);
+    std.mem.writeInt(u32, rec[4..8], @bitCast(@as(f32, @floatCast(lp_true))), .little);
+    var o: usize = 8;
+    for (c.ids[r0..r1]) |id| {
+        const lp: f32 = @floatCast(@as(f64, logits[@intCast(id)]) - lse);
+        std.mem.writeInt(u32, rec[o..][0..4], @bitCast(lp), .little);
+        o += 4;
+    }
+    c.out_len += o;
+}
+
+pub fn run_qwen4_kld(eng: *q4e.Qwen4Engine, opt: KldOptions) void {
+    const raw = read_text_file(opt.ref_path);
+    defer tiger.free_host_slice(u8, raw);
+    if (raw.len < 32 or !std.mem.eql(u8, raw[0..4], "QKLD") or std.mem.readInt(u32, raw[4..8], .little) != 1) {
+        tiger.print_stderr("[kld] {s} is not a QKLD v1 file (run eval/kld.py prepare)\n", .{opt.ref_path});
+        std.process.exit(1);
+    }
+    const n_conv: usize = @intCast(std.mem.readInt(u64, raw[8..16], .little));
+    const n_tok: usize = @intCast(std.mem.readInt(u64, raw[16..24], .little));
+    const n_ids: usize = @intCast(std.mem.readInt(u64, raw[24..32], .little));
+    var off: usize = 32;
+    const conv_off: []const i64 = @alignCast(std.mem.bytesAsSlice(i64, raw[off..][0 .. 8 * (n_conv + 1)]));
+    off += 8 * (n_conv + 1);
+    const row_off: []const i64 = @alignCast(std.mem.bytesAsSlice(i64, raw[off..][0 .. 8 * (n_tok + 1)]));
+    off += 8 * (n_tok + 1);
+    const tokens: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, raw[off..][0 .. 4 * n_tok]));
+    off += 4 * n_tok;
+    const ids: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, raw[off..][0 .. 4 * n_ids]));
+    tiger.assert(off + 4 * n_ids == raw.len);
+    for (tokens) |t| tiger.assert(t >= 0 and t < q4c.vocab_size);
+    for (ids) |t| tiger.assert(t >= 0 and t < q4c.vocab_size);
+
+    var n_rows: usize = 0;
+    var max_len: usize = 0;
+    for (0..n_tok) |g| {
+        if (row_off[g + 1] > row_off[g]) n_rows += 1;
+    }
+    for (0..n_conv) |ci| max_len = @max(max_len, @as(usize, @intCast(conv_off[ci + 1] - conv_off[ci])));
+    tiger.print_stdout("[kld] {d} conversations, {d} tokens (max {d}), {d} scored rows, {d} ref ids, path={s}\n", .{ n_conv, n_tok, max_len, n_rows, n_ids, @tagName(opt.path) });
+
+    const out = tiger.alloc_host_zeroed(u8, 4 * (2 * n_rows + n_ids));
+    defer tiger.free_host_slice(u8, out);
+    const pad_buf = tiger.alloc_host_zeroed(i32, max_len + 8);
+    defer tiger.free_host_slice(i32, pad_buf);
+
+    var out_len: usize = 0;
+    var rows: u64 = 0;
+    var nll: f64 = 0.0;
+    var top1_ref: u64 = 0;
+    const t0 = tiger.clock_monotonic_ns();
+    for (0..n_conv) |ci| {
+        const a: usize = @intCast(conv_off[ci]);
+        const b: usize = @intCast(conv_off[ci + 1]);
+        var c: KldConvCtx = .{
+            .tokens = tokens[a..b],
+            .row_off = row_off[a .. b + 1],
+            .ids = ids,
+            .out = out[out_len..],
+        };
+        switch (opt.path) {
+            .prefill => eng.score_tokens_prefill(tokens[a..b], on_row_kld, @ptrCast(&c)),
+            .verify => {
+                // B=8 verify windows; pad to a multiple of 8 (padding only follows scored rows)
+                const len = b - a;
+                const n8 = (len + 7) / 8 * 8;
+                @memcpy(pad_buf[0..len], tokens[a..b]);
+                for (pad_buf[len..n8]) |*t| t.* = q4c.pad_token_id;
+                c.tokens = pad_buf[0..n8];
+                var kb: KldBounded = .{ .c = &c, .len = len };
+                eng.score_tokens(pad_buf[0..n8], on_row_kld_bounded, @ptrCast(&kb));
+            },
+        }
+        out_len += c.out_len;
+        rows += c.rows;
+        nll += c.nll;
+        top1_ref += c.top1_ref;
+        if ((ci + 1) % 10 == 0 or ci + 1 == n_conv) {
+            const secs = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1e9;
+            tiger.print_stdout("[kld] {d}/{d} convs  rows={d}  ppl={d:.4}  top1==ref_top1 {d:.2}%  {d:.0}s\n", .{ ci + 1, n_conv, rows, @exp(nll / @as(f64, @floatFromInt(@max(rows, 1)))), 100.0 * @as(f64, @floatFromInt(top1_ref)) / @as(f64, @floatFromInt(@max(rows, 1))), secs });
+        }
+    }
+    tiger.assert(out_len == out.len);
+    var path_buf: [1024]u8 = undefined;
+    const path_z = tiger.format_path_z(&path_buf, opt.out_path, "");
+    const fh = tiger.CreateFileA(path_z, tiger.GENERIC_WRITE, 0, null, tiger.CREATE_ALWAYS, tiger.FILE_ATTRIBUTE_NORMAL, null);
+    if (fh == null or fh == tiger.INVALID_HANDLE_VALUE) {
+        tiger.print_stderr("[kld] cannot write {s}\n", .{opt.out_path});
+        std.process.exit(1);
+    }
+    tiger.write_handle_all(fh, out[0..out_len]);
+    _ = tiger.CloseHandle(fh);
+    tiger.print_stdout("[kld] wrote {d} rows to {s}\n", .{ rows, opt.out_path });
+}
+
+const KldBounded = struct { c: *KldConvCtx, len: usize };
+
+fn on_row_kld_bounded(cb_ctx: ?*anyopaque, pos: usize, logits: []const f32) void {
+    const kb: *const KldBounded = @ptrCast(@alignCast(cb_ctx.?));
+    if (pos + 1 >= kb.len) return; // padded rows (and their row_off entries) do not exist
+    on_row_kld(@ptrCast(kb.c), pos, logits);
+}

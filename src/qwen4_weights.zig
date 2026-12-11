@@ -554,6 +554,7 @@ pub const Qwen4ModelWeights = struct {
     host_embed_buf: vk.GpuBuffer = .{},
     embed_tokens: u64 = 0, // [248320, 2048] BF16 in zero-copy pinned DDR5 (0.95 GiB)
     lm_head: LinearWeight = .{}, // [248320, 2048] per-row FP8 E4M3 in VRAM (0.47 GiB)
+    dense_bf16_mask: u32 = 0, // Track 7 ablation (SQUID_DENSE_BF16)
     final_hc: HyperConnWeights = .{},
     ple: PleWeights = .{},
     layers: [q4c.layer_count]Qwen4LayerWeights = @splat(.{}),
@@ -571,7 +572,15 @@ pub const Qwen4ModelWeights = struct {
         allow_squid_cache: bool,
         save_squid_after: bool,
     ) bool {
-        if (allow_squid_cache and !save_squid_after) {
+        // Track 7 ablation: SQUID_DENSE_BF16=<mask> keeps dense groups as exact BF16 instead of load-time NVFP4
+        // (1 GDN qkv/z/out, 2 QSA q/k/v/o/indexer, 4 shared expert, 8 hyper-connection mixers, 16 PLE projections).
+        {
+            var env_buf: [32]u8 = undefined;
+            const n = tiger.GetEnvironmentVariableA("SQUID_DENSE_BF16", &env_buf, env_buf.len);
+            if (n > 0 and n < env_buf.len) self.dense_bf16_mask = std.fmt.parseInt(u32, env_buf[0..n], 0) catch 0;
+            if (self.dense_bf16_mask != 0) tiger.print_stdout("[qwen4_w] SQUID_DENSE_BF16=0x{x}: dense groups kept in BF16 (squid cache bypassed)\n", .{self.dense_bf16_mask});
+        }
+        if (allow_squid_cache and !save_squid_after and self.dense_bf16_mask == 0) {
             if (self.try_load_squid_cache(ctx, model_dir, vram_experts_per_layer, runtime_reserve_bytes)) {
                 return true;
             }
@@ -664,7 +673,7 @@ pub const Qwen4ModelWeights = struct {
             vpl,
         });
 
-        if (save_squid_after) {
+        if (save_squid_after and self.dense_bf16_mask == 0) {
             _ = self.save_squid_cache(model_dir);
         }
         return true;
@@ -1431,8 +1440,8 @@ pub const Qwen4ModelWeights = struct {
     }
 
     fn load_ple_dense(self: *Qwen4ModelWeights, pk: *PackCtx) void {
-        self.ple.key_proj = self.load_bf16_as_nvfp4(pk, "model.language_model.layers.1.ple.key_proj.weight", q4c.hc_dim, q4c.ple_embed_dim);
-        self.ple.value_proj = self.load_bf16_as_nvfp4(pk, "model.language_model.layers.1.ple.value_proj.weight", q4c.hidden_dim, q4c.ple_embed_dim);
+        self.ple.key_proj = self.load_dense(pk, 16, "model.language_model.layers.1.ple.key_proj.weight", q4c.hc_dim, q4c.ple_embed_dim);
+        self.ple.value_proj = self.load_dense(pk, 16, "model.language_model.layers.1.ple.value_proj.weight", q4c.hidden_dim, q4c.ple_embed_dim);
         self.ple.norm_key = self.upload_raw_tensor(pk, "model.language_model.layers.1.ple.norm_key.weight", q4c.hc_dim * 2);
         self.ple.norm_query = self.upload_raw_tensor(pk, "model.language_model.layers.1.ple.norm_query.weight", q4c.hc_dim * 2);
         self.ple.norm_conv = self.upload_raw_tensor(pk, "model.language_model.layers.1.ple.norm_conv.weight", q4c.hc_dim * 2);
@@ -1443,8 +1452,8 @@ pub const Qwen4ModelWeights = struct {
         var nbuf: [160]u8 = undefined;
         var hc: HyperConnWeights = .{};
         hc.hc_norm = self.upload_raw_tensor(pk, std.fmt.bufPrint(&nbuf, "{s}.hc_norm.weight", .{prefix}) catch unreachable, q4c.hc_dim * 2);
-        hc.down = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "{s}.input_mix_weight_down.weight", .{prefix}) catch unreachable, q4c.hc_lowrank, q4c.hc_dim);
-        hc.up = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "{s}.input_mix_weight_up.weight", .{prefix}) catch unreachable, q4c.hc_dim, q4c.hc_lowrank);
+        hc.down = self.load_dense(pk, 8, std.fmt.bufPrint(&nbuf, "{s}.input_mix_weight_down.weight", .{prefix}) catch unreachable, q4c.hc_lowrank, q4c.hc_dim);
+        hc.up = self.load_dense(pk, 8, std.fmt.bufPrint(&nbuf, "{s}.input_mix_weight_up.weight", .{prefix}) catch unreachable, q4c.hc_dim, q4c.hc_lowrank);
         if (has_inject) {
             hc.block_inject = self.load_bf16_exact(pk, std.fmt.bufPrint(&nbuf, "{s}.block_inject_weight.weight", .{prefix}) catch unreachable, q4c.hc_count, q4c.hc_dim);
         }
@@ -1461,23 +1470,23 @@ pub const Qwen4ModelWeights = struct {
         lw.mlp_hc = self.load_hc(pk, std.fmt.bufPrint(&pbuf, "model.language_model.layers.{d}.mlp_hyper_connection", .{l}) catch unreachable, true);
 
         if (!lw.is_qsa) {
-            lw.gdn.in_proj_qkv = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{l}) catch unreachable, q4c.gdn_conv_dim, q4c.hidden_dim);
-            lw.gdn.in_proj_z = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z.weight", .{l}) catch unreachable, q4c.gdn_val_width, q4c.hidden_dim);
+            lw.gdn.in_proj_qkv = self.load_dense(pk, 1, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{l}) catch unreachable, q4c.gdn_conv_dim, q4c.hidden_dim);
+            lw.gdn.in_proj_z = self.load_dense(pk, 1, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z.weight", .{l}) catch unreachable, q4c.gdn_val_width, q4c.hidden_dim);
             lw.gdn.in_proj_a = self.load_bf16_exact(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{l}) catch unreachable, q4c.gdn_v_heads, q4c.hidden_dim);
             lw.gdn.in_proj_b = self.load_bf16_exact(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_b.weight", .{l}) catch unreachable, q4c.gdn_v_heads, q4c.hidden_dim);
             lw.gdn.conv1d_w = self.upload_raw_tensor(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.conv1d.weight", .{l}) catch unreachable, q4c.gdn_conv_dim * q4c.gdn_conv_kernel * 2);
             lw.gdn.a_log = self.upload_tensor_as_f32(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.A_log", .{l}) catch unreachable, q4c.gdn_v_heads);
             lw.gdn.dt_bias = self.upload_tensor_as_f32(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.dt_bias", .{l}) catch unreachable, q4c.gdn_v_heads);
             lw.gdn.norm_w = self.upload_tensor_as_f32(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.norm.weight", .{l}) catch unreachable, q4c.gdn_v_dim);
-            lw.gdn.out_proj = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{l}) catch unreachable, q4c.hidden_dim, q4c.gdn_val_width);
+            lw.gdn.out_proj = self.load_dense(pk, 1, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{l}) catch unreachable, q4c.hidden_dim, q4c.gdn_val_width);
         } else {
-            lw.qsa.q_proj = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{l}) catch unreachable, q4c.q_proj_out_dim, q4c.hidden_dim);
-            lw.qsa.k_proj = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{l}) catch unreachable, q4c.kv_dim, q4c.hidden_dim);
-            lw.qsa.v_proj = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{l}) catch unreachable, q4c.kv_dim, q4c.hidden_dim);
-            lw.qsa.o_proj = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{l}) catch unreachable, q4c.hidden_dim, q4c.q_dim);
+            lw.qsa.q_proj = self.load_dense(pk, 2, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{l}) catch unreachable, q4c.q_proj_out_dim, q4c.hidden_dim);
+            lw.qsa.k_proj = self.load_dense(pk, 2, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{l}) catch unreachable, q4c.kv_dim, q4c.hidden_dim);
+            lw.qsa.v_proj = self.load_dense(pk, 2, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{l}) catch unreachable, q4c.kv_dim, q4c.hidden_dim);
+            lw.qsa.o_proj = self.load_dense(pk, 2, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{l}) catch unreachable, q4c.hidden_dim, q4c.q_dim);
             lw.qsa.q_norm = self.upload_tensor_as_f32(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{l}) catch unreachable, q4c.head_dim);
             lw.qsa.k_norm = self.upload_tensor_as_f32(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{l}) catch unreachable, q4c.head_dim);
-            lw.qsa.idx_qk_proj = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj.weight", .{l}) catch unreachable, q4c.idx_qk_out_dim, q4c.hidden_dim);
+            lw.qsa.idx_qk_proj = self.load_dense(pk, 2, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj.weight", .{l}) catch unreachable, q4c.idx_qk_out_dim, q4c.hidden_dim);
             lw.qsa.idx_q_norm = self.upload_tensor_as_f32(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.indexer.q_layernorm.weight", .{l}) catch unreachable, q4c.idx_head_dim);
             lw.qsa.idx_k_norm = self.upload_tensor_as_f32(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.indexer.k_layernorm.weight", .{l}) catch unreachable, q4c.idx_head_dim);
         }
@@ -1492,9 +1501,17 @@ pub const Qwen4ModelWeights = struct {
             tiger.assert(g_info.byte_length == half_bytes and u_info.byte_length == half_bytes);
             @memcpy(pk.stage.mapped.?[0..half_bytes], self.sf.data_slice(g_info));
             @memcpy(pk.stage.mapped.?[half_bytes .. 2 * half_bytes], self.sf.data_slice(u_info));
-            lw.shared_gate_up = self.pack_stage_bf16_to_nvfp4(pk, 2 * q4c.shared_intermediate_dim, q4c.hidden_dim);
+            if (self.dense_bf16_mask & 4 != 0) {
+                const tmp = tiger.alloc_host_zeroed(u8, 2 * half_bytes);
+                defer tiger.free_host_slice(u8, tmp);
+                @memcpy(tmp, pk.stage.mapped.?[0 .. 2 * half_bytes]);
+                const addr = self.arena.upload_bytes(tmp, &pk.stage).addr;
+                lw.shared_gate_up = .{ .kind = .bf16, .rows = 2 * q4c.shared_intermediate_dim, .cols = q4c.hidden_dim, .data = addr, .scales = 0, .global_scale = 1.0 };
+            } else {
+                lw.shared_gate_up = self.pack_stage_bf16_to_nvfp4(pk, 2 * q4c.shared_intermediate_dim, q4c.hidden_dim);
+            }
         }
-        lw.shared_down = self.load_bf16_as_nvfp4(pk, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj.weight", .{l}) catch unreachable, q4c.hidden_dim, q4c.shared_intermediate_dim);
+        lw.shared_down = self.load_dense(pk, 4, std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj.weight", .{l}) catch unreachable, q4c.hidden_dim, q4c.shared_intermediate_dim);
 
         // Routed NVFP4 experts (256 experts): interleave gate_proj + up_proj row-by-row into w13!
         self.load_layer_experts(pk, l);
@@ -1596,6 +1613,11 @@ pub const Qwen4ModelWeights = struct {
         const bytes: u64 = @as(u64, rows) * cols * 2;
         const addr = self.upload_raw_tensor(pk, name, bytes);
         return .{ .kind = .bf16, .rows = rows, .cols = cols, .data = addr, .scales = 0, .global_scale = 1.0 };
+    }
+
+    fn load_dense(self: *Qwen4ModelWeights, pk: *PackCtx, group: u32, name: []const u8, rows: u32, cols: u32) LinearWeight {
+        if (self.dense_bf16_mask & group != 0) return self.load_bf16_exact(pk, name, rows, cols);
+        return self.load_bf16_as_nvfp4(pk, name, rows, cols);
     }
 
     fn load_bf16_as_nvfp4(self: *Qwen4ModelWeights, pk: *PackCtx, name: []const u8, rows: u32, cols: u32) LinearWeight {
