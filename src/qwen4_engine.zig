@@ -19,8 +19,10 @@ const vram_arena = @import("vram_arena.zig");
 const weights_mod = @import("weights.zig");
 
 const spv_linear_nvfp4 align(4) = @embedFile("spv_linear_nvfp4");
+const spv_linear_fp8 align(4) = @embedFile("spv_linear_fp8");
 const spv_linear_bf16 align(4) = @embedFile("spv_linear_bf16");
 const spv_linear_wmma_nvfp4 align(4) = @embedFile("spv_linear_wmma_nvfp4");
+const spv_linear_wmma_fp8 align(4) = @embedFile("spv_linear_wmma_fp8");
 const spv_moe_up align(4) = @embedFile("spv_moe_up");
 const spv_moe_down align(4) = @embedFile("spv_moe_down");
 const spv_lm_head_argmax align(4) = @embedFile("spv_lm_head_argmax");
@@ -55,7 +57,7 @@ const Q4HcUpMixPC = extern struct {
     h_norm_h_addr: u64,
     sub_in_h_addr: u64,
     global_scale: f32,
-    pad: u32 = 0,
+    mode: u32 = 2, // matches constants.WeightKind: 0 = bf16, 1 = fp8, 2 = nvfp4
 };
 
 const Q4PlePC = extern struct {
@@ -203,8 +205,10 @@ pub const MultimodalInput = struct {
 const Qwen4Pipelines = struct {
     ctx: *const vk.Context = undefined,
     linear: kernels.SpecPipeSet = .{},
+    linear_fp8: kernels.SpecPipeSet = .{},
     linear_bf16: kernels.PipePair = .{},
     linear_wmma: kernels.PipePair = .{},
+    linear_wmma_fp8: kernels.PipePair = .{},
     moe_up: kernels.SpecPipeSet = .{},
     moe_down: kernels.SpecPipeSet = .{},
     lm_head: kernels.SpecPipeSet = .{},
@@ -236,8 +240,10 @@ const Qwen4Pipelines = struct {
         return .{
             .ctx = ctx,
             .linear = kernels.SpecPipeSet.create(ctx, @sizeOf(kernels.LinearPC), spv_linear_nvfp4, 64, &bs),
+            .linear_fp8 = kernels.SpecPipeSet.create(ctx, @sizeOf(kernels.LinearPC), spv_linear_fp8, 64, &bs),
             .linear_bf16 = kernels.PipePair.create(ctx, @sizeOf(kernels.LinearBf16PC), spv_linear_bf16, 64),
             .linear_wmma = if (ctx.has_coop_matrix) kernels.PipePair.create(ctx, @sizeOf(kernels.LinearWmmaPC), spv_linear_wmma_nvfp4, 32) else .{},
+            .linear_wmma_fp8 = if (ctx.has_coop_matrix) kernels.PipePair.create(ctx, @sizeOf(kernels.LinearWmmaPC), spv_linear_wmma_fp8, 32) else .{},
             .moe_up = kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.MoeUpPC), spv_moe_up, 64, &bs, &moe_tail),
             .moe_down = kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.MoeDownPC), spv_moe_down, 64, &bs, &moe_tail),
             .lm_head = kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.LmHeadPC), spv_lm_head_argmax, 64, &bs, &lm_tail),
@@ -256,8 +262,10 @@ const Qwen4Pipelines = struct {
 
     fn deinit(self: *Qwen4Pipelines) void {
         self.linear.destroy(self.ctx);
+        self.linear_fp8.destroy(self.ctx);
         self.linear_bf16.destroy(self.ctx);
         self.linear_wmma.destroy(self.ctx);
+        self.linear_wmma_fp8.destroy(self.ctx);
         self.moe_up.destroy(self.ctx);
         self.moe_down.destroy(self.ctx);
         self.lm_head.destroy(self.ctx);
@@ -285,6 +293,7 @@ const Qwen4Pipelines = struct {
             self.cmd_linear_bf16(cmd, lw, x_h, y, B);
             return;
         }
+        const is_fp8 = (lw.kind == .fp8);
         if (B == 64) {
             if (lw.rows <= 512) {
                 // Narrow-row B=64 (e.g. hc.down [256, 8192]): linear_wmma only launches 4..8 WGs (leaving 52+ CUs idle!).
@@ -300,10 +309,12 @@ const Qwen4Pipelines = struct {
                     .B = 8,
                     .add_residual = if (add_res) 1 else 0,
                 };
-                self.dispatch(cmd, self.linear.pair(8), pc, (lw.rows + 15) / 16, 8, 1);
+                const pair = if (is_fp8) self.linear_fp8.pair(8) else self.linear.pair(8);
+                self.dispatch(cmd, pair, pc, (lw.rows + 15) / 16, 8, 1);
                 return;
             }
-            tiger.assert(self.linear_wmma.pipe != vk.VK_NULL_HANDLE);
+            const wmma_pair = if (is_fp8) self.linear_wmma_fp8 else self.linear_wmma;
+            tiger.assert(wmma_pair.pipe != vk.VK_NULL_HANDLE);
             const pc: kernels.LinearWmmaPC = .{
                 .w_addr = lw.data,
                 .s_addr = lw.scales,
@@ -314,7 +325,7 @@ const Qwen4Pipelines = struct {
                 .global_scale = lw.global_scale,
                 .add_residual = if (add_res) 1 else 0,
             };
-            self.dispatch(cmd, self.linear_wmma, pc, (lw.rows + 63) / 64, 1, 1);
+            self.dispatch(cmd, wmma_pair, pc, (lw.rows + 63) / 64, 1, 1);
             return;
         }
         const pc: kernels.LinearPC = .{
@@ -328,7 +339,8 @@ const Qwen4Pipelines = struct {
             .B = B,
             .add_residual = if (add_res) 1 else 0,
         };
-        self.dispatch(cmd, self.linear.pair(B), pc, (lw.rows + 15) / 16, 1, 1);
+        const pair = if (is_fp8) self.linear_fp8.pair(B) else self.linear.pair(B);
+        self.dispatch(cmd, pair, pc, (lw.rows + 15) / 16, 1, 1);
     }
 
     inline fn cmd_linear_bf16(self: *const Qwen4Pipelines, cmd: vk.VkCommandBuffer, lw: *const weights_mod.LinearWeight, x_h: u64, y: u64, B: u32) void {
@@ -963,6 +975,7 @@ pub const Qwen4Engine = struct {
             .h_norm_h_addr = self.h_norm_h,
             .sub_in_h_addr = self.sub_in_h,
             .global_scale = hc.up.global_scale,
+            .mode = @intFromEnum(hc.up.kind),
         }, q4c.hidden_dim / 16, gy, 1);
         self.ctx.cmd_compute_barrier(cmd);
     }

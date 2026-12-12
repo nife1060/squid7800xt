@@ -740,7 +740,9 @@ fn handle_client(
             config.context_tokens_max, config.default_temperature,
         });
         bw.append_json_escaped(config.model_name);
-        bw.append_fmt("}},\"total_slots\":1,\"model_path\":\"models/qwen4-35b-a3b-nvfp4\",\"chat_template\":\"qwen4\",\"chat_template_caps\":{{\"supports_tools\":true,\"supports_thinking\":true,\"supports_preserve_reasoning\":true}},\"modalities\":{{\"vision\":{s},\"audio\":false}},\"build_info\":\"squid7800xt-qwen4-vulkan-1.4\"}}", .{
+        bw.append_slice("},\"total_slots\":1,\"model_path\":");
+        bw.append_json_escaped(if (config.model_path.len > 0) config.model_path else "models/qwen4-35b-a3b-nvfp4");
+        bw.append_fmt(",\"chat_template\":\"qwen4\",\"chat_template_caps\":{{\"supports_tools\":true,\"supports_thinking\":true,\"supports_preserve_reasoning\":true}},\"modalities\":{{\"vision\":{s},\"audio\":false}},\"build_info\":\"squid7800xt-qwen4-vulkan-1.4\"}}", .{
             if (has_vision) "true" else "false",
         });
         send_json_response(sock, 200, bw.slice());

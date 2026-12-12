@@ -1,46 +1,63 @@
-# ROADMAP.md — Qwen4-35B-A3B next steps (Tracks 6–10)
+# ROADMAP.md — Qwen4-35B-A3B & Swift next steps
 
 Rule for every track: **A** faster at ≥ equal context & quality, **B** more context at ≥ equal speed & quality, or **C** better quality at ≥ equal speed & context. Lossy shortcuts (prompt-skip, route-tail-skip, W4A4, sub-4-bit trellis experts) are out of scope.
 
-## Baseline (`profile`, `--ctx 8192 --mtp 7`, 2026-12-11)
+## Current Baseline (v2 all-FP8 dense + Swift NVFP4A16-4o6, RX 7800 XT, 2026-12-12)
 
-| Stage | B=1 decode | B=8 verify | B=64 prefill |
-| :--- | ---: | ---: | ---: |
-| Total | `13.18 ms` | `41.57 ms` | `138.95 ms` (`460.6 tok/s`) |
-| MoE (`moe_up` + `moe_down`) | `4.76 ms` (36%) | `24.88 ms` (60%) | `91.23 ms` (66%) |
-| `hc_read` + `gdn_proj` | `3.47 ms` | `8.61 ms` | `19.65 ms` |
-| `lm_head` | `1.12 ms` (~roofline) | `1.59 ms` | — |
+| Metric | Value | Notes |
+| :--- | ---: | :--- |
+| Quality (`kld_ref_ctx5120_every10`, 25,854 rows) | **KLD `0.07097`**, top-1 **`93.95%`**, PPL **`1.0532`** | Beats basalt NVFP4 (`0.072` / `93.7%`); within `+0.0056` of full BF16 dense (`0.06534`) |
+| Dense VRAM / LRU residency | `2.19 GiB` / **`164–167/256`** VRAM experts | `98.3–99.0%` warm LRU hit rate; `.squid` v2 (`20.01 GiB`) loads in `10.15–11.05 s` |
+| Swift `bench` (`256 tok`, `xhigh`, `mtp=7`) | **`103.09 tok/s`** median / **`109.27 tok/s`** warm | `AL=3.11`, `acc=46.5%`; `T=0.7` Coupled Gumbel-Max: **`96.98 / 100.79 tok/s`** (`AL=2.74`) |
+| Swift `bench` (`256 tok`, `mtp=0`) | **`76.19 tok/s`** median (`76.24 tok/s` warm) | Base `bench` (`xhigh`, `mtp=7`): `97.61 / 101.80 tok/s` (`AL=2.83`) |
+| Stage profile (`Base`, `--ctx 8192 --mtp 7`) | `B=1: 15.79 ms` · `B=4: 29.73 ms` · `B=8: 50.71 ms` | `B=1` MoE `4.98 ms`, `hc_read+gdn_proj 5.12 ms`; `B=8` MoE `29.98 ms` (59%), `hc_read+gdn_proj 10.63 ms` |
+| Cold prefill (`B=64` / `1,024`-tok super-chunk) | `~330–372 tok/s` `B=64` / `~800–1,000 tok/s` super-chunk | `sccheck` bit-exact (`0/66,179,072` differing bytes) on both Base and Swift |
 
-B=1 byte roofline ≈ `5.3 ms` (experts `566 MB` + dense `~1.1 GB` + FP8 head `0.5 GB` @ `532 GB/s`, plus ~4% expert misses over PCIe) → decode runs at ~40% of roofline.
+## Completed (Tracks 6p1, 7, 8)
 
-## Order of work
+- **Track 6 phase 1 (Exp 21):** Layer-major `16×64` super-chunk prefill + expert-grouped `qwen4_moe_wmma.comp` (`385 → 678 tok/s` cold, `~1,007 tok/s` super-chunk, bit-exact `sccheck`).
+- **Track 7 — KLD harness & per-row FP8 dense upgrade (Exps 22–23):** Fixed `SQUID_DENSE_BF16` bit-8 null `s_addr` fault in `qwen4_hc_up_mix.comp` + BF16 `dense_est` reserve; attributed the entire `0.143 → 0.065` gap to dense NVFP4 rounding (**QSA `-0.0271`**, **HC `-0.0235`**, **GDN `-0.0163`**, Shared `-0.0032`, PLE `-0.0013`). Built `linear_fp8.comp`, `linear_wmma_fp8.comp`, and FP8 mode in `qwen4_hc_up_mix.comp` (`default_dense_fp8_mask=31`, `squid_version=2`) → smoke KLD **`0.07097`** (`dKLD -0.07236`), top-1 **`93.95%`**.
+- **Track 8 — `Swift-Qwen4-35B-A3B` integration (Exp 23):** Downloaded & SHA256-verified `AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6` (`43.67 GiB`, 47 shards). Added auto-detected `compressed-tensors` NVFP4 (`weight_packed` + `1/weight_global_scale`), BF16 + F32 PLE `weight_scale`, dynamic `/props` `model_path`, and automatic `swift-qwen4-35b-a3b` + `--effort xhigh` defaults. Base `DFlash2` transfers seamlessly (equal or higher `AL` than Base); vision QA & `mtp=0`/`mtp=7` parity verified.
 
-### Track 6 — Large-chunk expert-grouped WMMA prefill (A) — **phase 1 done (Exp 21)**
-- Finding: real cold prefill (2,775-token prompt) ran at `385 tok/s` with a ~72% expert hit rate; each 64-token chunk touched ~87% of experts and pulled ~4.4 GB of cold experts zero-copy over PCIe (~80% of prefill time).
-- Done: layer-major super-chunks (`16×64` + `4×64` tail). Attention/GDN + routing run per 64-token view in order (exact B=64 numerics); one routed-expert pass per layer covers all tokens. New `qwen4_moe_wmma.comp` expert-grouped WMMA GEMM (gate+up + fused SwiGLU, chunked down + deterministic reduce), used for B=64 too so both paths stay bit-identical (`squid7800xt sccheck`).
-- Result: `385 → 678 tok/s` cold, `418 → 803 tok/s` warm on 2,775 tokens; `~1,007 tok/s` inside a 1,024-token super-chunk; B=64 `405 → 481 tok/s`; decode unchanged (`12.5 ms` B=1, `38 ms` B=8 verify).
-- Next (phase 2): attention/GDN views are now 55% of super-chunk time (`~550 ms` / 1,024 tok) → run the per-token projections (`hc_read`, `gdn_proj`, `qsa_proj`, `out_proj`, router) at B=N with weight tiles reused across M-tiles; keep only conv/state/attention sequential. Tune WMMA MoE (`~190 ms` up, `~94 ms` down per 1,024 tok). Target `≥ 2,000 tok/s`.
-- Open: WMMA accumulates in F32 where the scalar kernel used F16 partial sums (single-layer rel_l2 ~4e-4); confirm with Track 7 KLD.
+---
 
-### Track 7 — Qwen4 KLD quality harness (C, prerequisite) — **harness done**
-- `squid7800xt kld` + `eval/kld.py` score against basalt's BF16 Qwen4 reference (`jesdga/basalt-quality-v2`, 417 conversations, 205,459 assistant rows) through the real prefill path (or `--kld-path verify`); KLD / top-1 / PPL ratio with conversation-cluster bootstrap CIs per category and paired dKLD between runs.
-- Baseline (Exp 21 build): KLD `0.160` [0.146, 0.175], top-1 `90.1%`, PPL ratio `1.150` vs basalt's NVFP4 pack `0.072` / `93.7%`. WMMA vs scalar MoE: dKLD `-0.0003` (no effect); BF16 KV: `-0.004`; error flat over position.
-- Next: attribute the gap. Suspect load-time NVFP4 rounding of the BF16 dense weights (basalt keeps them int8-row). `SQUID_DENSE_BF16=<mask>` keeps groups in BF16 for ablation; run one group at a time (all groups at once crashed the machine).
+## Active Order of Work
 
-### Track 8 — Next-layer expert prefetch (A, lossless)
-- Apply layer `l+1`'s router to layer `l`'s hidden state, promote predicted VRAM misses on the transfer queue while layer `l` computes. Wrong predictions fall back to today's zero-copy path.
-- Target: cut B=8 verify MoE (`24.9 ms`, ~3× roofline) and raise effective hit rate; each 1% hit rate ≈ 2 ms per verify.
+### 1. Frequency-Sorted Static Expert Pre-Seeding (A — quick win, zero runtime cost)
+- Problem: VRAM loads experts `[0..163]` in arbitrary index order, so cold Run 1 starts at `58 tok/s` (`89.2%` LRU hit, `832` promotions) vs warm Run 3's `109 tok/s` (`98.3%`).
+- Plan: Record global per-layer expert activation frequencies once (over coding + reasoning traces / `basalt-quality-v2`) and store the top-`vpl` hottest experts first in VRAM at `.squid` load time.
+- Target: Turn 1 starts at `~96–97%` LRU hit rate (`+20–30 tok/s` on cold/short turns, faster cold prefill).
 
-### Track 9 — Host-tier QSA KV with selected-block gather (B)
-- QSA attends to only top-512 blocks (2,048 tok). Keep indexer K (`0.64 KiB/tok`) + recent window + a selected-block LRU in VRAM; main Q4_1 K/V in pinned DDR5 (gather ≈ `13 MB/tok`, ≤ `0.6 ms`).
-- Target: 256K–1M context with 64K-level expert residency and ≤ 5% decode cost; freed VRAM can upgrade KV to int8 (C).
+### 2. Dense Decode Recovery & `INT8` vs `FP8` Sweep (A + C)
+- Problem: Upgrading dense weights to FP8 added `+2.5 ms` at `B=1` (`13.2 → 15.8 ms`) and `+2.0 ms` at `B=8` (`hc_read + gdn_proj = 10.6 ms`). `hc.down [256, 8192]` currently launches only 16 WGs on 60 CUs at `B=1..8`, and shared-input GDN/QSA projections execute as 4 separate dispatches.
+- Plan:
+  - Add 4-way split-K (`B=1`) and `Grid.y` tiling (`B=4/8`) for narrow-row `hc.down [256, 8192]`.
+  - Concatenate shared-input dense projections at pack time (`gdn.in_proj_{qkv,z,a,b}` and `qsa.{q,k,v,idx_qk}_proj`) to cut ~120 dispatches/barriers per step and lift CU occupancy on `k_proj`/`v_proj`.
+  - Benchmark **per-row `INT8` (`i8`)** dense weights against per-row `FP8 E4M3`: identical `1.0 B/param` (`2.19 GiB` VRAM), 7 mantissa bits vs 3 (target KLD `0.071 → ~0.066`, matching BF16), and register-direct `i8 → f16` unpack with zero 256-entry LDS LUT lookups.
 
-### Track 10 — Smaller wins
-- **Dense GEMV at B=1/B=8 (A):** split-K / Grid.y for narrow rows (`hc.down [256, 8192]`), fuse HC read + GDN proj; target −1.5–2 ms/token.
-- **Dense precision (C, after Track 7):** per-group sensitivity sweep; promote only sensitive dense groups to int8/FP8 rows, or GPTQ-style error-feedback NVFP4 scales (zero runtime cost).
-- **FWHT-256 rotated Q4_1 KV (C):** same bytes, lower quantization error; inverse-rotate V output.
-- **DFlash2 draft vocab + context rows (A):** reuse Inkling's draft-vocab path for the drafter head.
-- **Cost-model draft length (A):** pick B ∈ {1..8} per window from draft confidence and measured per-B cost.
-- **Tree verification for DFlash2 (A, harder):** verify a small top-16 tree per B=8 pass; needs per-branch GDN state.
+### 3. Verify Bottleneck (`B=8` `moe_up`) & Cost-Model Adaptive Verify (A)
+- Problem: `B=8` `moe_up` is `29.2 ms` (59% of verify time, ~3× off byte roofline), and the fixed `spec_threshold=0.35` frequently pays `46.5 ms` for `B=8` when `B=4` (`28.3 ms`) yields higher `E[accepted] / ms` at Swift's `AL ≈ 3.1` (`2.74` at `T=0.7`).
+- Plan:
+  - Profile and optimize `moe_up.comp` (`SPEC_B=8`): isolate uncached `x_buf` loads, persistent WG imbalance across cold PCIe experts, and `tmask` branch overhead.
+  - Replace fixed `spec_threshold` with a calibrated expected-tokens-per-ms selector across `B ∈ {1, 2, 4, 8}` using measured verify timings and draft survival probabilities.
+  - Explore Swift-tuned `DFlash2` (community release or lightweight 5-layer fine-tune on Swift `<think>` trajectories) to push `AL` from `~3.1 → 4.5–5.0+` (`~140–160+ tok/s`).
 
-Not pursued: re-quantizing experts (RadixArk NVFP4 already beats a BF16-route conversion per basalt, `0.0196` vs `0.0230` KLD), STQ-Trellis 3.0 bpw (KLD `0.133` vs `0.072`).
+### 4. Track 6 Phase 2 — `B=N` Super-Chunk Dense Prefill (A)
+- Problem: With FP8 dense, `hc_read + gdn_proj + qsa_proj` in `B=64` views takes `31.6 ms/64 tok` (`~505 ms` / 1,024-tok super-chunk, >55% of prefill).
+- Plan: Run per-token dense projections (`hc_read`, `gdn_proj`, `qsa_proj`, `out_proj`, `router`, shared expert) across the full super-chunk (`B=1024`) reusing weight tiles across `16×64` M-tiles; keep only conv/GDN-state/QSA attention sequential. Tune WMMA MoE (`~190 ms` up, `~94 ms` down).
+- Target: `≥ 1,800–2,200 tok/s` cold prefill (`32K` prompt in `~15 s`).
+
+### 5. Agentic Polish & Full Verification (A + C)
+- Expand host-RAM prefix cache from `3` slots (`219 MiB`) to an **8–16 slot LRU pool** (`~0.6–1.2 GiB` DDR5, 0 VRAM) for branching tool calls, retries, and multi-agent sessions.
+- Move LRU expert promotion swaps onto RX 7800 XT's dedicated Vulkan transfer/SDMA queue to overlap cold promotions with `DFlash2` drafting instead of blocking the graphics queue.
+- Run the full 417-conversation `kld` (`--every 1`) sweep to lock in the final full-suite KLD number vs Exp 22's `0.160`.
+
+---
+
+## Deferred / Not Pursued
+
+- **Next-layer speculative expert prefetch (old Track 9):** Warm decode LRU hit rate is already `97.0–99.0%` (`95.6%` on 2048-tok reasoning); <1–2 ms ceiling doesn't justify speculative routing & cross-queue sync complexity. Static pre-seeding + async SDMA covers the real win cleanly.
+- **Host-tier QSA KV with selected-block gather (old Track 10):** QSA Q4_1 KV + indexer is only `7.04 KiB/tok` (`0.88 GiB @ 128K`, `1.76 GiB @ 256K`), so 128K–256K already fits comfortably in VRAM. Revisit only if `>256K` contexts become a daily requirement.
+- **FWHT-256 rotated Q4_1 KV:** Track 7 measured BF16 KV vs Q4_1 KV at only `dKLD = -0.004`.
+- **DFlash2 draft vocab / tree verification:** `draft_block` is only `3.37 ms` (6.7% of cycle), and tree verification adds heavy 60 MiB GDN state branching to a MoE-bandwidth-bound step.
+- **Re-quantizing routed experts / STQ-Trellis 3.0 bpw / GGUF dequant paths:** `RadixArk` ModelOpt NVFP4 & `4o6` NVFP4 already deliver `0.071` KLD; sub-4-bit / GGUF paths are out of scope.

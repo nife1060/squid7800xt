@@ -4,7 +4,7 @@ Single-binary, zero-Python **Zig + Vulkan 1.4 Compute (`SPIR-V 1.6`)** inference
 
 Supports two model families auto-detected from `config.json`:
 - **[`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (+ DSpark 3-layer MTP speculative decoding)
-- **[`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (+ [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) block-diffusion speculative decoding)
+- **Qwen4-35B-A3B** — both **[`AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6`](https://huggingface.co/AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6)** (`compressed-tensors` 4-over-6 NVFP4) and **[`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (ModelOpt NVFP4), with per-row FP8 E4M3 dense weights (`KLD 0.071`, `93.95%` top-1) and **[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** block-diffusion speculative decoding
 
 Inspired by [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) and tuned with [`sybil-solutions/inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill).
 
@@ -18,7 +18,7 @@ Inspired by [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) an
 - **Fits 35B MoE + 20 GB N-gram Tables natively in 16 GiB VRAM:**
   - **Inkling-2-Mini:** all 998 target + DSpark MTP weights packed on-the-fly to **NVFP4** (`13.63 GiB` VRAM), with embeddings (`0.86 GiB`), `markov_w1` (`98 MiB`), and an automatic host-RAM expert tier at 64K–128K context so the full Q4 KV cache stays in VRAM.
   - **Qwen4-35B-A3B:** **Dynamic LRU Hot-Expert VRAM Cache** (~166–205 / 256 experts/layer in VRAM with async DMA promotions between steps) + **zero-VRAM NVMe `mmap()`** for Layer-1 PLE n-gram tables (`20.48 GB` on disk, reading only `2 KB/tok`) + pre-packed **`qwen4.squid`** binary cache (`19.28 GiB`) cutting load time **5.0×** (`51.46 s → 10.34 s`, `1.86 GiB/s` double-buffered async DMA).
-- **Hand-Tuned RDNA 3 Vulkan 1.4 Compute Kernels (40 compute shaders):**
+- **Hand-Tuned RDNA 3 Vulkan 1.4 Compute Kernels (42 compute shaders):**
   - Wave64 + 256-entry LDS `f16vec2` LUT NVFP4 GEMV (`562.1 GB/s` effective on LM head) + `Grid.y` batch tiling for narrow `B=64` projections
   - `VK_KHR_cooperative_matrix` (WMMA) `B=64` batched prefill (`240–301 tok/s` Inkling, `355–412 tok/s` Qwen4) and 27-layer Qwen4 Vision ViT (`qwen4_vision_gemm.comp` + `qwen4_vision.comp`, exact BF16 in pinned DDR5 = `0 MiB` permanent VRAM, `cosine = 0.9999990` vs. FP32 reference)
   - Qwen4 hybrid architecture kernels: fused 4-stream Gated Hyper-Connections (`qwen4_hc_up_mix.comp`), 512-thread register-resident Gated DeltaNet (`qwen4_gdn.comp`, `8 vec4` VGPRs), Interleaved M-RoPE `[11, 11, 10]` (`qwen4_qsa_prep.comp`), deterministic O(N) 2-pass 11-bit Radix Top-512 + LDS bitonic sort + GQA-8 Split-K Sparse FlashAttention (`qwen4_qsa_attn.comp`, **`1.35 ms` at 64K**)
@@ -60,7 +60,7 @@ Inspired by [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) an
 | Model load (`qwen4.squid` vs. safetensors) | **10.34 s** (`1.86 GiB/s`) vs. `51.46 s` | **5.0× faster**; bit-exact `128/128` token parity |
 | Vision (`Qwen4MoeVisionModel` 27L BF16 + M-RoPE) | **`56.8 ms` (256×256) / `220 ms` (640×320)** | `0 MiB` permanent VRAM (pinned DDR5); `cosine=0.9999990`, `max_err=0.0012` vs. FP32 ref; `114–127 tok/s` visual QA with DFlash2 |
 
-Full roofline analysis, Qwen4 architecture specs, Track 1–5 results (including **Track 5 Vision / M-RoPE**), and A/B experiment logs (including reverted regressions) are in [THEORY.md](THEORY.md), [PLAN.md](PLAN.md), [QWEN4_PLAN.md](QWEN4_PLAN.md), and [ledger.jsonl](ledger.jsonl).
+Full roofline analysis, active roadmap, and A/B experiment logs (including reverted regressions) are in [THEORY.md](THEORY.md), [ROADMAP.md](ROADMAP.md), and [ledger.jsonl](ledger.jsonl).
 
 ---
 
@@ -71,7 +71,7 @@ Full roofline analysis, Qwen4 architecture specs, Track 1–5 results (including
 - **Build tools:** [Zig 0.17.1](https://ziglang.org/) and Khronos [`glslang`](https://github.com/KhronosGroup/glslang/releases) (`vulkan1.4` / `SPIR-V 1.6`)
 - **Model files:**
   - **Inkling-2-Mini:** `thinkingmachines/Inkling-2-Mini` (`model-00001-of-00001.safetensors`, `tokenizer.json`, optionally `mtp.safetensors` + `draft_vocab_49k.bin`) in `models/inkling-2-mini/`
-  - **Qwen4-35B-A3B:** `RadixArk/Qwen4-35B-A3B-NVFP4` (all 11 safetensors shards, `model.safetensors.index.json`, `config.json`, `tiktoken.model`) in `models/qwen4-35b-a3b-nvfp4/`, and optionally `RadixArk/Qwen4-35B-A3B-Dflash2` in `models/qwen4-35b-a3b-dflash2/` (auto-discovered sibling folder, or specify `--draft-model <dir>`)
+  - **Qwen4-35B-A3B / Swift:** `AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6` in `models/swift-qwen4-35b-a3b-nvfp4/` or `RadixArk/Qwen4-35B-A3B-NVFP4` in `models/qwen4-35b-a3b-nvfp4/` (all safetensors shards, `model.safetensors.index.json`, `config.json`, `tiktoken.model`), and optionally `RadixArk/Qwen4-35B-A3B-Dflash2` in `models/qwen4-35b-a3b-dflash2/` (auto-discovered sibling folder, or specify `--draft-model <dir>`)
 
 ---
 
@@ -85,7 +85,7 @@ zig build -Doptimize=fast -Dglslang=glslang
 .\tools\zig\zig.exe build -Doptimize=fast
 ```
 
-Output binary: `zig-out\bin\squid7800xt.exe` (all 40 compiled SPIR-V shaders are embedded directly in the executable).
+Output binary: `zig-out\bin\squid7800xt.exe` (all 42 compiled SPIR-V shaders are embedded directly in the executable).
 
 ---
 
@@ -106,6 +106,9 @@ Subsequent `serve` / `generate` / `bench` runs automatically detect and load `qw
 ```powershell
 # Inkling-2-Mini (auto-detected)
 .\zig-out\bin\squid7800xt.exe serve models/inkling-2-mini --host 127.0.0.1 --port 8000 --ctx 65536 --mtp 7
+
+# Swift-Qwen4-35B-A3B + DFlash2 (auto-detected, defaults to model=swift-qwen4-35b-a3b, --effort xhigh)
+.\zig-out\bin\squid7800xt.exe serve models/swift-qwen4-35b-a3b-nvfp4 --host 127.0.0.1 --port 8000 --ctx 65536 --mtp 7
 
 # Qwen4-35B-A3B + DFlash2 (auto-detected)
 .\zig-out\bin\squid7800xt.exe serve models/qwen4-35b-a3b-nvfp4 --host 127.0.0.1 --port 8000 --ctx 65536 --mtp 7
@@ -161,7 +164,7 @@ Connect any client:
 ## Project Layout
 
 ```text
-build.zig              # Zig + glslang SPIR-V 1.6 build pipeline (embeds all 38 compute shaders)
+build.zig              # Zig + glslang SPIR-V 1.6 build pipeline (embeds all 42 compute shaders)
 src/
   main.zig             # CLI entry point (ceilings, pack, load, generate, bench, profile, longctx, attncheck, dflashcheck, score, serve)
   model_arch.zig       # Auto-detection of Inkling-2-Mini vs. Qwen4-35B-A3B from config.json
@@ -186,9 +189,8 @@ src/
   qwen4_tokenizer.zig  # Zero-malloc Qwen4 tiktoken BPE tokenizer (248,320 vocab)
   qwen4_vision.zig     # Zero-dependency Win32 WIC image loader + 27L BF16 ViT + 16-slot encoded image cache
   qwen4_server.zig     # Zero-malloc Winsock2 OpenAI + llama.cpp server + Qwen4 XML tools & multimodal vision
-shaders/               # 40 GLSL 4.60 / SPIR-V 1.6 compute shaders + 2 shared headers (common.glsl, nvfp4_scale_search.glsl)
+shaders/               # 42 GLSL 4.60 / SPIR-V 1.6 compute shaders + 2 shared headers (common.glsl, nvfp4_scale_search.glsl)
 THEORY.md              # RX 7800 XT roofline & memory-budget model
-PLAN.md                # Inkling-2-Mini hill-climbing experiment log
-QWEN4_PLAN.md          # Qwen4-35B-A3B + DFlash2 architecture, milestones, and Tracks 1-3 results
-ledger.jsonl           # Machine-readable experiment results (Exps 0-20)
+ROADMAP.md             # Current baseline, completed tracks, and prioritized next steps
+ledger.jsonl           # Machine-readable experiment results (Exps 0-23)
 ```

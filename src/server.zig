@@ -25,6 +25,7 @@ pub const ServerConfig = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 8000,
     model_name: []const u8 = "inkling-2-mini",
+    model_path: []const u8 = "",
     api_key: []const u8 = "",
     default_effort: []const u8 = "none",
     default_mtp: u32 = 7,

@@ -396,10 +396,12 @@ pub fn main() void {
         var seed: u32 = 42;
         var debug_mtp: bool = false;
         var effort: []const u8 = "none";
+        var effort_explicit: bool = false;
         var host: []const u8 = "127.0.0.1";
         var port: u16 = 8000;
         var api_key: []const u8 = "";
         var model_name: []const u8 = arch.default_model_name();
+        var model_name_explicit: bool = false;
         var no_prefix_cache: bool = false;
         var expert_tier: ?u32 = null; // null = auto (size from VRAM budget and --ctx)
         var kv_format: constants.KVFormat = .q4;
@@ -458,6 +460,7 @@ pub fn main() void {
             } else if (std.mem.eql(u8, flag, "--model-name") and ai + 1 < args.count) {
                 ai += 1;
                 model_name = args.slices[ai];
+                model_name_explicit = true;
             } else if (std.mem.eql(u8, flag, "--expert-tier") and ai + 1 < args.count) {
                 ai += 1;
                 expert_tier = if (std.mem.eql(u8, args.slices[ai], "auto")) null else (std.fmt.parseInt(u32, args.slices[ai], 10) catch null);
@@ -486,6 +489,7 @@ pub fn main() void {
             } else if (std.mem.eql(u8, flag, "--effort") and ai + 1 < args.count) {
                 ai += 1;
                 effort = args.slices[ai];
+                effort_explicit = true;
             } else if (std.mem.eql(u8, flag, "--draft-model") and ai + 1 < args.count) {
                 ai += 1;
                 draft_model_dir = args.slices[ai];
@@ -507,6 +511,10 @@ pub fn main() void {
         }
 
         if (arch == .qwen4_moe) {
+            if (is_swift_model_dir(model_dir)) {
+                if (!model_name_explicit) model_name = "swift-qwen4-35b-a3b";
+                if (!effort_explicit) effort = "xhigh";
+            }
             if (is_score) {
                 if (score_tokens_path.len == 0) {
                     tiger.print_stderr("Usage: squid7800xt score <qwen4_dir> --tokens in.i32|text.txt [--out out.bin --window 1024 --topk 20]\n", .{});
@@ -579,6 +587,7 @@ pub fn main() void {
                     .host = host,
                     .port = port,
                     .model_name = model_name,
+                    .model_path = model_dir,
                     .api_key = api_key,
                     .default_effort = effort,
                     .default_mtp = mtp,
@@ -889,4 +898,14 @@ pub fn main() void {
     }
 
     tiger.print_stderr("Usage: squid7800xt <ceilings|pack|load|generate|bench|profile|longctx|attncheck|dflashcheck|score|serve> [model_dir] [--prompt ... --max-tokens N --ctx N --mtp N --host H --port P --expert-tier auto|N --no-cache --save-cache]\n", .{});
+}
+
+fn is_swift_model_dir(path: []const u8) bool {
+    const needle = "swift";
+    if (path.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= path.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(path[i .. i + needle.len], needle)) return true;
+    }
+    return false;
 }

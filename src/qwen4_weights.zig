@@ -546,6 +546,9 @@ const PackCtx = struct {
 };
 
 pub const Qwen4ModelWeights = struct {
+    // Default per-row FP8 dense mask: all 5 dense groups (GDN 1 | QSA 2 | Shared 4 | HC 8 | PLE 16 = 31, +0.73 GiB VRAM -> KLD 0.071!)
+    pub const default_dense_fp8_mask: u32 = 1 | 2 | 4 | 8 | 16;
+
     ctx: *const vk.Context = undefined,
     sf: safetensors.ShardedSafetensors = .{}, // keeps shards 0..4 mmap'd for PLE!
     arena: vram_arena.VRAMArena = .{},
@@ -555,6 +558,7 @@ pub const Qwen4ModelWeights = struct {
     embed_tokens: u64 = 0, // [248320, 2048] BF16 in zero-copy pinned DDR5 (0.95 GiB)
     lm_head: LinearWeight = .{}, // [248320, 2048] per-row FP8 E4M3 in VRAM (0.47 GiB)
     dense_bf16_mask: u32 = 0, // Track 7 ablation (SQUID_DENSE_BF16)
+    dense_fp8_mask: u32 = default_dense_fp8_mask, // Per-row FP8 dense mask (SQUID_DENSE_FP8)
     final_hc: HyperConnWeights = .{},
     ple: PleWeights = .{},
     layers: [q4c.layer_count]Qwen4LayerWeights = @splat(.{}),
@@ -572,15 +576,20 @@ pub const Qwen4ModelWeights = struct {
         allow_squid_cache: bool,
         save_squid_after: bool,
     ) bool {
-        // Track 7 ablation: SQUID_DENSE_BF16=<mask> keeps dense groups as exact BF16 instead of load-time NVFP4
-        // (1 GDN qkv/z/out, 2 QSA q/k/v/o/indexer, 4 shared expert, 8 hyper-connection mixers, 16 PLE projections).
+        // Dense precision overrides (1 GDN qkv/z/out, 2 QSA q/k/v/o/indexer, 4 shared expert, 8 HC mixers, 16 PLE proj):
+        // Default keeps GDN + QSA + HC in per-row FP8 E4M3 (mask 0xb) and shared + PLE in NVFP4.
+        self.dense_fp8_mask = default_dense_fp8_mask;
         {
             var env_buf: [32]u8 = undefined;
-            const n = tiger.GetEnvironmentVariableA("SQUID_DENSE_BF16", &env_buf, env_buf.len);
-            if (n > 0 and n < env_buf.len) self.dense_bf16_mask = std.fmt.parseInt(u32, env_buf[0..n], 0) catch 0;
+            const n_bf = tiger.GetEnvironmentVariableA("SQUID_DENSE_BF16", &env_buf, env_buf.len);
+            if (n_bf > 0 and n_bf < env_buf.len) self.dense_bf16_mask = std.fmt.parseInt(u32, env_buf[0..n_bf], 0) catch 0;
+            const n_f8 = tiger.GetEnvironmentVariableA("SQUID_DENSE_FP8", &env_buf, env_buf.len);
+            if (n_f8 > 0 and n_f8 < env_buf.len) self.dense_fp8_mask = std.fmt.parseInt(u32, env_buf[0..n_f8], 0) catch default_dense_fp8_mask;
             if (self.dense_bf16_mask != 0) tiger.print_stdout("[qwen4_w] SQUID_DENSE_BF16=0x{x}: dense groups kept in BF16 (squid cache bypassed)\n", .{self.dense_bf16_mask});
+            if (self.dense_fp8_mask != default_dense_fp8_mask) tiger.print_stdout("[qwen4_w] SQUID_DENSE_FP8=0x{x}: custom FP8 dense mask (squid cache bypassed)\n", .{self.dense_fp8_mask});
         }
-        if (allow_squid_cache and !save_squid_after and self.dense_bf16_mask == 0) {
+        const default_dense_cfg = (self.dense_bf16_mask == 0 and self.dense_fp8_mask == default_dense_fp8_mask);
+        if (allow_squid_cache and !save_squid_after and default_dense_cfg) {
             if (self.try_load_squid_cache(ctx, model_dir, vram_experts_per_layer, runtime_reserve_bytes)) {
                 return true;
             }
@@ -601,7 +610,13 @@ pub const Qwen4ModelWeights = struct {
 
         // Probe available VRAM BEFORE allocating slabs so we size the LRU expert pool cleanly!
         const free_vram = ctx.probe_vram_allocatable();
-        const dense_est: u64 = 1_550 * 1024 * 1024; // ~1.50 GiB dense + FP8 LM head + alignment slack
+        var dense_est: u64 = 1_550 * 1024 * 1024; // ~1.50 GiB all-NVFP4 dense + FP8 LM head + alignment slack
+        const fp8_only_mask = self.dense_fp8_mask & ~self.dense_bf16_mask;
+        if (self.dense_bf16_mask & 1 != 0) dense_est += 1_650 * 1024 * 1024 else if (fp8_only_mask & 1 != 0) dense_est += 460 * 1024 * 1024;
+        if (self.dense_bf16_mask & 2 != 0) dense_est += 512 * 1024 * 1024 else if (fp8_only_mask & 2 != 0) dense_est += 144 * 1024 * 1024;
+        if (self.dense_bf16_mask & 4 != 0) dense_est += 256 * 1024 * 1024 else if (fp8_only_mask & 4 != 0) dense_est += 64 * 1024 * 1024;
+        if (self.dense_bf16_mask & 8 != 0) dense_est += 640 * 1024 * 1024 else if (fp8_only_mask & 8 != 0) dense_est += 176 * 1024 * 1024;
+        if (self.dense_bf16_mask & 16 != 0) dense_est += 64 * 1024 * 1024 else if (fp8_only_mask & 16 != 0) dense_est += 16 * 1024 * 1024;
         const safety_margin: u64 = 192 * 1024 * 1024;
         const avail_for_experts: u64 = if (free_vram > dense_est + runtime_reserve_bytes + safety_margin)
             free_vram - dense_est - runtime_reserve_bytes - safety_margin
@@ -673,16 +688,16 @@ pub const Qwen4ModelWeights = struct {
             vpl,
         });
 
-        if (save_squid_after and self.dense_bf16_mask == 0) {
+        if (save_squid_after and default_dense_cfg) {
             _ = self.save_squid_cache(model_dir);
         }
         return true;
     }
 
-    // ---- Pre-Packed `.squid` Fast-Load Binary Cache (v1) ----
+    // ---- Pre-Packed `.squid` Fast-Load Binary Cache (v2: per-row FP8 GDN/QSA/HC dense) ----
 
     const squid_magic = "SQUIDQ4\x00".*;
-    const squid_version: u32 = 1;
+    const squid_version: u32 = 2;
     const squid_max_dense_slabs: usize = 16;
 
     const SquidAddr = extern struct {
@@ -1414,10 +1429,21 @@ pub const Qwen4ModelWeights = struct {
         self.ple.shard_row_offsets[q4c.ple_ngram_shards] = running_rows;
         self.ple.total_rows = running_rows;
 
-        // Read scalar weight_scale + I64 hashing buffers.
-        const ws_bytes = self.sf.data_slice(self.sf.lookup("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"));
-        tiger.assert(ws_bytes.len == 4);
-        self.ple.weight_scale = @bitCast(std.mem.readInt(u32, ws_bytes[0..4], .little));
+        // Read scalar weight_scale (F32 in ModelOpt, BF16 in compressed-tensors / vLLM FP8 PLE) + I64 hashing buffers.
+        const ws_info = self.sf.lookup("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale");
+        const ws_bytes = self.sf.data_slice(ws_info);
+        if (ws_info.dtype == .f32) {
+            tiger.assert(ws_bytes.len == 4);
+            self.ple.weight_scale = @bitCast(std.mem.readInt(u32, ws_bytes[0..4], .little));
+        } else if (ws_info.dtype == .bf16) {
+            tiger.assert(ws_bytes.len == 2);
+            const b16 = std.mem.readInt(u16, ws_bytes[0..2], .little);
+            self.ple.weight_scale = @bitCast(@as(u32, b16) << 16);
+        } else {
+            tiger.print_stderr("[qwen4_w] Unsupported PLE weight_scale dtype: {s}\n", .{ws_info.dtype.name()});
+            @panic("Unsupported PLE weight_scale dtype");
+        }
+        tiger.assert(std.math.isFinite(self.ple.weight_scale) and self.ple.weight_scale > 0.0);
 
         const mul_bytes = self.sf.data_slice(self.sf.lookup("model.language_model.layers.1.ple.ple_embedding.layer_multipliers"));
         tiger.assert(mul_bytes.len == q4c.ple_ngram_size * 8);
@@ -1507,6 +1533,8 @@ pub const Qwen4ModelWeights = struct {
                 @memcpy(tmp, pk.stage.mapped.?[0 .. 2 * half_bytes]);
                 const addr = self.arena.upload_bytes(tmp, &pk.stage).addr;
                 lw.shared_gate_up = .{ .kind = .bf16, .rows = 2 * q4c.shared_intermediate_dim, .cols = q4c.hidden_dim, .data = addr, .scales = 0, .global_scale = 1.0 };
+            } else if (self.dense_fp8_mask & 4 != 0) {
+                lw.shared_gate_up = self.pack_stage_bf16_to_fp8(pk, 2 * q4c.shared_intermediate_dim, q4c.hidden_dim);
             } else {
                 lw.shared_gate_up = self.pack_stage_bf16_to_nvfp4(pk, 2 * q4c.shared_intermediate_dim, q4c.hidden_dim);
             }
@@ -1524,9 +1552,26 @@ pub const Qwen4ModelWeights = struct {
 
         const w13_row_w: usize = q4c.hidden_dim / 2; // 1024 B
         const w13_row_s: usize = q4c.hidden_dim / 16; // 128 B
+        const w13_proj_w_bytes: usize = q4c.moe_intermediate_dim * w13_row_w;
+        const w13_proj_s_bytes: usize = q4c.moe_intermediate_dim * w13_row_s;
+        const w2_proj_w_bytes: usize = @intCast(q4c.expert_w2_data_bytes);
+        const w2_proj_s_bytes: usize = @intCast(q4c.expert_w2_scale_bytes);
         const slot_bytes: usize = @intCast(q4c.expert_slot_bytes);
         const batch_cap: u32 = @intCast(@min(pk.stage.size / q4c.expert_slot_bytes, 64));
         tiger.assert(batch_cap >= 16);
+
+        // Auto-detect NVFP4 checkpoint schema:
+        //   - compressed-tensors (`nvfp4-pack-quantized`): `weight_packed` + `weight_scale` + `weight_global_scale` (= 1/s2)
+        //   - ModelOpt (`RadixArk`):                       `weight`        + `weight_scale` + `weight_scale_2`      (= s2)
+        const probe_ct_name = std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.0.gate_proj.weight_packed", .{l}) catch unreachable;
+        const is_compressed_tensors = self.sf.lookup_optional(probe_ct_name) != null;
+        const w_suffix: []const u8 = if (is_compressed_tensors) "weight_packed" else "weight";
+        const s2_suffix: []const u8 = if (is_compressed_tensors) "weight_global_scale" else "weight_scale_2";
+        if (l == 0) {
+            tiger.print_stdout("[qwen4_w] Routed expert schema: {s}\n", .{
+                if (is_compressed_tensors) "compressed-tensors NVFP4 (weight_packed + 1/weight_global_scale)" else "ModelOpt NVFP4 (weight + weight_scale_2)",
+            });
+        }
 
         var e0: u32 = 0;
         while (e0 < q4c.expert_count) : (e0 += batch_cap) {
@@ -1542,20 +1587,32 @@ pub const Qwen4ModelWeights = struct {
                 const dst = pk.stage.mapped.? + @as(usize, k) * slot_bytes;
 
                 // Gate + Up weights interleaved row-by-row: row 2*p = gate[p], row 2*p+1 = up[p].
-                const gw = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.gate_proj.weight", .{ l, e }) catch unreachable));
-                const uw = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.up_proj.weight", .{ l, e }) catch unreachable));
+                const gw = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.gate_proj.{s}", .{ l, e, w_suffix }) catch unreachable));
+                const uw = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.up_proj.{s}", .{ l, e, w_suffix }) catch unreachable));
                 const gs = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.gate_proj.weight_scale", .{ l, e }) catch unreachable));
                 const us = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.up_proj.weight_scale", .{ l, e }) catch unreachable));
-                const gs2 = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.gate_proj.weight_scale_2", .{ l, e }) catch unreachable));
-                const us2 = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.up_proj.weight_scale_2", .{ l, e }) catch unreachable));
+                const gs2 = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.gate_proj.{s}", .{ l, e, s2_suffix }) catch unreachable));
+                const us2 = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.up_proj.{s}", .{ l, e, s2_suffix }) catch unreachable));
 
-                const dw = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.down_proj.weight", .{ l, e }) catch unreachable));
+                const dw = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.down_proj.{s}", .{ l, e, w_suffix }) catch unreachable));
                 const ds = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.down_proj.weight_scale", .{ l, e }) catch unreachable));
-                const ds2 = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.down_proj.weight_scale_2", .{ l, e }) catch unreachable));
+                const ds2 = self.sf.data_slice(self.sf.lookup(std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.{d}.down_proj.{s}", .{ l, e, s2_suffix }) catch unreachable));
 
-                w13_scales[2 * e + 0] = @bitCast(std.mem.readInt(u32, gs2[0..4], .little));
-                w13_scales[2 * e + 1] = @bitCast(std.mem.readInt(u32, us2[0..4], .little));
-                w2_scales[e] = @bitCast(std.mem.readInt(u32, ds2[0..4], .little));
+                tiger.assert(gw.len == w13_proj_w_bytes and uw.len == w13_proj_w_bytes);
+                tiger.assert(gs.len == w13_proj_s_bytes and us.len == w13_proj_s_bytes);
+                tiger.assert(dw.len == w2_proj_w_bytes and ds.len == w2_proj_s_bytes);
+                tiger.assert(gs2.len == 4 and us2.len == 4 and ds2.len == 4);
+
+                const g_raw: f32 = @bitCast(std.mem.readInt(u32, gs2[0..4], .little));
+                const u_raw: f32 = @bitCast(std.mem.readInt(u32, us2[0..4], .little));
+                const d_raw: f32 = @bitCast(std.mem.readInt(u32, ds2[0..4], .little));
+                tiger.assert(std.math.isFinite(g_raw) and g_raw > 0.0);
+                tiger.assert(std.math.isFinite(u_raw) and u_raw > 0.0);
+                tiger.assert(std.math.isFinite(d_raw) and d_raw > 0.0);
+
+                w13_scales[2 * e + 0] = if (is_compressed_tensors) (1.0 / g_raw) else g_raw;
+                w13_scales[2 * e + 1] = if (is_compressed_tensors) (1.0 / u_raw) else u_raw;
+                w2_scales[e] = if (is_compressed_tensors) (1.0 / d_raw) else d_raw;
 
                 const dst_w13 = dst + q4c.expert_off_w13_data;
                 const dst_s13 = dst + q4c.expert_off_w13_scale;
@@ -1566,8 +1623,8 @@ pub const Qwen4ModelWeights = struct {
                     @memcpy(dst_s13[(2 * p + 0) * w13_row_s ..][0..w13_row_s], gs[p * w13_row_s ..][0..w13_row_s]);
                     @memcpy(dst_s13[(2 * p + 1) * w13_row_s ..][0..w13_row_s], us[p * w13_row_s ..][0..w13_row_s]);
                 }
-                @memcpy((dst + q4c.expert_off_w2_data)[0..@intCast(q4c.expert_w2_data_bytes)], dw);
-                @memcpy((dst + q4c.expert_off_w2_scale)[0..@intCast(q4c.expert_w2_scale_bytes)], ds);
+                @memcpy((dst + q4c.expert_off_w2_data)[0..w2_proj_w_bytes], dw);
+                @memcpy((dst + q4c.expert_off_w2_scale)[0..w2_proj_s_bytes], ds);
 
                 const loc = self.experts.slot_loc_of(l, e);
                 const reg = [_]vk.VkBufferCopy{.{
@@ -1617,7 +1674,42 @@ pub const Qwen4ModelWeights = struct {
 
     fn load_dense(self: *Qwen4ModelWeights, pk: *PackCtx, group: u32, name: []const u8, rows: u32, cols: u32) LinearWeight {
         if (self.dense_bf16_mask & group != 0) return self.load_bf16_exact(pk, name, rows, cols);
+        if (self.dense_fp8_mask & group != 0) return self.load_bf16_as_fp8(pk, name, rows, cols);
         return self.load_bf16_as_nvfp4(pk, name, rows, cols);
+    }
+
+    fn load_bf16_as_fp8(self: *Qwen4ModelWeights, pk: *PackCtx, name: []const u8, rows: u32, cols: u32) LinearWeight {
+        const info = self.sf.lookup(name);
+        const expected: usize = @as(usize, rows) * cols * 2;
+        tiger.assert(info.dtype == .bf16 and info.byte_length == expected);
+        tiger.assert(expected <= pk.stage.size);
+        @memcpy(pk.stage.mapped.?[0..expected], self.sf.data_slice(info));
+        return self.pack_stage_bf16_to_fp8(pk, rows, cols);
+    }
+
+    fn pack_stage_bf16_to_fp8(self: *Qwen4ModelWeights, pk: *PackCtx, rows: u32, cols: u32) LinearWeight {
+        tiger.assert(rows > 0 and cols > 0 and cols % 16 == 0);
+        const dst_w = self.arena.alloc_addr(@as(u64, rows) * cols);
+        const dst_s = self.arena.alloc_addr(@as(u64, rows) * 4);
+
+        const cmd = self.ctx.imm_cmd;
+        const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        tiger.assert_vk(self.ctx.vkResetCommandBuffer(cmd, 0));
+        tiger.assert_vk(self.ctx.vkBeginCommandBuffer(cmd, &bi));
+        self.ctx.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pk.pipe);
+        const pc: PackBf16PC = .{
+            .src_addr = pk.stage.address,
+            .dst_w_addr = dst_w,
+            .dst_s_addr = dst_s,
+            .amax_addr = 0,
+            .total_elems = cols,
+            .mode = 2,
+        };
+        self.ctx.vkCmdPushConstants(cmd, pk.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(PackBf16PC), &pc);
+        self.ctx.vkCmdDispatch(cmd, rows, 1, 1);
+        tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
+        self.ctx.submit_and_wait(cmd);
+        return .{ .kind = .fp8, .rows = rows, .cols = cols, .data = dst_w, .scales = dst_s, .global_scale = 1.0 };
     }
 
     fn load_bf16_as_nvfp4(self: *Qwen4ModelWeights, pk: *PackCtx, name: []const u8, rows: u32, cols: u32) LinearWeight {

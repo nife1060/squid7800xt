@@ -15,13 +15,13 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_B = 1u;
 
 layout(push_constant) uniform PC {
-    uint64_t w_addr;        // hc.up.data   [8192, 128] U8 (16 uvec2s/row)
-    uint64_t s_addr;        // hc.up.scales [8192, 16]  U8
+    uint64_t w_addr;        // hc.up.data: NVFP4 [8192, 128] U8 | FP8 [8192, 256] U8 | BF16 [8192, 256] U16
+    uint64_t s_addr;        // hc.up.scales: NVFP4 [8192, 16] U8 | FP8 [8192] F32 (*64) | BF16 0
     uint64_t hc_mid_addr;   // [B, 256] F32
     uint64_t h_norm_h_addr; // [B, 8192] F16
     uint64_t sub_in_h_addr; // [B, 2048] F16
     float global_scale;
-    uint pad;
+    uint mode;              // matches constants.WeightKind: 0 = bf16, 1 = fp8, 2 = nvfp4
 } pc;
 
 const uint Q4_HIDDEN = 2048u;
@@ -31,6 +31,7 @@ const uint Q4_HC_LOW = 256u;
 
 shared f16vec2 s_e2m1x2[256];
 shared float s_e4m3[256];
+shared float16_t s_e4m3_h[256];
 shared f16vec2 s_mid[SPEC_B][128]; // <= 4 KiB LDS (at SPEC_B=8)!
 
 float dot16_mid(
@@ -63,8 +64,10 @@ void main() {
     uint b_base = gl_WorkGroupID.y * SPEC_B;
 
     // 1. Build LUTs + load hc_mid[b_base .. b_base+SPEC_B-1] into LDS with fused silu(x * 0.25)
+    float e4m3_v = decode_e4m3(tid);
     s_e2m1x2[tid] = f16vec2(E2M1_LUT[tid & 0xFu], E2M1_LUT[(tid >> 4u) & 0xFu]);
-    s_e4m3[tid] = decode_e4m3(tid) * pc.global_scale;
+    s_e4m3[tid] = e4m3_v * pc.global_scale;
+    s_e4m3_h[tid] = float16_t(e4m3_v * (1.0 / 64.0));
 
     F32Buf mid_buf = F32Buf(pc.hc_mid_addr);
     const uint total_pairs = SPEC_B * 128u;
@@ -94,17 +97,50 @@ void main() {
     for (uint s = 0u; s < Q4_HC; ++s) {
         uint row = s * Q4_HIDDEN + d;
         uint blk_idx = row * 16u + lane16;
-        uvec2 w8 = w_all.data[blk_idx];
-        float sc = s_e4m3[uint(s_all.data[blk_idx])];
+        f16vec2 wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7;
+        float sc;
+        if (pc.mode == 2u) {
+            // NVFP4 hc.up [8192, 128] U8 + [8192, 16] E4M3
+            uvec2 w8 = w_all.data[blk_idx];
+            sc = s_e4m3[uint(s_all.data[blk_idx])];
 
-        f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
-        f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
-        f16vec2 wh2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu];
-        f16vec2 wh3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu];
-        f16vec2 wh4 = s_e2m1x2[w8.y & 0xFFu];
-        f16vec2 wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
-        f16vec2 wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
-        f16vec2 wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+            wh0 = s_e2m1x2[w8.x & 0xFFu];
+            wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
+            wh2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu];
+            wh3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu];
+            wh4 = s_e2m1x2[w8.y & 0xFFu];
+            wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
+            wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
+            wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+        } else if (pc.mode == 1u) {
+            // Per-row FP8 E4M3 hc.up [8192, 256] U8 + [8192] F32 (* 64.0): 16 FP8 elems = 1 uvec4 per lane16.
+            uvec4 w16 = Uvec4Buf(pc.w_addr).data[blk_idx];
+            sc = F32Buf(pc.s_addr).data[row];
+            wh0 = f16vec2(s_e4m3_h[w16.x & 0xFFu],          s_e4m3_h[(w16.x >> 8u) & 0xFFu]);
+            wh1 = f16vec2(s_e4m3_h[(w16.x >> 16u) & 0xFFu], s_e4m3_h[(w16.x >> 24u) & 0xFFu]);
+            wh2 = f16vec2(s_e4m3_h[w16.y & 0xFFu],          s_e4m3_h[(w16.y >> 8u) & 0xFFu]);
+            wh3 = f16vec2(s_e4m3_h[(w16.y >> 16u) & 0xFFu], s_e4m3_h[(w16.y >> 24u) & 0xFFu]);
+            wh4 = f16vec2(s_e4m3_h[w16.z & 0xFFu],          s_e4m3_h[(w16.z >> 8u) & 0xFFu]);
+            wh5 = f16vec2(s_e4m3_h[(w16.z >> 16u) & 0xFFu], s_e4m3_h[(w16.z >> 24u) & 0xFFu]);
+            wh6 = f16vec2(s_e4m3_h[w16.w & 0xFFu],          s_e4m3_h[(w16.w >> 8u) & 0xFFu]);
+            wh7 = f16vec2(s_e4m3_h[(w16.w >> 16u) & 0xFFu], s_e4m3_h[(w16.w >> 24u) & 0xFFu]);
+        } else {
+            // Exact BF16 hc.up [8192, 256] (SQUID_DENSE_BF16 bit 8): 16 BF16 elems = 4 uvec2s per lane16.
+            uint b4 = blk_idx * 4u;
+            uvec2 r0 = w_all.data[b4 + 0u];
+            uvec2 r1 = w_all.data[b4 + 1u];
+            uvec2 r2 = w_all.data[b4 + 2u];
+            uvec2 r3 = w_all.data[b4 + 3u];
+            wh0 = f16vec2(float16_t(uintBitsToFloat((r0.x & 0xFFFFu) << 16u)), float16_t(uintBitsToFloat(r0.x & 0xFFFF0000u)));
+            wh1 = f16vec2(float16_t(uintBitsToFloat((r0.y & 0xFFFFu) << 16u)), float16_t(uintBitsToFloat(r0.y & 0xFFFF0000u)));
+            wh2 = f16vec2(float16_t(uintBitsToFloat((r1.x & 0xFFFFu) << 16u)), float16_t(uintBitsToFloat(r1.x & 0xFFFF0000u)));
+            wh3 = f16vec2(float16_t(uintBitsToFloat((r1.y & 0xFFFFu) << 16u)), float16_t(uintBitsToFloat(r1.y & 0xFFFF0000u)));
+            wh4 = f16vec2(float16_t(uintBitsToFloat((r2.x & 0xFFFFu) << 16u)), float16_t(uintBitsToFloat(r2.x & 0xFFFF0000u)));
+            wh5 = f16vec2(float16_t(uintBitsToFloat((r2.y & 0xFFFFu) << 16u)), float16_t(uintBitsToFloat(r2.y & 0xFFFF0000u)));
+            wh6 = f16vec2(float16_t(uintBitsToFloat((r3.x & 0xFFFFu) << 16u)), float16_t(uintBitsToFloat(r3.x & 0xFFFF0000u)));
+            wh7 = f16vec2(float16_t(uintBitsToFloat((r3.y & 0xFFFFu) << 16u)), float16_t(uintBitsToFloat(r3.y & 0xFFFF0000u)));
+            sc = 1.0;
+        }
 
         float u0 = reduce16(dot16_mid(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, 0u, xb) * sc);
         if (lane16 == 0u) acc0 = fma(fast_sigmoid(u0), float(hn.data[(b_base + 0u) * Q4_HC_DIM + row]), acc0);
