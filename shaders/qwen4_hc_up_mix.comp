@@ -15,13 +15,15 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_B = 1u;
 
 layout(push_constant) uniform PC {
-    uint64_t w_addr;        // hc.up.data: NVFP4 [8192, 128] U8 | FP8 [8192, 256] U8 | BF16 [8192, 256] U16
-    uint64_t s_addr;        // hc.up.scales: NVFP4 [8192, 16] U8 | FP8 [8192] F32 (*64) | BF16 0
-    uint64_t hc_mid_addr;   // [B, 256] F32
+    uint64_t w_addr;        // hc.up.data: NVFP4 [8192, 128] U8 | FP8/I8 [8192, 256] U8 | BF16 [8192, 256] U16
+    uint64_t s_addr;        // hc.up.scales: NVFP4 [8192, 16] U8 | FP8 (*64)/I8 (*16) [8192] F32 | BF16 0
+    uint64_t hc_mid_addr;   // [split_k, B, 256] F32 (split_k == 1 for normal, >1 for deterministic split-K hc.down!)
     uint64_t h_norm_h_addr; // [B, 8192] F16
     uint64_t sub_in_h_addr; // [B, 2048] F16
     float global_scale;
-    uint mode;              // matches constants.WeightKind: 0 = bf16, 1 = fp8, 2 = nvfp4
+    uint mode;              // matches constants.WeightKind: 0 = bf16, 1 = fp8, 2 = nvfp4, 3 = i8
+    uint split_k;           // 1 (normal) or 2/4 (sum split_k partial slices of hc_mid inside s_mid load!)
+    uint total_B;           // total B for split_k stride (B * 256 per slice)
 } pc;
 
 const uint Q4_HIDDEN = 2048u;
@@ -63,21 +65,36 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint b_base = gl_WorkGroupID.y * SPEC_B;
 
-    // 1. Build LUTs + load hc_mid[b_base .. b_base+SPEC_B-1] into LDS with fused silu(x * 0.25)
-    float e4m3_v = decode_e4m3(tid);
-    s_e2m1x2[tid] = f16vec2(E2M1_LUT[tid & 0xFu], E2M1_LUT[(tid >> 4u) & 0xFu]);
-    s_e4m3[tid] = e4m3_v * pc.global_scale;
-    s_e4m3_h[tid] = float16_t(e4m3_v * (1.0 / 64.0));
+    // 1. Build LUTs (only needed for FP8/NVFP4!) + load hc_mid[b_base .. b_base+SPEC_B-1] into LDS with fused silu(x * 0.25)
+    if (pc.mode == 2u) {
+        s_e2m1x2[tid] = f16vec2(E2M1_LUT[tid & 0xFu], E2M1_LUT[(tid >> 4u) & 0xFu]);
+        s_e4m3[tid] = decode_e4m3(tid) * pc.global_scale;
+    } else if (pc.mode == 1u) {
+        s_e4m3_h[tid] = float16_t(decode_e4m3(tid) * (1.0 / 64.0));
+    }
 
     F32Buf mid_buf = F32Buf(pc.hc_mid_addr);
     const uint total_pairs = SPEC_B * 128u;
+    const uint sk = max(pc.split_k, 1u);
+    const uint slice_stride = pc.total_B * Q4_HC_LOW;
+    const float mid_post_scale = (pc.mode == 3u) ? 0.0625 : 1.0;
     for (uint i = tid; i < total_pairs; i += 256u) {
         uint lb = i >> 7u;
         uint c  = i & 127u;
         uint off = (b_base + lb) * Q4_HC_LOW + c * 2u;
-        float v0 = mid_buf.data[off + 0u] * 0.25;
-        float v1 = mid_buf.data[off + 1u] * 0.25;
-        s_mid[lb][c] = f16vec2(float16_t(v0 * fast_sigmoid(v0)), float16_t(v1 * fast_sigmoid(v1)));
+        float m0 = mid_buf.data[off + 0u];
+        float m1 = mid_buf.data[off + 1u];
+        for (uint kz = 1u; kz < sk; ++kz) {
+            uint ko = kz * slice_stride + off;
+            m0 += mid_buf.data[ko + 0u];
+            m1 += mid_buf.data[ko + 1u];
+        }
+        float v0 = m0 * 0.25;
+        float v1 = m1 * 0.25;
+        s_mid[lb][c] = f16vec2(
+            float16_t(v0 * fast_sigmoid(v0) * mid_post_scale),
+            float16_t(v1 * fast_sigmoid(v1) * mid_post_scale)
+        );
     }
     barrier();
 
@@ -112,6 +129,18 @@ void main() {
             wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
             wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
             wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+        } else if (pc.mode == 3u) {
+            // Per-row symmetric INT8 hc.up [8192, 256] I8 + [8192] F32 (* 16.0): register-direct, zero LDS LUT!
+            uvec4 w16 = Uvec4Buf(pc.w_addr).data[blk_idx];
+            sc = F32Buf(pc.s_addr).data[row];
+            wh0 = f16vec2(float16_t(bitfieldExtract(int(w16.x),  0, 8)), float16_t(bitfieldExtract(int(w16.x),  8, 8)));
+            wh1 = f16vec2(float16_t(bitfieldExtract(int(w16.x), 16, 8)), float16_t(bitfieldExtract(int(w16.x), 24, 8)));
+            wh2 = f16vec2(float16_t(bitfieldExtract(int(w16.y),  0, 8)), float16_t(bitfieldExtract(int(w16.y),  8, 8)));
+            wh3 = f16vec2(float16_t(bitfieldExtract(int(w16.y), 16, 8)), float16_t(bitfieldExtract(int(w16.y), 24, 8)));
+            wh4 = f16vec2(float16_t(bitfieldExtract(int(w16.z),  0, 8)), float16_t(bitfieldExtract(int(w16.z),  8, 8)));
+            wh5 = f16vec2(float16_t(bitfieldExtract(int(w16.z), 16, 8)), float16_t(bitfieldExtract(int(w16.z), 24, 8)));
+            wh6 = f16vec2(float16_t(bitfieldExtract(int(w16.w),  0, 8)), float16_t(bitfieldExtract(int(w16.w),  8, 8)));
+            wh7 = f16vec2(float16_t(bitfieldExtract(int(w16.w), 16, 8)), float16_t(bitfieldExtract(int(w16.w), 24, 8)));
         } else if (pc.mode == 1u) {
             // Per-row FP8 E4M3 hc.up [8192, 256] U8 + [8192] F32 (* 64.0): 16 FP8 elems = 1 uvec4 per lane16.
             uvec4 w16 = Uvec4Buf(pc.w_addr).data[blk_idx];

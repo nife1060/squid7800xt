@@ -41,6 +41,9 @@ const uint QSA_HDIM = 256u;
 const uint QSA_ROPE_DIM = 64u;
 const uint IDX_Q_HEADS = 4u;
 const uint IDX_HDIM = 128u;
+const uint QSA_Q_DIM = 8192u;
+const uint QSA_KV_DIM = 512u;
+const uint QSA_PACKED_DIM = 9856u; // [q(8192), k(512), v(512), idx_qk(640)] per token!
 const float Q4_ROPE_THETA = 10000000.0;
 
 shared float s_sg[4];
@@ -92,8 +95,8 @@ void main() {
         vec3 pos_thw = load_tok_mrope(pc.a9, pos0, rdelta, mactive, b);
 
         if (h < QSA_HEADS) {
-            // Interleaved [q(256), gate(256)] per head in q_proj!
-            uint src_base = b * (QSA_HEADS * 512u) + h * 512u;
+            // Interleaved [q(256), gate(256)] per head in packed qkv_idx_proj [B, 9856]!
+            uint src_base = b * QSA_PACKED_DIM + h * 512u;
             F32Buf qp = F32Buf(pc.a0);
             float qv = qp.data[src_base + tid];
             float gv = qp.data[src_base + 256u + tid];
@@ -114,9 +117,10 @@ void main() {
         } else {
             uint kvh = h - QSA_HEADS; // 0 or 1
             if (kvh >= QSA_KV_HEADS) return;
-            uint src_base = (b * QSA_KV_HEADS + kvh) * QSA_HDIM;
-            float kv = F32Buf(pc.a1).data[src_base + tid];
-            float vv = F32Buf(pc.a2).data[src_base + tid];
+            F32Buf qp = F32Buf(pc.a0);
+            uint tok_base = b * QSA_PACKED_DIM;
+            float kv = qp.data[tok_base + QSA_Q_DIM + kvh * QSA_HDIM + tid];
+            float vv = qp.data[tok_base + QSA_Q_DIM + QSA_KV_DIM + kvh * QSA_HDIM + tid];
 
             // Gemma (1+w) k_norm across 256 dims
             float sq = subgroupAdd(kv * kv);
@@ -199,7 +203,7 @@ void main() {
     for (uint b = 0u; b < pc.B; ++b) {
         uint pos = uint(pos0) + b;
         vec3 pos_thw = load_tok_mrope(pc.a6, pos0, rdelta, mactive, b);
-        uint base = b * ((IDX_Q_HEADS + 1u) * IDX_HDIM);
+        uint base = b * QSA_PACKED_DIM + (QSA_Q_DIM + 2u * QSA_KV_DIM);
 
         // 4 Indexer Q heads
         for (uint qh = 0u; qh < IDX_Q_HEADS; ++qh) {

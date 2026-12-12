@@ -20,9 +20,11 @@ const weights_mod = @import("weights.zig");
 
 const spv_linear_nvfp4 align(4) = @embedFile("spv_linear_nvfp4");
 const spv_linear_fp8 align(4) = @embedFile("spv_linear_fp8");
+const spv_linear_i8 align(4) = @embedFile("spv_linear_i8");
 const spv_linear_bf16 align(4) = @embedFile("spv_linear_bf16");
 const spv_linear_wmma_nvfp4 align(4) = @embedFile("spv_linear_wmma_nvfp4");
 const spv_linear_wmma_fp8 align(4) = @embedFile("spv_linear_wmma_fp8");
+const spv_linear_wmma_i8 align(4) = @embedFile("spv_linear_wmma_i8");
 const spv_moe_up align(4) = @embedFile("spv_moe_up");
 const spv_moe_down align(4) = @embedFile("spv_moe_down");
 const spv_lm_head_argmax align(4) = @embedFile("spv_lm_head_argmax");
@@ -57,7 +59,9 @@ const Q4HcUpMixPC = extern struct {
     h_norm_h_addr: u64,
     sub_in_h_addr: u64,
     global_scale: f32,
-    mode: u32 = 2, // matches constants.WeightKind: 0 = bf16, 1 = fp8, 2 = nvfp4
+    mode: u32 = 2, // matches constants.WeightKind: 0 = bf16, 1 = fp8, 2 = nvfp4, 3 = i8
+    split_k: u32 = 1,
+    total_B: u32 = 1,
 };
 
 const Q4PlePC = extern struct {
@@ -206,9 +210,11 @@ const Qwen4Pipelines = struct {
     ctx: *const vk.Context = undefined,
     linear: kernels.SpecPipeSet = .{},
     linear_fp8: kernels.SpecPipeSet = .{},
+    linear_i8: kernels.SpecPipeSet = .{},
     linear_bf16: kernels.PipePair = .{},
     linear_wmma: kernels.PipePair = .{},
     linear_wmma_fp8: kernels.PipePair = .{},
+    linear_wmma_i8: kernels.PipePair = .{},
     moe_up: kernels.SpecPipeSet = .{},
     moe_down: kernels.SpecPipeSet = .{},
     lm_head: kernels.SpecPipeSet = .{},
@@ -241,9 +247,11 @@ const Qwen4Pipelines = struct {
             .ctx = ctx,
             .linear = kernels.SpecPipeSet.create(ctx, @sizeOf(kernels.LinearPC), spv_linear_nvfp4, 64, &bs),
             .linear_fp8 = kernels.SpecPipeSet.create(ctx, @sizeOf(kernels.LinearPC), spv_linear_fp8, 64, &bs),
+            .linear_i8 = kernels.SpecPipeSet.create(ctx, @sizeOf(kernels.LinearPC), spv_linear_i8, 64, &bs),
             .linear_bf16 = kernels.PipePair.create(ctx, @sizeOf(kernels.LinearBf16PC), spv_linear_bf16, 64),
             .linear_wmma = if (ctx.has_coop_matrix) kernels.PipePair.create(ctx, @sizeOf(kernels.LinearWmmaPC), spv_linear_wmma_nvfp4, 32) else .{},
             .linear_wmma_fp8 = if (ctx.has_coop_matrix) kernels.PipePair.create(ctx, @sizeOf(kernels.LinearWmmaPC), spv_linear_wmma_fp8, 32) else .{},
+            .linear_wmma_i8 = if (ctx.has_coop_matrix) kernels.PipePair.create(ctx, @sizeOf(kernels.LinearWmmaPC), spv_linear_wmma_i8, 32) else .{},
             .moe_up = kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.MoeUpPC), spv_moe_up, 64, &bs, &moe_tail),
             .moe_down = kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.MoeDownPC), spv_moe_down, 64, &bs, &moe_tail),
             .lm_head = kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.LmHeadPC), spv_lm_head_argmax, 64, &bs, &lm_tail),
@@ -263,9 +271,11 @@ const Qwen4Pipelines = struct {
     fn deinit(self: *Qwen4Pipelines) void {
         self.linear.destroy(self.ctx);
         self.linear_fp8.destroy(self.ctx);
+        self.linear_i8.destroy(self.ctx);
         self.linear_bf16.destroy(self.ctx);
         self.linear_wmma.destroy(self.ctx);
         self.linear_wmma_fp8.destroy(self.ctx);
+        self.linear_wmma_i8.destroy(self.ctx);
         self.moe_up.destroy(self.ctx);
         self.moe_down.destroy(self.ctx);
         self.lm_head.destroy(self.ctx);
@@ -293,7 +303,6 @@ const Qwen4Pipelines = struct {
             self.cmd_linear_bf16(cmd, lw, x_h, y, B);
             return;
         }
-        const is_fp8 = (lw.kind == .fp8);
         if (B == 64) {
             if (lw.rows <= 512) {
                 // Narrow-row B=64 (e.g. hc.down [256, 8192]): linear_wmma only launches 4..8 WGs (leaving 52+ CUs idle!).
@@ -309,11 +318,19 @@ const Qwen4Pipelines = struct {
                     .B = 8,
                     .add_residual = if (add_res) 1 else 0,
                 };
-                const pair = if (is_fp8) self.linear_fp8.pair(8) else self.linear.pair(8);
+                const pair = switch (lw.kind) {
+                    .i8 => self.linear_i8.pair(8),
+                    .fp8 => self.linear_fp8.pair(8),
+                    else => self.linear.pair(8),
+                };
                 self.dispatch(cmd, pair, pc, (lw.rows + 15) / 16, 8, 1);
                 return;
             }
-            const wmma_pair = if (is_fp8) self.linear_wmma_fp8 else self.linear_wmma;
+            const wmma_pair = switch (lw.kind) {
+                .i8 => self.linear_wmma_i8,
+                .fp8 => self.linear_wmma_fp8,
+                else => self.linear_wmma,
+            };
             tiger.assert(wmma_pair.pipe != vk.VK_NULL_HANDLE);
             const pc: kernels.LinearWmmaPC = .{
                 .w_addr = lw.data,
@@ -339,7 +356,11 @@ const Qwen4Pipelines = struct {
             .B = B,
             .add_residual = if (add_res) 1 else 0,
         };
-        const pair = if (is_fp8) self.linear_fp8.pair(B) else self.linear.pair(B);
+        const pair = switch (lw.kind) {
+            .i8 => self.linear_i8.pair(B),
+            .fp8 => self.linear_fp8.pair(B),
+            else => self.linear.pair(B),
+        };
         self.dispatch(cmd, pair, pc, (lw.rows + 15) / 16, 1, 1);
     }
 
@@ -428,19 +449,14 @@ pub const Qwen4Engine = struct {
     ple_v: u64 = 0,
     ple_gv: u64 = 0,
     ple_gvn: u64 = 0,
-    qkv_buf: u64 = 0,
+    qkv_buf: u64 = 0, // [B, max(12288, 9856)] F32: GDN [qkv(8192), z(4096)] or QSA [q(8192), k(512), v(512), idx_qk(640)]
     qkv_conv: u64 = 0,
-    z_buf: u64 = 0,
-    a_buf: u64 = 0,
-    b_buf: u64 = 0,
+    ab_buf: u64 = 0, // [B, 64] F32: GDN [a(32), b(32)]
     gdn_out_h: u64 = 0,
     qsa_q: u64 = 0,
     qsa_gate: u64 = 0,
-    qsa_k: u64 = 0,
-    qsa_v: u64 = 0,
     qsa_attn_h: u64 = 0,
     qsa_split_buf: u64 = 0,
-    idx_qk: u64 = 0,
     idx_q: u64 = 0,
     idx_scores: u64 = 0,
     idx_sel: u64 = 0,
@@ -457,10 +473,9 @@ pub const Qwen4Engine = struct {
     // Speculative verification + DFlash2 tap & exact rollback buffers (~18.4 MiB)
     aux_h: u64 = 0, // [64, 5 * 2048] F16
     gdn_s_scratch: u64 = 0, // [32, 128, 128] F32 (2 MiB, reused across all 30 GDN layers during verify!)
-    gdn_vlog_qkv_in: u64 = 0, // [30, 8, 8192] F32
+    gdn_vlog_qkvz_in: u64 = 0, // [30, 8, 12288] F32
     gdn_vlog_qkv_conv: u64 = 0, // [30, 8, 8192] F32
-    gdn_vlog_a: u64 = 0, // [30, 8, 32] F32
-    gdn_vlog_b: u64 = 0, // [30, 8, 32] F32
+    gdn_vlog_ab: u64 = 0, // [30, 8, 64] F32
     qsa_vlog_idx_k: u64 = 0, // [10, 8, 128] F32
     meta_buf: vk.GpuBuffer = .{}, // host-visible table: gdn_meta[30][2] u64 + qsa_meta[10][2] u64
     gdn_meta_addr: u64 = 0,
@@ -612,7 +627,7 @@ pub const Qwen4Engine = struct {
         self.hyper = self.rt_arena.alloc_addr(SC * B * q4c.hc_dim * 4);
         self.h_norm_h = self.rt_arena.alloc_addr(B * q4c.hc_dim * 2);
         self.h_norm_f = self.rt_arena.alloc_addr(B * q4c.hc_dim * 4);
-        self.hc_mid = self.rt_arena.alloc_addr(B * q4c.hc_lowrank * 4);
+        self.hc_mid = self.rt_arena.alloc_addr(4 * B * q4c.hc_lowrank * 4);
         self.hc_mid_h = self.rt_arena.alloc_addr(B * q4c.hc_lowrank * 2);
         self.hc_up = self.rt_arena.alloc_addr(B * q4c.hc_dim * 4);
         self.hc_inj = self.rt_arena.alloc_addr(SC * B * q4c.hc_count * 4);
@@ -624,22 +639,17 @@ pub const Qwen4Engine = struct {
         self.ple_gv = self.rt_arena.alloc_addr(B * q4c.hc_dim * 4);
         self.ple_gvn = self.rt_arena.alloc_addr(B * q4c.hc_dim * 4);
 
-        self.qkv_buf = self.rt_arena.alloc_addr(B * q4c.gdn_conv_dim * 4);
+        self.qkv_buf = self.rt_arena.alloc_addr(B * @max(q4c.gdn_qkvz_dim, q4c.qsa_packed_dim) * 4);
         self.qkv_conv = self.rt_arena.alloc_addr(B * q4c.gdn_conv_dim * 4);
-        self.z_buf = self.rt_arena.alloc_addr(B * q4c.gdn_val_width * 4);
-        self.a_buf = self.rt_arena.alloc_addr(B * q4c.gdn_v_heads * 4);
-        self.b_buf = self.rt_arena.alloc_addr(B * q4c.gdn_v_heads * 4);
+        self.ab_buf = self.rt_arena.alloc_addr(B * q4c.gdn_ab_dim * 4);
         self.gdn_out_h = self.rt_arena.alloc_addr(B * q4c.gdn_val_width * 2);
 
         self.qsa_q = self.rt_arena.alloc_addr(B * q4c.q_dim * 4);
         self.qsa_gate = self.rt_arena.alloc_addr(B * q4c.q_dim * 4);
-        self.qsa_k = self.rt_arena.alloc_addr(B * q4c.kv_dim * 4);
-        self.qsa_v = self.rt_arena.alloc_addr(B * q4c.kv_dim * 4);
         self.qsa_attn_h = self.rt_arena.alloc_addr(B * q4c.q_dim * 2);
         // Split-K partials for QSA mode 2/3: max(B * n_splits) = 32 (B=1*16, B=4*8, B=8*4; B=64 uses n_splits=1!)
         self.qsa_split_buf = self.rt_arena.alloc_addr(32 * q4c.head_count * 260 * 4);
 
-        self.idx_qk = self.rt_arena.alloc_addr(B * q4c.idx_qk_out_dim * 4);
         self.idx_q = self.rt_arena.alloc_addr(B * q4c.idx_heads * q4c.idx_head_dim * 4);
         self.idx_scores = self.rt_arena.alloc_addr(B * (self.ctx_cap / 4) * 4);
         self.idx_sel = self.rt_arena.alloc_addr(B * q4c.idx_block_budget * 4);
@@ -669,10 +679,9 @@ pub const Qwen4Engine = struct {
         if (self.dflash != null) {
             self.aux_h = self.rt_arena.alloc_addr(SC * 64 * 5 * q4c.hidden_dim * 2);
             self.gdn_s_scratch = self.rt_arena.alloc_addr(q4c.gdn_state_floats_per_layer * 4);
-            self.gdn_vlog_qkv_in = self.rt_arena.alloc_addr(@as(u64, q4c.gdn_layer_count) * 8 * q4c.gdn_conv_dim * 4);
+            self.gdn_vlog_qkvz_in = self.rt_arena.alloc_addr(@as(u64, q4c.gdn_layer_count) * 8 * q4c.gdn_qkvz_dim * 4);
             self.gdn_vlog_qkv_conv = self.rt_arena.alloc_addr(@as(u64, q4c.gdn_layer_count) * 8 * q4c.gdn_conv_dim * 4);
-            self.gdn_vlog_a = self.rt_arena.alloc_addr(@as(u64, q4c.gdn_layer_count) * 8 * q4c.gdn_v_heads * 4);
-            self.gdn_vlog_b = self.rt_arena.alloc_addr(@as(u64, q4c.gdn_layer_count) * 8 * q4c.gdn_v_heads * 4);
+            self.gdn_vlog_ab = self.rt_arena.alloc_addr(@as(u64, q4c.gdn_layer_count) * 8 * q4c.gdn_ab_dim * 4);
             self.qsa_vlog_idx_k = self.rt_arena.alloc_addr(@as(u64, q4c.qsa_layer_count) * 8 * q4c.idx_head_dim * 4);
 
             self.meta_buf = ctx.create_host_buffer((q4c.gdn_layer_count + q4c.qsa_layer_count) * 2 * 8, false, true);
@@ -958,14 +967,37 @@ pub const Qwen4Engine = struct {
         }, q4c.hc_count, B, 1);
         self.ctx.cmd_compute_barrier(cmd);
 
-        // 2. Low-rank mix_down + block_inject (both read h_norm_h -> run in parallel!)
-        self.pipes.cmd_linear(cmd, &hc.down, self.h_norm_h, self.hc_mid, B, false);
+        // 2. Low-rank mix_down [256, 8192] + block_inject (both read h_norm_h -> run in parallel!)
+        //    hc.down has only 256 rows (16 WGs on 60 CUs!). For 8-bit weights (i8/fp8) at B=1..8,
+        //    split K across Grid.z=4 (and Grid.y=2 at B=8 -> 64..128 WGs) and sum partials deterministically
+        //    inside qwen4_hc_up_mix's s_mid load loop (zero extra dispatches, zero atomics, zero barriers!).
+        var hc_split_k: u32 = 1;
+        if (B <= 8 and (hc.down.kind == .i8 or hc.down.kind == .fp8)) {
+            hc_split_k = 4;
+            const d_spec_b: u32 = if (B == 8) 4 else B;
+            const d_gy: u32 = B / d_spec_b;
+            const pc: kernels.LinearPC = .{
+                .w_addr = hc.down.data,
+                .s_addr = hc.down.scales,
+                .x_h_addr = self.h_norm_h,
+                .y_addr = self.hc_mid,
+                .rows = hc.down.rows,
+                .cols = hc.down.cols,
+                .global_scale = hc.down.global_scale,
+                .B = d_spec_b,
+                .add_residual = 0,
+            };
+            const pair = if (hc.down.kind == .i8) self.pipes.linear_i8.pair(d_spec_b) else self.pipes.linear_fp8.pair(d_spec_b);
+            self.pipes.dispatch(cmd, pair, pc, (hc.down.rows + 15) / 16, d_gy, hc_split_k);
+        } else {
+            self.pipes.cmd_linear(cmd, &hc.down, self.h_norm_h, self.hc_mid, B, false);
+        }
         if (want_inject) {
             self.pipes.cmd_linear_bf16(cmd, &hc.block_inject, self.h_norm_h, self.hc_inj, B);
         }
         self.ctx.cmd_compute_barrier(cmd);
 
-        // 3. Fused silu(hc_mid/4) + hc.up NVFP4 GEMV + mean_s(sigmoid(up)*h_norm_h) -> sub_in_h [B, 2048] F16!
+        // 3. Fused silu(hc_mid/4) + hc.up GEMV + mean_s(sigmoid(up)*h_norm_h) -> sub_in_h [B, 2048] F16!
         const spec_b: u32 = if (B == 64) 8 else B;
         const gy: u32 = if (B == 64) 8 else 1;
         self.pipes.dispatch(cmd, self.pipes.hc_up_mix.pair(spec_b), Q4HcUpMixPC{
@@ -976,6 +1008,8 @@ pub const Qwen4Engine = struct {
             .sub_in_h_addr = self.sub_in_h,
             .global_scale = hc.up.global_scale,
             .mode = @intFromEnum(hc.up.kind),
+            .split_k = hc_split_k,
+            .total_B = B,
         }, q4c.hidden_dim / 16, gy, 1);
         self.ctx.cmd_compute_barrier(cmd);
     }
@@ -1038,8 +1072,8 @@ pub const Qwen4Engine = struct {
         self.pipes.dispatch(cmd, self.pipes.spec_commit, Q4SpecCommitPC{
             .a0 = self.gdn_state[0],
             .a1 = self.gdn_vlog_qkv_conv,
-            .a2 = self.gdn_vlog_a,
-            .a3 = self.gdn_vlog_b,
+            .a2 = self.gdn_vlog_ab,
+            .a3 = 0,
             .a4 = self.gdn_meta_addr,
             .a5 = d_nacc_addr,
             .mode = 0,
@@ -1047,7 +1081,7 @@ pub const Qwen4Engine = struct {
 
         self.pipes.dispatch(cmd, self.pipes.spec_commit, Q4SpecCommitPC{
             .a0 = self.gdn_conv_state[0],
-            .a1 = self.gdn_vlog_qkv_in,
+            .a1 = self.gdn_vlog_qkvz_in,
             .a2 = d_nacc_addr,
             .a3 = 0,
             .a4 = 0,
@@ -1246,22 +1280,19 @@ pub const Qwen4Engine = struct {
         if (!lw.is_qsa) {
             const gs = q4c.gdn_slot_of_layer(l);
             const g = &lw.gdn;
-            const qkv_in_addr = if (verify_mode) (self.gdn_vlog_qkv_in + @as(u64, gs) * 8 * q4c.gdn_conv_dim * 4) else self.qkv_buf;
+            const qkvz_in_addr = if (verify_mode) (self.gdn_vlog_qkvz_in + @as(u64, gs) * 8 * q4c.gdn_qkvz_dim * 4) else self.qkv_buf;
             const qkv_cv_addr = if (verify_mode) (self.gdn_vlog_qkv_conv + @as(u64, gs) * 8 * q4c.gdn_conv_dim * 4) else self.qkv_conv;
-            const a_addr = if (verify_mode) (self.gdn_vlog_a + @as(u64, gs) * 8 * q4c.gdn_v_heads * 4) else self.a_buf;
-            const b_addr = if (verify_mode) (self.gdn_vlog_b + @as(u64, gs) * 8 * q4c.gdn_v_heads * 4) else self.b_buf;
+            const ab_addr = if (verify_mode) (self.gdn_vlog_ab + @as(u64, gs) * 8 * q4c.gdn_ab_dim * 4) else self.ab_buf;
 
-            // All 4 input projections read sub_in_h -> issue together before barrier!
-            self.pipes.cmd_linear(cmd, &g.in_proj_qkv, self.sub_in_h, qkv_in_addr, B, false);
-            self.pipes.cmd_linear(cmd, &g.in_proj_z, self.sub_in_h, self.z_buf, B, false);
-            self.pipes.cmd_linear_bf16(cmd, &g.in_proj_a, self.sub_in_h, a_addr, B);
-            self.pipes.cmd_linear_bf16(cmd, &g.in_proj_b, self.sub_in_h, b_addr, B);
+            // Concatenated qkv+z [12288,2048] + concatenated a+b [64,2048] in parallel (2 dispatches instead of 4)!
+            self.pipes.cmd_linear(cmd, &g.in_proj_qkvz, self.sub_in_h, qkvz_in_addr, B, false);
+            self.pipes.cmd_linear_bf16(cmd, &g.in_proj_ab, self.sub_in_h, ab_addr, B);
             self.ctx.cmd_compute_barrier(cmd);
             prof_mark(prof, cmd, .gdn_proj);
 
             // Causal conv1d (k=4) + SiLU
             self.pipes.dispatch(cmd, self.pipes.gdn, Q4GdnPC{
-                .a0 = qkv_in_addr,
+                .a0 = qkvz_in_addr,
                 .a1 = g.conv1d_w,
                 .a2 = self.gdn_conv_state[gs],
                 .a3 = qkv_cv_addr,
@@ -1280,9 +1311,9 @@ pub const Qwen4Engine = struct {
             // Gated Delta Rule state update + RMSNormGated -> gdn_out_h
             self.pipes.dispatch(cmd, self.pipes.gdn, Q4GdnPC{
                 .a0 = qkv_cv_addr,
-                .a1 = self.z_buf,
-                .a2 = a_addr,
-                .a3 = b_addr,
+                .a1 = qkvz_in_addr,
+                .a2 = ab_addr,
+                .a3 = 0,
                 .a4 = g.a_log,
                 .a5 = g.dt_bias,
                 .a6 = g.norm_w,
@@ -1302,11 +1333,8 @@ pub const Qwen4Engine = struct {
         } else {
             const qs = q4c.qsa_slot_of_layer(l);
             const q = &lw.qsa;
-            // Q/K/V + Indexer QK projections in parallel!
-            self.pipes.cmd_linear(cmd, &q.q_proj, self.sub_in_h, self.qkv_buf, B, false);
-            self.pipes.cmd_linear(cmd, &q.k_proj, self.sub_in_h, self.qsa_k, B, false);
-            self.pipes.cmd_linear(cmd, &q.v_proj, self.sub_in_h, self.qsa_v, B, false);
-            self.pipes.cmd_linear(cmd, &q.idx_qk_proj, self.sub_in_h, self.idx_qk, B, false);
+            // Concatenated Q + K + V + Indexer QK [9856, 2048] in ONE single dispatch (4 -> 1, full WMMA at B=64)!
+            self.pipes.cmd_linear(cmd, &q.qkv_idx_proj, self.sub_in_h, self.qkv_buf, B, false);
             self.ctx.cmd_compute_barrier(cmd);
             prof_mark(prof, cmd, .qsa_proj);
 
@@ -1314,8 +1342,8 @@ pub const Qwen4Engine = struct {
             // Main QSA prep (split Q/gate, norm, RoPE, KV store) + Indexer prep (4-tok block compress)
             self.pipes.dispatch(cmd, self.pipes.qsa_prep, Q4QsaPrepPC{
                 .a0 = self.qkv_buf,
-                .a1 = self.qsa_k,
-                .a2 = self.qsa_v,
+                .a1 = 0,
+                .a2 = 0,
                 .a3 = q.q_norm,
                 .a4 = q.k_norm,
                 .a5 = self.qsa_q,
@@ -1330,7 +1358,7 @@ pub const Qwen4Engine = struct {
             }, q4c.head_count + q4c.kv_head_count, B, 1);
 
             self.pipes.dispatch(cmd, self.pipes.qsa_prep, Q4QsaPrepPC{
-                .a0 = self.idx_qk,
+                .a0 = self.qkv_buf,
                 .a1 = q.idx_q_norm,
                 .a2 = q.idx_k_norm,
                 .a3 = self.idx_q,
@@ -2574,10 +2602,8 @@ pub const Qwen4Engine = struct {
             if (!lw.is_qsa) {
                 const gs = q4c.gdn_slot_of_layer(l);
                 const g = &lw.gdn;
-                self.pipes.cmd_linear(cmd, &g.in_proj_qkv, self.sub_in_h, self.qkv_buf, B, false);
-                self.pipes.cmd_linear(cmd, &g.in_proj_z, self.sub_in_h, self.z_buf, B, false);
-                self.pipes.cmd_linear_bf16(cmd, &g.in_proj_a, self.sub_in_h, self.a_buf, B);
-                self.pipes.cmd_linear_bf16(cmd, &g.in_proj_b, self.sub_in_h, self.b_buf, B);
+                self.pipes.cmd_linear(cmd, &g.in_proj_qkvz, self.sub_in_h, self.qkv_buf, B, false);
+                self.pipes.cmd_linear_bf16(cmd, &g.in_proj_ab, self.sub_in_h, self.ab_buf, B);
                 self.ctx.cmd_compute_barrier(cmd);
                 self.pipes.dispatch(cmd, self.pipes.gdn, Q4GdnPC{
                     .a0 = self.qkv_buf,
@@ -2596,9 +2622,9 @@ pub const Qwen4Engine = struct {
                 self.ctx.cmd_compute_barrier(cmd);
                 self.pipes.dispatch(cmd, self.pipes.gdn, Q4GdnPC{
                     .a0 = self.qkv_conv,
-                    .a1 = self.z_buf,
-                    .a2 = self.a_buf,
-                    .a3 = self.b_buf,
+                    .a1 = self.qkv_buf,
+                    .a2 = self.ab_buf,
+                    .a3 = 0,
                     .a4 = g.a_log,
                     .a5 = g.dt_bias,
                     .a6 = g.norm_w,
@@ -2615,15 +2641,12 @@ pub const Qwen4Engine = struct {
                 const qs = q4c.qsa_slot_of_layer(l);
                 const q = &lw.qsa;
                 const kv_fmt_u32: u32 = @backingInt(self.kv_format);
-                self.pipes.cmd_linear(cmd, &q.q_proj, self.sub_in_h, self.qkv_buf, B, false);
-                self.pipes.cmd_linear(cmd, &q.k_proj, self.sub_in_h, self.qsa_k, B, false);
-                self.pipes.cmd_linear(cmd, &q.v_proj, self.sub_in_h, self.qsa_v, B, false);
-                self.pipes.cmd_linear(cmd, &q.idx_qk_proj, self.sub_in_h, self.idx_qk, B, false);
+                self.pipes.cmd_linear(cmd, &q.qkv_idx_proj, self.sub_in_h, self.qkv_buf, B, false);
                 self.ctx.cmd_compute_barrier(cmd);
                 self.pipes.dispatch(cmd, self.pipes.qsa_prep, Q4QsaPrepPC{
                     .a0 = self.qkv_buf,
-                    .a1 = self.qsa_k,
-                    .a2 = self.qsa_v,
+                    .a1 = 0,
+                    .a2 = 0,
                     .a3 = q.q_norm,
                     .a4 = q.k_norm,
                     .a5 = self.qsa_q,
@@ -2637,7 +2660,7 @@ pub const Qwen4Engine = struct {
                     .kv_fmt = kv_fmt_u32,
                 }, q4c.head_count + q4c.kv_head_count, B, 1);
                 self.pipes.dispatch(cmd, self.pipes.qsa_prep, Q4QsaPrepPC{
-                    .a0 = self.idx_qk,
+                    .a0 = self.qkv_buf,
                     .a1 = q.idx_q_norm,
                     .a2 = q.idx_k_norm,
                     .a3 = self.idx_q,

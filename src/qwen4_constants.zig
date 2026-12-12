@@ -23,6 +23,8 @@ pub const gdn_v_dim: u32 = 128;
 pub const gdn_key_width: u32 = gdn_k_heads * gdn_k_dim; // 2048
 pub const gdn_val_width: u32 = gdn_v_heads * gdn_v_dim; // 4096
 pub const gdn_conv_dim: u32 = 2 * gdn_key_width + gdn_val_width; // 8192
+pub const gdn_qkvz_dim: u32 = gdn_conv_dim + gdn_val_width; // 12288 (concatenated in_proj_qkv + in_proj_z)
+pub const gdn_ab_dim: u32 = 2 * gdn_v_heads; // 64 (concatenated in_proj_a + in_proj_b)
 pub const gdn_conv_kernel: u32 = 4;
 pub const gdn_v_per_k: u32 = gdn_v_heads / gdn_k_heads; // 2
 pub const gdn_state_floats_per_layer: u64 = @as(u64, gdn_v_heads) * gdn_k_dim * gdn_v_dim; // 524,288 f32 = 2 MiB
@@ -43,6 +45,7 @@ pub const idx_heads: u32 = 4;
 pub const idx_kv_heads: u32 = 1;
 pub const idx_head_dim: u32 = 128;
 pub const idx_qk_out_dim: u32 = (idx_heads + idx_kv_heads) * idx_head_dim; // 640
+pub const qsa_packed_dim: u32 = q_proj_out_dim + 2 * kv_dim + idx_qk_out_dim; // 9856 (q + k + v + idx_qk)
 pub const idx_compress_ratio: u32 = 4;
 pub const idx_token_budget: u32 = 2048;
 pub const idx_block_budget: u32 = idx_token_budget / idx_compress_ratio; // 512

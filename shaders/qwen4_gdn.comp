@@ -16,10 +16,10 @@
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC {
-    uint64_t a0; // mode 0/3: qkv_in [B,8192] F32    | mode 1/2: qkv_conv [B,8192] F32
-    uint64_t a1; // mode 0/3: conv1d_w [8192,4] BF16 | mode 1/2: z_in [B,4096] F32
-    uint64_t a2; // mode 0/3: conv_state [3,8192] F32| mode 1/2: a_in [B,32] F32
-    uint64_t a3; // mode 0/3: qkv_conv [B,8192] F32  | mode 1/2: b_in [B,32] F32
+    uint64_t a0; // mode 0/3: qkvz_in [B,12288] F32  | mode 1/2: qkv_conv [B,8192] F32
+    uint64_t a1; // mode 0/3: conv1d_w [8192,4] BF16 | mode 1/2: qkvz_in [B,12288] F32 (z at +8192)
+    uint64_t a2; // mode 0/3: conv_state [3,8192] F32| mode 1/2: ab_in [B,64] F32 (a at +0, b at +32)
+    uint64_t a3; // mode 0/3: qkv_conv [B,8192] F32  | mode 1/2: unused
     uint64_t a4; //                                  | mode 1/2: a_log [32] F32
     uint64_t a5; //                                  | mode 1/2: dt_bias [32] F32
     uint64_t a6; //                                  | mode 1/2: norm_w [128] F32
@@ -31,6 +31,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint GDN_CONV_DIM = 8192u;
+const uint GDN_QKVZ_DIM = 12288u;
 const uint GDN_KEY_W = 2048u;
 const uint GDN_VAL_W = 4096u;
 const uint GDN_DIM = 128u;
@@ -94,10 +95,9 @@ void main() {
         float s2 = st.data[2u * GDN_CONV_DIM + c];
 
         for (uint b = 0u; b < pc.B; ++b) {
-            uint idx = b * GDN_CONV_DIM + c;
-            float x = src.data[idx];
+            float x = src.data[b * GDN_QKVZ_DIM + c];
             float cv = fma(w0, s0, fma(w1, s1, fma(w2, s2, w3 * x)));
-            dst.data[idx] = cv * fast_sigmoid(cv);
+            dst.data[b * GDN_CONV_DIM + c] = cv * fast_sigmoid(cv);
             s0 = s1;
             s1 = s2;
             s2 = x;
@@ -119,9 +119,8 @@ void main() {
     uint k0 = k_grp * 32u;
 
     F32Buf qkv = F32Buf(pc.a0);
-    F32Buf z_buf = F32Buf(pc.a1);
-    F32Buf a_buf = F32Buf(pc.a2);
-    F32Buf b_buf = F32Buf(pc.a3);
+    F32Buf qkvz_buf = F32Buf(pc.a1);
+    F32Buf ab_buf = F32Buf(pc.a2);
     float a_log_v = F32Buf(pc.a4).data[vh];
     float dt_bias_v = F32Buf(pc.a5).data[vh];
     float nw_j = (k_grp == 0u) ? F32Buf(pc.a6).data[j] : 0.0;
@@ -158,8 +157,8 @@ void main() {
                 s_sg[2u + sg] = ksq;
             }
             if (tid == 0u) {
-                s_beta  = fast_sigmoid(b_buf.data[b * 32u + vh]);
-                s_decay = exp(neg_A * softplus(a_buf.data[b * 32u + vh] + dt_bias_v));
+                s_beta  = fast_sigmoid(ab_buf.data[b * 64u + 32u + vh]);
+                s_decay = exp(neg_A * softplus(ab_buf.data[b * 64u + vh] + dt_bias_v));
             }
         }
         barrier();
@@ -222,7 +221,7 @@ void main() {
 
         if (k_grp == 0u) {
             float o_inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(GDN_DIM)) + RMS_EPS);
-            float z_j = z_buf.data[b * GDN_VAL_W + vh * GDN_DIM + j];
+            float z_j = qkvz_buf.data[b * GDN_QKVZ_DIM + GDN_CONV_DIM + vh * GDN_DIM + j];
             float y_j = (out_j * o_inv * nw_j) * fast_sigmoid(z_j);
             out_h.data[b * GDN_VAL_W + vh * GDN_DIM + j] = float16_t(y_j);
         }

@@ -29,6 +29,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint GDN_CONV_DIM = 8192u;
+const uint GDN_QKVZ_DIM = 12288u;
 const uint GDN_KEY_W = 2048u;
 const uint GDN_DIM = 128u;
 const uint Q4_HC_DIM = 8192u;
@@ -69,8 +70,7 @@ void main() {
 
         F32Buf S_buf = F32Buf(pc.a0 + uint64_t(gs) * GDN_LAYER_STRIDE + uint64_t(vh) * 16384ul * 4ul);
         F32Buf qkv = F32Buf(pc.a1 + uint64_t(gs) * 8ul * uint64_t(GDN_CONV_DIM) * 4ul);
-        F32Buf a_buf = F32Buf(pc.a2 + uint64_t(gs) * 8ul * 32ul * 4ul);
-        F32Buf b_buf = F32Buf(pc.a3 + uint64_t(gs) * 8ul * 32ul * 4ul);
+        F32Buf ab_buf = F32Buf(pc.a2 + uint64_t(gs) * 8ul * 64ul * 4ul);
 
         for (uint b = 0u; b < n_acc; ++b) {
             uint qkv_base = b * GDN_CONV_DIM;
@@ -84,8 +84,8 @@ void main() {
             s_k[j] = k_raw * k_inv;
             barrier();
 
-            float beta = fast_sigmoid(b_buf.data[b * 32u + vh]);
-            float decay = exp(neg_A * softplus(a_buf.data[b * 32u + vh] + dt_bias_v));
+            float beta = fast_sigmoid(ab_buf.data[b * 64u + 32u + vh]);
+            float decay = exp(neg_A * softplus(ab_buf.data[b * 64u + vh] + dt_bias_v));
 
             float kv_mem = 0.0;
             for (uint k = 0u; k < GDN_DIM; ++k) {
@@ -108,7 +108,7 @@ void main() {
         if (c >= GDN_CONV_DIM || n_acc == 0u) return;
 
         F32Buf st = F32Buf(pc.a0 + uint64_t(gs) * GDN_LAYER_STRIDE);
-        F32Buf qin = F32Buf(pc.a1 + uint64_t(gs) * 8ul * uint64_t(GDN_CONV_DIM) * 4ul);
+        F32Buf qin = F32Buf(pc.a1 + uint64_t(gs) * 8ul * uint64_t(GDN_QKVZ_DIM) * 4ul);
 
         float s0 = st.data[0u * GDN_CONV_DIM + c];
         float s1 = st.data[1u * GDN_CONV_DIM + c];
@@ -116,7 +116,7 @@ void main() {
         for (uint b = 0u; b < n_acc; ++b) {
             s0 = s1;
             s1 = s2;
-            s2 = qin.data[b * GDN_CONV_DIM + c];
+            s2 = qin.data[b * GDN_QKVZ_DIM + c];
         }
         st.data[0u * GDN_CONV_DIM + c] = s0;
         st.data[1u * GDN_CONV_DIM + c] = s1;

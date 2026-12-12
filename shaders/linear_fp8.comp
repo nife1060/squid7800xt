@@ -87,10 +87,18 @@ void main() {
     bool row_valid = (row < pc.rows);
 
     uint n_blocks16 = pc.cols >> 4u;
+    uint gz = gl_NumWorkGroups.z;
+    uint kz = gl_WorkGroupID.z;
+    uint blks_per_z = (n_blocks16 + gz - 1u) / gz;
+    uint blk_begin = kz * blks_per_z;
+    uint blk_end = min(blk_begin + blks_per_z, n_blocks16);
+
     uint cols_h2 = pc.cols >> 1u;
     uint b_base = gl_WorkGroupID.y * SPEC_B;
+    uint total_B = SPEC_B * gl_NumWorkGroups.y;
     F16Vec2Buf x_buf = F16Vec2Buf(pc.x_h_addr + uint64_t(b_base) * uint64_t(pc.cols) * 2ul);
-    F32Buf y_buf = F32Buf(pc.y_addr + uint64_t(b_base) * uint64_t(pc.rows) * 4ul);
+    uint64_t y_z_off = uint64_t(kz) * uint64_t(total_B) * uint64_t(pc.rows) * 4ul;
+    F32Buf y_buf = F32Buf(pc.y_addr + y_z_off + uint64_t(b_base) * uint64_t(pc.rows) * 4ul);
 
     Uvec4Buf w_buf = Uvec4Buf(pc.w_addr + uint64_t(row) * uint64_t(pc.cols));
     float rsc = row_valid ? F32Buf(pc.s_addr).data[row] : 0.0;
@@ -100,7 +108,7 @@ void main() {
 
     if (SPEC_B == 1u) {
         if (!row_valid) return;
-        for (uint blk = lane16; blk < n_blocks16; blk += 16u) {
+        for (uint blk = blk_begin + lane16; blk < blk_end; blk += 16u) {
             uvec4 w16 = w_buf.data[blk];
             f16vec2 wh0 = f16vec2(s_e4m3_h[w16.x & 0xFFu],         s_e4m3_h[(w16.x >> 8u) & 0xFFu]);
             f16vec2 wh1 = f16vec2(s_e4m3_h[(w16.x >> 16u) & 0xFFu], s_e4m3_h[(w16.x >> 24u) & 0xFFu]);
@@ -119,18 +127,18 @@ void main() {
 
     // SPEC_B >= 2: cooperatively stage 16 blocks (128 f16vec2s) of X per batch row into LDS!
     const uint total_x = SPEC_B * 128u;
-    for (uint blk0 = 0u; blk0 < n_blocks16; blk0 += 16u) {
+    for (uint blk0 = blk_begin; blk0 < blk_end; blk0 += 16u) {
         for (uint i = tid; i < total_x; i += 256u) {
             uint b = i >> 7u;
             uint l = (i >> 3u) & 15u;
             uint k = i & 7u;
             uint gblk = blk0 + l;
-            s_x[b][l][k] = (gblk < n_blocks16) ? x_buf.data[b * cols_h2 + gblk * 8u + k] : f16vec2(0.0);
+            s_x[b][l][k] = (gblk < blk_end) ? x_buf.data[b * cols_h2 + gblk * 8u + k] : f16vec2(0.0);
         }
         barrier();
 
         uint blk = blk0 + lane16;
-        if (row_valid && blk < n_blocks16) {
+        if (row_valid && blk < blk_end) {
             uvec4 w16 = w_buf.data[blk];
             f16vec2 wh0 = f16vec2(s_e4m3_h[w16.x & 0xFFu],         s_e4m3_h[(w16.x >> 8u) & 0xFFu]);
             f16vec2 wh1 = f16vec2(s_e4m3_h[(w16.x >> 16u) & 0xFFu], s_e4m3_h[(w16.x >> 24u) & 0xFFu]);

@@ -9,6 +9,9 @@
 // mode == 2: quantize [N, K] BF16 -> per-row FP8 E4M3 (dst_w [N, K] U8 + dst_s [N] F32 pre-multiplied by 64.0
 //            so runtime LUT decode_e4m3(c)/64 stays in [-7, +7] with zero FP16 overflow risk);
 //            Grid = (N, 1, 1), total_elems = K.
+// mode == 3: quantize [N, K] BF16 -> per-row symmetric INT8 (dst_w [N, K] I8 in [-127, 127] + dst_s [N] F32
+//            pre-multiplied by 16.0 so runtime scales X by 1/16 once with exact integer f16 weights);
+//            Grid = (N, 1, 1), total_elems = K.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -75,6 +78,36 @@ void main() {
         U8Buf dst_w = U8Buf(pc.dst_w_addr + uint64_t(row) * uint64_t(K));
         for (uint k = tid; k < K; k += 256u) {
             dst_w.data[k] = uint8_t(encode_e4m3(bf16_to_f32(src.data[k]) * inv_sc));
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // Per-row BF16 -> symmetric INT8 [-127, 127] (1 WG per row, cols = pc.total_elems)
+        uint row = gl_WorkGroupID.x;
+        uint K = pc.total_elems;
+        U16Buf src = U16Buf(pc.src_addr + uint64_t(row) * uint64_t(K) * 2ul);
+        float lmax = 0.0;
+        for (uint k = tid; k < K; k += 256u) {
+            lmax = max(lmax, abs(bf16_to_f32(src.data[k])));
+        }
+        float sg_max = subgroupMax(lmax);
+        if (subgroupElect()) s_max[gl_SubgroupID] = sg_max;
+        barrier();
+        if (tid == 0u) {
+            float rmax = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) rmax = max(rmax, s_max[s]);
+            float raw_sc = max(rmax / 127.0, 1e-12);
+            // Store raw_sc * 16.0; runtime scales X by 1/16 once so int8 weights stay exact f16 integers.
+            F32Buf(pc.dst_s_addr).data[row] = raw_sc * 16.0;
+            s_row_inv = 1.0 / raw_sc;
+        }
+        barrier();
+        float inv_sc = s_row_inv;
+        U8Buf dst_w = U8Buf(pc.dst_w_addr + uint64_t(row) * uint64_t(K));
+        for (uint k = tid; k < K; k += 256u) {
+            int q = clamp(int(round(bf16_to_f32(src.data[k]) * inv_sc)), -127, 127);
+            dst_w.data[k] = uint8_t(uint(q) & 0xFFu);
         }
         return;
     }

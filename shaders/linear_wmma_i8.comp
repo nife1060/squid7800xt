@@ -1,0 +1,151 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+
+// RDNA 3 WMMA (VK_KHR_cooperative_matrix, 16x16x16 FP16->FP32, Wave32) Per-Row INT8 Batched Prefill GEMM!
+// Computes Y[B=64, N] = X_h[B=64, K] @ W_i8[N, K]^T * row_scale[N]
+// - Weights: [N, K] signed I8 in [-127, 127], register-direct bitfieldExtract -> float16_t (zero LDS LUT!)
+// - Scales:  [N] F32 = (rmax / 127.0) * 16.0 (smA scales X by 1/16 once per tile)
+// Grid: ((N + 63) / 64, 1, 1), Local: 128 threads (4 Wave32 subgroups, 64x64 output tile per WG!).
+// Total LDS: 4608 + 4608 + 4096 + 256 = 13,568 B (< 16 KiB -> full occupancy!).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16Buf { float16_t data[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf { float data[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 data[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;   // [N, K] I8
+    uint64_t s_addr;   // [N] F32 per-row scale (* 16.0)
+    uint64_t x_h_addr; // [64, K] FP16
+    uint64_t y_addr;   // [64, N] F32
+    uint N;            // output rows (bounds checked)
+    uint K;            // input cols (multiple of 32)
+    float global_scale; // unused for per-row INT8 (kept for LinearWmmaPC compatibility)
+    uint add_residual;
+} pc;
+
+shared float16_t smA[64 * 36];
+shared float16_t smB[64 * 36];
+shared float smC[4 * 256];
+shared float s_rsc[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5u;
+    uint lane = tid & 31u;
+    uint wy = wave_id >> 1u; // 0..1 (rows 0..31 or 32..63 of B=64)
+    uint wx = wave_id & 1u;  // 0..1 (cols 0..31 or 32..63 of N tile)
+
+    uint n0 = gl_WorkGroupID.x * 64u;
+
+    if (tid < 64u) {
+        uint gn = n0 + tid;
+        s_rsc[tid] = (gn < pc.N) ? F32Buf(pc.s_addr).data[gn] : 0.0;
+    }
+    barrier();
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
+    acc[0][0] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    acc[0][1] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    acc[1][0] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    acc[1][1] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint w_row = tid >> 1u;      // 0..63
+    uint w_b2  = tid & 1u;       // 0..1 (which 16-elem chunk inside 32-col slice)
+    uint g_n   = n0 + w_row;
+    bool n_ok  = (g_n < pc.N);
+    Uvec4Buf w_buf = Uvec4Buf(pc.w_addr + uint64_t(g_n) * uint64_t(pc.K));
+    const float16_t INV16 = float16_t(0.0625);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        // 1. Load 64x32 tile of X_h / 16 into smA
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            uint r = idx >> 3u;
+            uint c4 = (idx & 7u) * 4u;
+            F16Buf Xrow = F16Buf(pc.x_h_addr + (uint64_t(r) * uint64_t(pc.K) + uint64_t(k0 + c4)) * 2ul);
+            uint base = r * 36u + c4;
+            smA[base + 0u] = Xrow.data[0u] * INV16;
+            smA[base + 1u] = Xrow.data[1u] * INV16;
+            smA[base + 2u] = Xrow.data[2u] * INV16;
+            smA[base + 3u] = Xrow.data[3u] * INV16;
+        }
+
+        // 2. Load & register-unpack 64x32 INT8 weight tile into smB (1 uvec4 = 16 I8 weights per thread!)
+        uint bbase = w_row * 36u + w_b2 * 16u;
+        if (n_ok) {
+            uint blk = (k0 >> 4u) + w_b2;
+            uvec4 w16 = w_buf.data[blk];
+            smB[bbase + 0u]  = float16_t(bitfieldExtract(int(w16.x),  0, 8));
+            smB[bbase + 1u]  = float16_t(bitfieldExtract(int(w16.x),  8, 8));
+            smB[bbase + 2u]  = float16_t(bitfieldExtract(int(w16.x), 16, 8));
+            smB[bbase + 3u]  = float16_t(bitfieldExtract(int(w16.x), 24, 8));
+            smB[bbase + 4u]  = float16_t(bitfieldExtract(int(w16.y),  0, 8));
+            smB[bbase + 5u]  = float16_t(bitfieldExtract(int(w16.y),  8, 8));
+            smB[bbase + 6u]  = float16_t(bitfieldExtract(int(w16.y), 16, 8));
+            smB[bbase + 7u]  = float16_t(bitfieldExtract(int(w16.y), 24, 8));
+            smB[bbase + 8u]  = float16_t(bitfieldExtract(int(w16.z),  0, 8));
+            smB[bbase + 9u]  = float16_t(bitfieldExtract(int(w16.z),  8, 8));
+            smB[bbase + 10u] = float16_t(bitfieldExtract(int(w16.z), 16, 8));
+            smB[bbase + 11u] = float16_t(bitfieldExtract(int(w16.z), 24, 8));
+            smB[bbase + 12u] = float16_t(bitfieldExtract(int(w16.w),  0, 8));
+            smB[bbase + 13u] = float16_t(bitfieldExtract(int(w16.w),  8, 8));
+            smB[bbase + 14u] = float16_t(bitfieldExtract(int(w16.w), 16, 8));
+            smB[bbase + 15u] = float16_t(bitfieldExtract(int(w16.w), 24, 8));
+        } else {
+            for (uint i = 0u; i < 16u; ++i) smB[bbase + i] = float16_t(0.0);
+        }
+        barrier();
+
+        // 3. 2x K-steps of 16x16x16 RDNA 3 WMMA!
+        for (uint ks = 0u; ks < 32u; ks += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA[2];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB[2];
+            coopMatLoad(matA[0], smA, (wy * 32u + 0u) * 36u + ks, 36u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matA[1], smA, (wy * 32u + 16u) * 36u + ks, 36u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matB[0], smB, (wx * 32u + 0u) * 36u + ks, 36u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(matB[1], smB, (wx * 32u + 16u) * 36u + ks, 36u, gl_CooperativeMatrixLayoutColumnMajor);
+
+            acc[0][0] = coopMatMulAdd(matA[0], matB[0], acc[0][0]);
+            acc[0][1] = coopMatMulAdd(matA[0], matB[1], acc[0][1]);
+            acc[1][0] = coopMatMulAdd(matA[1], matB[0], acc[1][0]);
+            acc[1][1] = coopMatMulAdd(matA[1], matB[1], acc[1][1]);
+        }
+        barrier();
+    }
+
+    // 4. Bounds-checked per-row scaled epilogue via per-wave smC[wave_id * 256]
+    F32Buf y_buf = F32Buf(pc.y_addr);
+    uint c_off = wave_id * 256u;
+    for (uint i = 0u; i < 2u; ++i) {
+        for (uint j = 0u; j < 2u; ++j) {
+            coopMatStore(acc[i][j], smC, c_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            uint row_base = wy * 32u + i * 16u;
+            uint local_col_base = wx * 32u + j * 16u;
+            uint col_base = n0 + local_col_base;
+            for (uint e = lane; e < 256u; e += 32u) {
+                uint r = e >> 4u;
+                uint c = e & 15u;
+                uint g_col = col_base + c;
+                if (g_col < pc.N) {
+                    float val = smC[c_off + e] * s_rsc[local_col_base + c];
+                    uint yidx = (row_base + r) * pc.N + g_col;
+                    if (pc.add_residual != 0u) y_buf.data[yidx] += val;
+                    else y_buf.data[yidx] = val;
+                }
+            }
+            subgroupMemoryBarrierShared();
+        }
+    }
+}
