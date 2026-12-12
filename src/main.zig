@@ -392,7 +392,7 @@ pub fn main() void {
         var runs: u32 = 3;
         var mtp: u32 = 7;
         var draft_vocab: u32 = 49152;
-        var spec_threshold: f32 = if (arch == .qwen4_moe) 0.35 else 0.80;
+        var spec_threshold: f32 = if (arch == .qwen4_moe) -1.0 else 0.80;
         var temperature: f32 = 0.0;
         var seed: u32 = 42;
         var debug_mtp: bool = false;
@@ -737,11 +737,13 @@ pub fn main() void {
                         qw.experts.total_promotions,
                     },
                 );
+                qeng.spec_stats.print();
                 return;
             }
 
             // bench: 1 warmup + N runs median (shows warm LRU expert cache hit rate!)
             _ = qeng.generate(prompt_ids[0..n_prompt], @min(64, max_tokens), mtp, out_buf, null, null);
+            qeng.spec_stats.reset();
             var speeds: [64]f64 = undefined;
             const n_runs: usize = @min(@max(runs, 1), 64);
             var r: usize = 0;
@@ -770,6 +772,7 @@ pub fn main() void {
                 speeds[jj] = k;
             }
             tiger.print_stdout("[qwen4 bench] MEDIAN decode (mtp={d}): {d:.2} tok/s\n", .{ mtp, speeds[n_runs / 2] });
+            qeng.spec_stats.print();
             return;
         }
 

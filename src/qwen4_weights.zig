@@ -166,14 +166,17 @@ pub const ExpertLruCache = struct {
     cold_hits: [q4c.layer_count][q4c.expert_count]u16 = @splat(@splat(0)),
     pending_ready: u32 = 0,
 
-    // Coherent GPU-readable indirection tables (one contiguous ReBAR/host-visible buffer):
+    // Coherent GPU-readable indirection tables (one contiguous ReBAR VRAM buffer):
     //   [layer][256] u64 x 4 tables: w13_w, w13_s, w2_w, w2_s
+    //   followed by [layer][8] u32 vram_mask (256-bit residency mask per layer for hot/cold routing!)
     table_buf: vk.GpuBuffer = .{},
     w13_w_base: u64 = 0,
     w13_s_base: u64 = 0,
     w2_w_base: u64 = 0,
     w2_s_base: u64 = 0,
+    vram_mask_base: u64 = 0,
     table_u64: [*]u64 = undefined,
+    vram_mask_u32: [*]u32 = undefined,
 
     // Optional global frequency recorder (attached only by `calibrate-experts`; null in normal inference).
     freq_counts: ?*[q4c.layer_count][q4c.expert_count]u64 = null,
@@ -197,16 +200,30 @@ pub const ExpertLruCache = struct {
         self.vram_slab_count = 0;
         self.host_slab_count = 0;
 
-        // Allocate coherent indirection table: 40 * 256 * 4 * 8 B = 320 KiB.
+        // Allocate coherent indirection table: 40 * 256 * 4 * 8 B = 320 KiB + 40 * 8 * 4 B vram_mask = 321.25 KiB.
         const table_elems: usize = @as(usize, q4c.layer_count) * q4c.expert_count * 4;
-        const table_bytes: u64 = @as(u64, table_elems) * 8;
-        self.table_buf = ctx.create_host_buffer(table_bytes, false, true);
+        const mask_words: usize = @as(usize, q4c.layer_count) * (q4c.expert_count / 32);
+        const table_bytes: u64 = @as(u64, table_elems) * 8 + @as(u64, mask_words) * 4;
+        // Place the 321 KiB table in ReBAR VRAM (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT) so every
+        // moe_up task / moe_down expert iteration reads its base pointers from local, L2-cacheable VRAM
+        // instead of paying a serialized PCIe round trip per lookup. SQUID_TABLE_HOST=1 restores DDR5.
+        var tb_env: [8]u8 = undefined;
+        const tb_host = tiger.GetEnvironmentVariableA("SQUID_TABLE_HOST", &tb_env, tb_env.len) > 0 and tb_env[0] == '1';
+        self.table_buf = blk: {
+            if (!tb_host and ctx.mem_type_vram_rebar != std.math.maxInt(u32)) {
+                if (ctx.try_create_buffer(table_bytes, ctx.mem_type_vram_rebar, true)) |b| break :blk b;
+            }
+            break :blk ctx.create_host_buffer(table_bytes, false, true);
+        };
         self.table_u64 = @ptrCast(@alignCast(self.table_buf.mapped.?));
         const stride_bytes: u64 = @as(u64, q4c.layer_count) * q4c.expert_count * 8;
         self.w13_w_base = self.table_buf.address + 0 * stride_bytes;
         self.w13_s_base = self.table_buf.address + 1 * stride_bytes;
         self.w2_w_base = self.table_buf.address + 2 * stride_bytes;
         self.w2_s_base = self.table_buf.address + 3 * stride_bytes;
+        self.vram_mask_base = self.table_buf.address + 4 * stride_bytes;
+        self.vram_mask_u32 = @ptrCast(@alignCast(self.table_buf.mapped.? + @as(usize, @intCast(4 * stride_bytes))));
+        @memset(self.vram_mask_u32[0..mask_words], 0);
 
         const total_vram_slots: usize = @as(usize, q4c.layer_count) * vpl;
         const total_host_slots: usize = @as(usize, q4c.layer_count) * hpl;
@@ -286,13 +303,13 @@ pub const ExpertLruCache = struct {
                     const si = @as(usize, l) * vpl + r;
                     self.vram_owner[si] = @intCast(e);
                     self.vram_last_tick[si] = @as(u64, vpl - r);
-                    self.set_table_entry(l, e, self.vram_slots[si].addr);
+                    self.set_table_entry(l, e, self.vram_slots[si].addr, true);
                 } else {
                     const hs: u32 = r - vpl;
                     self.is_in_vram[l][e] = false;
                     self.slot_of_expert[l][e] = @intCast(hs);
                     const si = @as(usize, l) * hpl + hs;
-                    self.set_table_entry(l, e, self.host_slots[si].addr);
+                    self.set_table_entry(l, e, self.host_slots[si].addr, false);
                 }
             }
         }
@@ -324,14 +341,24 @@ pub const ExpertLruCache = struct {
     pub inline fn layer_w2_s_table(self: *const ExpertLruCache, layer: u32) u64 {
         return self.w2_s_base + @as(u64, layer) * q4c.expert_count * 8;
     }
+    pub inline fn layer_vram_mask(self: *const ExpertLruCache, layer: u32) u64 {
+        return self.vram_mask_base + @as(u64, layer) * (q4c.expert_count / 32) * 4;
+    }
 
-    inline fn set_table_entry(self: *ExpertLruCache, l: u32, e: u32, base_addr: u64) void {
+    inline fn set_table_entry(self: *ExpertLruCache, l: u32, e: u32, base_addr: u64, in_vram: bool) void {
         const flat: usize = @as(usize, l) * q4c.expert_count + e;
         const stride: usize = @as(usize, q4c.layer_count) * q4c.expert_count;
         self.table_u64[0 * stride + flat] = base_addr + q4c.expert_off_w13_data;
         self.table_u64[1 * stride + flat] = base_addr + q4c.expert_off_w13_scale;
         self.table_u64[2 * stride + flat] = base_addr + q4c.expert_off_w2_data;
         self.table_u64[3 * stride + flat] = base_addr + q4c.expert_off_w2_scale;
+        const wi: usize = @as(usize, l) * (q4c.expert_count / 32) + (e >> 5);
+        const bit: u32 = @as(u32, 1) << @intCast(e & 31);
+        if (in_vram) {
+            self.vram_mask_u32[wi] |= bit;
+        } else {
+            self.vram_mask_u32[wi] &= ~bit;
+        }
     }
 
     pub fn slot_loc_of(self: *const ExpertLruCache, l: u32, e: u32) SlotLoc {
@@ -527,8 +554,8 @@ pub const ExpertLruCache = struct {
                 // Rotate spare_locs[k] <-> host_slots[h_idx]
                 self.host_slots[h_idx] = sp_loc;
                 self.spare_locs[k] = c_loc;
-                self.set_table_entry(sw.l, sw.cold_e, v_loc.addr);
-                self.set_table_entry(sw.l, sw.victim_e, sp_loc.addr);
+                self.set_table_entry(sw.l, sw.cold_e, v_loc.addr, true);
+                self.set_table_entry(sw.l, sw.victim_e, sp_loc.addr, false);
                 self.total_promotions += 1;
             }
 

@@ -32,16 +32,17 @@ float dot16_h2(
     f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
     F16Vec2Buf x_buf, uint xo
 ) {
-    f16vec2 p0 = wh0 * x_buf.data[xo + 0u];
-    f16vec2 p1 = wh1 * x_buf.data[xo + 1u];
+    precise f16vec2 p0 = wh0 * x_buf.data[xo + 0u];
+    precise f16vec2 p1 = wh1 * x_buf.data[xo + 1u];
     p0 = fma(wh2, x_buf.data[xo + 2u], p0);
     p1 = fma(wh3, x_buf.data[xo + 3u], p1);
     p0 = fma(wh4, x_buf.data[xo + 4u], p0);
     p1 = fma(wh5, x_buf.data[xo + 5u], p1);
     p0 = fma(wh6, x_buf.data[xo + 6u], p0);
     p1 = fma(wh7, x_buf.data[xo + 7u], p1);
-    f16vec2 s2 = p0 + p1;
-    return float(s2.x) + float(s2.y);
+    precise f16vec2 s2 = p0 + p1;
+    precise float res = float(s2.x) + float(s2.y);
+    return res;
 }
 
 float dot16_lds(
@@ -49,16 +50,17 @@ float dot16_lds(
     f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
     uint b, uint lane16
 ) {
-    f16vec2 p0 = wh0 * s_x[b][lane16][0u];
-    f16vec2 p1 = wh1 * s_x[b][lane16][1u];
+    precise f16vec2 p0 = wh0 * s_x[b][lane16][0u];
+    precise f16vec2 p1 = wh1 * s_x[b][lane16][1u];
     p0 = fma(wh2, s_x[b][lane16][2u], p0);
     p1 = fma(wh3, s_x[b][lane16][3u], p1);
     p0 = fma(wh4, s_x[b][lane16][4u], p0);
     p1 = fma(wh5, s_x[b][lane16][5u], p1);
     p0 = fma(wh6, s_x[b][lane16][6u], p0);
     p1 = fma(wh7, s_x[b][lane16][7u], p1);
-    f16vec2 s2 = p0 + p1;
-    return float(s2.x) + float(s2.y);
+    precise f16vec2 s2 = p0 + p1;
+    precise float res = float(s2.x) + float(s2.y);
+    return res;
 }
 
 void store_out(F32Buf y_buf, uint b, uint row, uint lane16, float v) {
@@ -94,8 +96,8 @@ void main() {
     Uvec2Buf w_buf = Uvec2Buf(pc.w_addr + uint64_t(row) * uint64_t(n_blocks16) * 8ul);
     U8Buf s_buf = U8Buf(pc.s_addr + uint64_t(row) * uint64_t(n_blocks16));
 
-    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+    precise float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    precise float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
 
     if (SPEC_B == 1u) {
         if (!row_valid) return;

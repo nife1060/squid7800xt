@@ -50,6 +50,26 @@ float softplus(float x) {
     return (x > 20.0) ? x : log(1.0 + exp(x));
 }
 
+float gdn_dot4(F32Buf S_buf, uint k, uint j) {
+    precise float t = S_buf.data[(k + 0u) * GDN_DIM + j] * s_k[k + 0u];
+    t = fma(S_buf.data[(k + 1u) * GDN_DIM + j], s_k[k + 1u], t);
+    t = fma(S_buf.data[(k + 2u) * GDN_DIM + j], s_k[k + 2u], t);
+    t = fma(S_buf.data[(k + 3u) * GDN_DIM + j], s_k[k + 3u], t);
+    return t;
+}
+
+float gdn_kv32(F32Buf S_buf, uint k0, uint j, float decay) {
+    precise float kv_p = (
+        (gdn_dot4(S_buf, k0 + 0u,  j) + gdn_dot4(S_buf, k0 + 4u,  j)) +
+        (gdn_dot4(S_buf, k0 + 8u,  j) + gdn_dot4(S_buf, k0 + 12u, j))
+    ) + (
+        (gdn_dot4(S_buf, k0 + 16u, j) + gdn_dot4(S_buf, k0 + 20u, j)) +
+        (gdn_dot4(S_buf, k0 + 24u, j) + gdn_dot4(S_buf, k0 + 28u, j))
+    );
+    precise float res = kv_p * decay;
+    return res;
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x; // 0..127
     uint sg = tid >> 6u;               // 0 or 1
@@ -80,20 +100,26 @@ void main() {
             float ksq = subgroupAdd(k_raw * k_raw);
             if ((tid & 63u) == 0u) s_sg[sg] = ksq;
             barrier();
-            float k_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS);
-            s_k[j] = k_raw * k_inv;
+            precise float k_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS);
+            precise float kj = k_raw * k_inv;
+            s_k[j] = kj;
             barrier();
 
-            float beta = fast_sigmoid(ab_buf.data[b * 64u + 32u + vh]);
-            float decay = exp(neg_A * softplus(ab_buf.data[b * 64u + vh] + dt_bias_v));
+            precise float beta = fast_sigmoid(ab_buf.data[b * 64u + 32u + vh]);
+            precise float sp_v = softplus(ab_buf.data[b * 64u + vh] + dt_bias_v);
+            precise float decay = exp(neg_A * sp_v);
 
-            float kv_mem = 0.0;
+            // Match qwen4_gdn.comp's exact 4-group x 32-elem tree reduction so B=1 and B=2/4/8
+            // speculative commit produce bit-identical GDN state S (zero 1-ULP drift!).
+            precise float r0 = gdn_kv32(S_buf, 0u,  j, decay);
+            precise float r1 = gdn_kv32(S_buf, 32u, j, decay);
+            precise float r2 = gdn_kv32(S_buf, 64u, j, decay);
+            precise float r3 = gdn_kv32(S_buf, 96u, j, decay);
+            precise float kv_mem = (r0 + r1) + (r2 + r3);
+            precise float delta_j = (v_j - kv_mem) * beta;
             for (uint k = 0u; k < GDN_DIM; ++k) {
-                kv_mem = fma(S_buf.data[k * GDN_DIM + j] * decay, s_k[k], kv_mem);
-            }
-            float delta_j = (v_j - kv_mem) * beta;
-            for (uint k = 0u; k < GDN_DIM; ++k) {
-                S_buf.data[k * GDN_DIM + j] = fma(s_k[k], delta_j, S_buf.data[k * GDN_DIM + j] * decay);
+                precise float sv = S_buf.data[k * GDN_DIM + j] * decay;
+                S_buf.data[k * GDN_DIM + j] = fma(s_k[k], delta_j, sv);
             }
             barrier();
         }

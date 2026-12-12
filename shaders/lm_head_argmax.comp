@@ -56,16 +56,17 @@ float dot16(
     f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
     F16Vec2Buf x_buf, uint xo
 ) {
-    f16vec2 p0 = wh0 * x_buf.data[xo + 0u];
-    f16vec2 p1 = wh1 * x_buf.data[xo + 1u];
+    precise f16vec2 p0 = wh0 * x_buf.data[xo + 0u];
+    precise f16vec2 p1 = wh1 * x_buf.data[xo + 1u];
     p0 = fma(wh2, x_buf.data[xo + 2u], p0);
     p1 = fma(wh3, x_buf.data[xo + 3u], p1);
     p0 = fma(wh4, x_buf.data[xo + 4u], p0);
     p1 = fma(wh5, x_buf.data[xo + 5u], p1);
     p0 = fma(wh6, x_buf.data[xo + 6u], p0);
     p1 = fma(wh7, x_buf.data[xo + 7u], p1);
-    f16vec2 s2 = p0 + p1;
-    return float(s2.x) + float(s2.y);
+    precise f16vec2 s2 = p0 + p1;
+    precise float res = float(s2.x) + float(s2.y);
+    return res;
 }
 
 void update_best(inout float bv, inout int bi, float v, float rsc, uint row, uint lane16, float inv_temp, uint seed, uint pos, uint b) {
@@ -182,8 +183,8 @@ void main() {
         Uvec4Buf w_buf = Uvec4Buf(pc.w_addr + uint64_t(row) * uint64_t(SPEC_HIDDEN));
         float rsc = s_buf.data[row];
 
-        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+        precise float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        precise float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
 
         for (uint iter = 0u; iter < N_ITERS; ++iter) {
             uint blk = lane16 + iter * 16u;

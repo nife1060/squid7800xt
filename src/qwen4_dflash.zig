@@ -717,23 +717,27 @@ pub const DFlash2 = struct {
         const do_gumbel = inv_temp > 0.0;
 
         if (!self.use_selector) {
+            var sel_scores: [q4c.dflash_selector_top_k]f32 = undefined;
+            const scale_p: f32 = if (do_gumbel) (1.0 / inv_temp) else 1.0;
             for (0..7) |s| {
                 const pos_u: u32 = @intCast(anchor_pos + @as(i32, @intCast(s)));
                 var best_k: usize = 0;
                 var best_g: f32 = -std.math.inf(f32);
-                const m = self.ctrl.cand_vals[s][0];
-                var denom: f32 = 0.0;
                 for (0..q4c.dflash_selector_top_k) |k| {
                     const v = self.ctrl.cand_vals[s][k];
-                    denom += @exp((v - m) * (if (do_gumbel) inv_temp else 1.0));
                     const g = if (do_gumbel) (v * inv_temp + gumbel_noise_cpu(seed, pos_u, @intCast(@max(self.ctrl.cand_ids[s][k], 0)))) else v;
+                    sel_scores[k] = g;
                     if (g > best_g) {
                         best_g = g;
                         best_k = k;
                     }
                 }
+                var denom: f32 = 0.0;
+                for (0..q4c.dflash_selector_top_k) |k| {
+                    denom += @exp((sel_scores[k] - best_g) * scale_p);
+                }
                 out_drafts[s] = self.ctrl.cand_ids[s][best_k];
-                out_probs[s] = @exp((self.ctrl.cand_vals[s][best_k] - m) * (if (do_gumbel) inv_temp else 1.0)) / @max(denom, 1.0);
+                out_probs[s] = 1.0 / @max(denom, 1.0);
             }
             return;
         }
@@ -742,7 +746,8 @@ pub const DFlash2 = struct {
         //   S_t(a, b) = U_t(b) + <A(a) * H(h_t), B(b)>
         var pred_id: i32 = anchor_tok;
         var ctx_vec: [q4c.dflash_selector_rank]f32 = undefined;
-        var scores: [q4c.dflash_selector_top_k]f32 = undefined;
+        var sel_scores: [q4c.dflash_selector_top_k]f32 = undefined;
+        const scale_p: f32 = if (do_gumbel) (1.0 / inv_temp) else 1.0;
         for (0..7) |s| {
             const pos_u: u32 = @intCast(anchor_pos + @as(i32, @intCast(s)));
             const pred_row = self.pred_cb + @as(usize, @intCast(pred_id)) * q4c.dflash_selector_rank;
@@ -753,11 +758,10 @@ pub const DFlash2 = struct {
 
             var best_k: usize = 0;
             var best_score: f32 = -std.math.inf(f32);
-            var max_raw: f32 = -std.math.inf(f32);
             for (0..q4c.dflash_selector_top_k) |k| {
                 const cid = self.ctrl.cand_ids[s][k];
                 if (cid < 0 or cid >= q4c.vocab_size) {
-                    scores[k] = -1e30;
+                    sel_scores[k] = -1e30;
                     continue;
                 }
                 const succ_row = self.succ_cb + @as(usize, @intCast(cid)) * q4c.dflash_selector_rank;
@@ -770,18 +774,22 @@ pub const DFlash2 = struct {
                         ctx_vec[r + 3] * bf16_to_f32(succ_row[r + 3]);
                 }
                 const sc = self.ctrl.cand_vals[s][k] + dot;
-                scores[k] = sc;
-                if (sc > max_raw) max_raw = sc;
                 const sel_sc = if (do_gumbel) (sc * inv_temp + gumbel_noise_cpu(seed, pos_u, @intCast(cid))) else sc;
+                sel_scores[k] = sel_sc;
                 if (sel_sc > best_score) {
                     best_score = sel_sc;
                     best_k = k;
                 }
             }
+            // Coupled Gumbel-Max acceptance probability:
+            //   (sel_scores[k] - best_score) * T = (scores[k] - scores[best_k]) + T*(g[k] - g[best_k])
+            // measures the exact raw-logit-unit safety margin of best_k against runner-ups under the
+            // shared Gumbel draws (and reduces continuously to exact softmax(scores)[best_k] at T=0!).
             var denom: f32 = 0.0;
-            const temp_s = if (do_gumbel) inv_temp else 1.0;
-            for (0..q4c.dflash_selector_top_k) |k| denom += @exp((scores[k] - max_raw) * temp_s);
-            out_probs[s] = @exp((scores[best_k] - max_raw) * temp_s) / @max(denom, 1.0);
+            for (0..q4c.dflash_selector_top_k) |k| {
+                denom += @exp((sel_scores[k] - best_score) * scale_p);
+            }
+            out_probs[s] = 1.0 / @max(denom, 1.0);
             pred_id = self.ctrl.cand_ids[s][best_k];
             out_drafts[s] = pred_id;
             if (self.debug_selector and s < 3) {

@@ -41,16 +41,17 @@ float dot16_mid(
     f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
     uint b, uint base
 ) {
-    f16vec2 p0 = wh0 * s_mid[b][base + 0u];
-    f16vec2 p1 = wh1 * s_mid[b][base + 1u];
+    precise f16vec2 p0 = wh0 * s_mid[b][base + 0u];
+    precise f16vec2 p1 = wh1 * s_mid[b][base + 1u];
     p0 = fma(wh2, s_mid[b][base + 2u], p0);
     p1 = fma(wh3, s_mid[b][base + 3u], p1);
     p0 = fma(wh4, s_mid[b][base + 4u], p0);
     p1 = fma(wh5, s_mid[b][base + 5u], p1);
     p0 = fma(wh6, s_mid[b][base + 6u], p0);
     p1 = fma(wh7, s_mid[b][base + 7u], p1);
-    f16vec2 s2 = p0 + p1;
-    return float(s2.x) + float(s2.y);
+    precise f16vec2 s2 = p0 + p1;
+    precise float res = float(s2.x) + float(s2.y);
+    return res;
 }
 
 float reduce16(float v) {
@@ -108,8 +109,8 @@ void main() {
     F16Buf hn = F16Buf(pc.h_norm_h_addr);
     uint xb = lane16 * 8u;
 
-    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-    float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
+    precise float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    precise float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
 
     for (uint s = 0u; s < Q4_HC; ++s) {
         uint row = s * Q4_HIDDEN + d;

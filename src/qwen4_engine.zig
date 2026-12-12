@@ -27,6 +27,8 @@ const spv_linear_wmma_fp8 align(4) = @embedFile("spv_linear_wmma_fp8");
 const spv_linear_wmma_i8 align(4) = @embedFile("spv_linear_wmma_i8");
 const spv_moe_up align(4) = @embedFile("spv_moe_up");
 const spv_moe_down align(4) = @embedFile("spv_moe_down");
+const spv_qwen4_moe_up align(4) = @embedFile("spv_qwen4_moe_up");
+const spv_qwen4_moe_down align(4) = @embedFile("spv_qwen4_moe_down");
 const spv_lm_head_argmax align(4) = @embedFile("spv_lm_head_argmax");
 
 const spv_qwen4_ops align(4) = @embedFile("spv_qwen4_ops");
@@ -108,7 +110,9 @@ const Q4RoutePC = extern struct {
     out_ids_addr: u64,
     out_w_addr: u64,
     groups_addr: u64,
+    vram_mask_addr: u64,
     B: u32,
+    pad: u32 = 0,
 };
 
 const Q4QsaPrepPC = extern struct {
@@ -217,6 +221,7 @@ const Qwen4Pipelines = struct {
     linear_wmma_i8: kernels.PipePair = .{},
     moe_up: kernels.SpecPipeSet = .{},
     moe_down: kernels.SpecPipeSet = .{},
+    moe_legacy: bool = false,
     lm_head: kernels.SpecPipeSet = .{},
 
     ops: kernels.PipePair = .{},
@@ -243,6 +248,8 @@ const Qwen4Pipelines = struct {
             q4c.hidden_dim, // SPEC_HIDDEN = 2048
             0, // SPEC_USE_SOFTCAP = 0 (no logit softcap)
         };
+        var leg_env: [8]u8 = undefined;
+        const moe_legacy = tiger.GetEnvironmentVariableA("SQUID_MOE_LEGACY", &leg_env, leg_env.len) > 0 and leg_env[0] == '1';
         return .{
             .ctx = ctx,
             .linear = kernels.SpecPipeSet.create(ctx, @sizeOf(kernels.LinearPC), spv_linear_nvfp4, 64, &bs),
@@ -252,8 +259,15 @@ const Qwen4Pipelines = struct {
             .linear_wmma = if (ctx.has_coop_matrix) kernels.PipePair.create(ctx, @sizeOf(kernels.LinearWmmaPC), spv_linear_wmma_nvfp4, 32) else .{},
             .linear_wmma_fp8 = if (ctx.has_coop_matrix) kernels.PipePair.create(ctx, @sizeOf(kernels.LinearWmmaPC), spv_linear_wmma_fp8, 32) else .{},
             .linear_wmma_i8 = if (ctx.has_coop_matrix) kernels.PipePair.create(ctx, @sizeOf(kernels.LinearWmmaPC), spv_linear_wmma_i8, 32) else .{},
-            .moe_up = kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.MoeUpPC), spv_moe_up, 64, &bs, &moe_tail),
-            .moe_down = kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.MoeDownPC), spv_moe_down, 64, &bs, &moe_tail),
+            .moe_up = if (moe_legacy)
+                kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.MoeUpPC), spv_moe_up, 64, &bs, &moe_tail)
+            else
+                kernels.SpecPipeSet.create(ctx, @sizeOf(kernels.MoeUpPC), spv_qwen4_moe_up, 64, &bs),
+            .moe_down = if (moe_legacy)
+                kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.MoeDownPC), spv_moe_down, 64, &bs, &moe_tail)
+            else
+                kernels.SpecPipeSet.create(ctx, @sizeOf(kernels.MoeDownPC), spv_qwen4_moe_down, 64, &bs),
+            .moe_legacy = moe_legacy,
             .lm_head = kernels.SpecPipeSet.create_multi(ctx, @sizeOf(kernels.LmHeadPC), spv_lm_head_argmax, 64, &bs, &lm_tail),
             .ops = kernels.PipePair.create(ctx, @sizeOf(Q4OpsPC), spv_qwen4_ops, 64),
             .hc_up_mix = kernels.SpecPipeSet.create(ctx, @sizeOf(Q4HcUpMixPC), spv_qwen4_hc_up_mix, 64, &bs),
@@ -509,7 +523,166 @@ pub const Qwen4Engine = struct {
     score_logits64: vk.GpuBuffer = .{},
     cmd_score_head: [sc_sub_chunks]vk.VkCommandBuffer = @splat(null),
     score_hook: ?ScoreHook = null,
-    spec_threshold: f32 = 0.35,
+    // < 0.0 => calibrated expected-tokens-per-ms cost-model selector across B in {1, 2, 4, 8};
+    // >= 0.0 => legacy fixed-threshold heuristic (0.0 => always B=8, 0.35 => old default).
+    spec_threshold: f32 = -1.0,
+    cost_model: VerifyCostModel = .{},
+    spec_stats: SpecStats = .{},
+
+    /// Online-calibrated Renewal-Reward (Dinkelbach) verify width selector across B in {1, 2, 4, 8}.
+    /// Maximizes steady-state throughput E[T]/E[C] pointwise via argmax_B (E[T(B)] - R* * C_var(B)),
+    /// adapting automatically to warm vs cold LRU hit rates, context-length attention growth,
+    /// and model/temperature draft calibration (Swift vs Base, T=0 vs T>0).
+    pub const VerifyCostModel = struct {
+        verify_ms: [4]f64 = .{ 12.8, 14.0, 17.2, 24.8 }, // B = {1, 2, 4, 8}
+        commit_ms: f64 = 0.83,
+        // Realized end-to-end step throughput R* = ema_tok / ema_step_ms (covers draft + verify + commit + promos)
+        ema_tok: f64 = 3.0,
+        ema_step_ms: f64 = 25.0,
+        // Online Bayesian calibration for DFlash2 selector probs: q(p) = cal_ratio * p^1.15
+        cal_acc: f64 = 9.5,
+        cal_p: f64 = 10.0,
+
+        pub inline fn update(cur: *f64, sample_ms: f64, lo: f64, hi: f64) void {
+            const clamped = std.math.clamp(sample_ms, lo, hi);
+            cur.* = cur.* * 0.875 + clamped * 0.125;
+        }
+
+        pub fn observe_verify(self: *VerifyCostModel, bi: usize, sample_ms: f64) void {
+            const clamped = std.math.clamp(sample_ms, 5.0, 120.0);
+            const prev = @max(self.verify_ms[bi], 1.0);
+            const ratio = clamped / prev;
+            self.verify_ms[bi] = prev * 0.85 + clamped * 0.15;
+            // Gently propagate shared GPU latency drift (LRU warm-up, context growth) to unvisited widths.
+            const drift = std.math.clamp(1.0 + 0.04 * (ratio - 1.0), 0.92, 1.08);
+            for (0..4) |j| {
+                if (j != bi) self.verify_ms[j] = std.math.clamp(self.verify_ms[j] * drift, 5.0, 120.0);
+            }
+            for (1..4) |j| {
+                if (self.verify_ms[j] < self.verify_ms[j - 1] + 0.3) {
+                    self.verify_ms[j] = self.verify_ms[j - 1] + 0.3;
+                }
+            }
+        }
+
+        pub fn observe_draft(self: *VerifyCostModel, p_raw: f32, accepted: bool) void {
+            const p: f64 = @floatCast(std.math.clamp(p_raw, 0.0, 1.0));
+            const pb = std.math.pow(f64, p, 1.15);
+            const ok: f64 = if (accepted) 1.0 else 0.0;
+            self.cal_acc = self.cal_acc * 0.99 + ok;
+            self.cal_p = self.cal_p * 0.99 + pb;
+        }
+
+        pub fn observe_step(self: *VerifyCostModel, n_acc: u32, step_ms: f64) void {
+            const clamped = std.math.clamp(step_ms, 5.0, 150.0);
+            self.ema_tok = self.ema_tok * 0.92 + @as(f64, @floatFromInt(n_acc)) * 0.08;
+            self.ema_step_ms = self.ema_step_ms * 0.92 + clamped * 0.08;
+        }
+
+        pub fn select_b(self: *const VerifyCostModel, probs: *const [7]f32, mtp_k: u32, rem: u32, used_lookup: bool) u32 {
+            if (rem <= 1) return 1;
+            const cal_ratio = std.math.clamp((self.cal_acc + 1.9) / (self.cal_p + 2.0), 0.70, 1.05);
+            var surv: [8]f64 = undefined;
+            surv[0] = 1.0;
+            for (0..7) |s| {
+                const p: f64 = @floatCast(std.math.clamp(probs[s], 0.0, 1.0));
+                const q: f64 = if (used_lookup) p else std.math.clamp(cal_ratio * std.math.pow(f64, p, 1.15), 0.01, 0.98);
+                surv[s + 1] = surv[s] * q;
+            }
+
+            // Dinkelbach fractional programming: draft_block is already sunk (included in R*),
+            // so maximize E[T(B)] - R* * C_var(B) where C_var(B) = verify_ms[B] + (B > 1 ? commit_ms : 0).
+            const r_star = std.math.clamp(self.ema_tok / @max(self.ema_step_ms, 1.0), 0.04, 0.35);
+            const cands = [_]u32{ 1, 2, 4, 8 };
+            var best_b: u32 = 2;
+            var best_val: f64 = -1.0e9;
+            var cum_tok: f64 = 0.0;
+            var k: u32 = 0;
+
+            for (cands, 0..) |b, bi| {
+                if (b - 1 > mtp_k) break;
+                const cap = @min(b, rem);
+                while (k < cap) : (k += 1) cum_tok += surv[k];
+                const var_ms = self.verify_ms[bi] + (if (b == 1) 0.0 else self.commit_ms);
+                const val = cum_tok - r_star * var_ms;
+                if (val > best_val) {
+                    best_val = val;
+                    best_b = b;
+                }
+                if (b >= rem) break;
+            }
+            return best_b;
+        }
+    };
+
+    /// Optional speculative-decode telemetry (SQUID_SPEC_STATS=1): per-B verify wall time, committed tokens,
+    /// unique/cold experts touched, and DFlash2 selector calibration (predicted p[s] vs empirical acceptance).
+    pub const SpecStats = struct {
+        enabled: bool = false,
+        n_b: [4]u64 = @splat(0),
+        verify_ms: [4]f64 = @splat(0.0),
+        commit_tok: [4]u64 = @splat(0),
+        uniq: [4]u64 = @splat(0),
+        cold: [4]u64 = @splat(0),
+        draft_ms: f64 = 0.0,
+        commit_ms: f64 = 0.0,
+        n_draft: u64 = 0,
+        reach: [7]u64 = @splat(0),
+        acc: [7]u64 = @splat(0),
+        psum: [7]f64 = @splat(0.0),
+        bin_n: [10]u64 = @splat(0),
+        bin_acc: [10]u64 = @splat(0),
+        bin_p: [10]f64 = @splat(0.0),
+
+        pub fn reset(self: *SpecStats) void {
+            const en = self.enabled;
+            self.* = .{};
+            self.enabled = en;
+        }
+
+        pub inline fn b_idx(B: u32) usize {
+            return switch (B) {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                else => 3,
+            };
+        }
+
+        pub fn print(self: *const SpecStats) void {
+            if (!self.enabled) return;
+            const bs = [_]u32{ 1, 2, 4, 8 };
+            var steps: u64 = 0;
+            for (self.n_b) |n| steps += n;
+            tiger.print_stdout("  [spec_stats] steps={d} draft={d:.2} ms/step commit={d:.2} ms/step\n", .{
+                steps,
+                self.draft_ms / @as(f64, @floatFromInt(@max(self.n_draft, 1))),
+                self.commit_ms / @as(f64, @floatFromInt(@max(steps, 1))),
+            });
+            for (0..4) |i| {
+                if (self.n_b[i] == 0) continue;
+                const n: f64 = @floatFromInt(self.n_b[i]);
+                tiger.print_stdout("    B={d}: n={d} ({d:.1}%) verify={d:.2} ms commit_tok={d:.2} uniq/layer={d:.1} cold/layer={d:.2}\n", .{
+                    bs[i], self.n_b[i], 100.0 * n / @as(f64, @floatFromInt(@max(steps, 1))), self.verify_ms[i] / n,
+                    @as(f64, @floatFromInt(self.commit_tok[i])) / n,
+                    @as(f64, @floatFromInt(self.uniq[i])) / (n * 40.0), @as(f64, @floatFromInt(self.cold[i])) / (n * 40.0),
+                });
+            }
+            tiger.print_stdout("    pos-calib (s: reached, mean p, empirical acc):", .{});
+            for (0..7) |s| {
+                if (self.reach[s] == 0) continue;
+                const r: f64 = @floatFromInt(self.reach[s]);
+                tiger.print_stdout(" [{d}: {d} {d:.2} {d:.2}]", .{ s, self.reach[s], self.psum[s] / r, @as(f64, @floatFromInt(self.acc[s])) / r });
+            }
+            tiger.print_stdout("\n    p-bin calib (mean p -> acc, n):", .{});
+            for (0..10) |k| {
+                if (self.bin_n[k] == 0) continue;
+                const n: f64 = @floatFromInt(self.bin_n[k]);
+                tiger.print_stdout(" [{d:.2}->{d:.2} {d}]", .{ self.bin_p[k] / n, @as(f64, @floatFromInt(self.bin_acc[k])) / n, self.bin_n[k] });
+            }
+            tiger.print_stdout("\n", .{});
+        }
+    };
 
     pub const sc_sub_chunks: u32 = 16; // 16 x 64 = 1024-token super-chunks
     pub const sc_small_S: u32 = 4; // 256-token super-chunks for the remainder
@@ -647,8 +820,9 @@ pub const Qwen4Engine = struct {
         self.qsa_q = self.rt_arena.alloc_addr(B * q4c.q_dim * 4);
         self.qsa_gate = self.rt_arena.alloc_addr(B * q4c.q_dim * 4);
         self.qsa_attn_h = self.rt_arena.alloc_addr(B * q4c.q_dim * 2);
-        // Split-K partials for QSA mode 2/3: max(B * n_splits) = 32 (B=1*16, B=4*8, B=8*4; B=64 uses n_splits=1!)
-        self.qsa_split_buf = self.rt_arena.alloc_addr(32 * q4c.head_count * 260 * 4);
+        // Split-K partials for QSA mode 2/3: uniform n_splits=8 across B=1..8 (64 slots = 1.04 MiB)
+        // guarantees bit-identical FlashAttention reduction order between B=1 decode and B=2/4/8 verify!
+        self.qsa_split_buf = self.rt_arena.alloc_addr(64 * q4c.head_count * 260 * 4);
 
         self.idx_q = self.rt_arena.alloc_addr(B * q4c.idx_heads * q4c.idx_head_dim * 4);
         self.idx_scores = self.rt_arena.alloc_addr(B * (self.ctx_cap / 4) * 4);
@@ -725,6 +899,10 @@ pub const Qwen4Engine = struct {
         // Pre-allocate 3-slot Host-RAM Prefix State Cache (Slot 0: system/tools, Slot 1: 2K boundary, Slot 2: prefill end)
         self.prefix_cache.session_tokens = tiger.alloc_host_zeroed(i32, self.ctx_cap);
         self.prefix_cache.stage_buf = ctx.create_host_buffer(16 * 1024 * 1024, true, true);
+        {
+            var ss_env: [8]u8 = undefined;
+            self.spec_stats.enabled = tiger.GetEnvironmentVariableA("SQUID_SPEC_STATS", &ss_env, ss_env.len) > 0 and ss_env[0] == '1';
+        }
         const df_kv_bytes: usize = if (self.dflash) |df| @intCast(df.kv_buf.size) else 0;
         for (&self.prefix_cache.checkpoints) |*cp| {
             cp.state_ram = tiger.alloc_host_zeroed(u8, @intCast(self.state_buf.size));
@@ -1411,7 +1589,8 @@ pub const Qwen4Engine = struct {
             prof_mark(prof, cmd, .qsa_idx_top512);
 
             // GQA-8 Shared Split-K Sparse FlashAttention + sigmoid output gate -> qsa_attn_h
-            const n_splits: u32 = if (B == 1) 16 else if (B <= 4) 8 else if (B <= 8) 4 else 1;
+            // Uniform n_splits=8 for B<=8 keeps FlashAttention split-K reduction bit-identical across B=1/2/4/8!
+            const n_splits: u32 = if (B <= 8) 8 else 1;
             self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
                 .a0 = self.qsa_q,
                 .a1 = self.qsa_gate,
@@ -1520,6 +1699,7 @@ pub const Qwen4Engine = struct {
                 .out_ids_addr = log_addr,
                 .out_w_addr = self.router_w,
                 .groups_addr = self.expert_groups,
+                .vram_mask_addr = self.weights.experts.layer_vram_mask(l),
                 .B = B,
             }, 1, 1, 1);
             self.pipes.dispatch(cmd, self.pipes.ops, Q4OpsPC{
@@ -1638,6 +1818,7 @@ pub const Qwen4Engine = struct {
         if (B == 64) {
             self.rec_routed_down(cmd, l, 64, self.expert_groups);
         } else {
+            const down_gx: u32 = if (self.pipes.moe_legacy) q4c.hidden_dim / 16 else q4c.hidden_dim / 4;
             self.pipes.dispatch(cmd, self.pipes.moe_down.pair(B), kernels.MoeDownPC{
                 .w_addr = 0,
                 .s_addr = 0,
@@ -1649,7 +1830,7 @@ pub const Qwen4Engine = struct {
                 .n_lo = 0,
                 .w_hi_addr = self.weights.experts.layer_w2_w_table(l),
                 .s_hi_addr = self.weights.experts.layer_w2_s_table(l),
-            }, q4c.hidden_dim / 16, 1, 1);
+            }, down_gx, 1, 1);
             self.ctx.cmd_compute_barrier(cmd);
         }
         prof_mark(prof, cmd, .moe_down);
@@ -2199,29 +2380,39 @@ pub const Qwen4Engine = struct {
                 if (gen >= max_new_tokens) break;
 
                 // 2. Draft 7 tokens: try zero-cost O(1) PromptLookupIndex (greedy only), else DFlash2 parallel block!
+                const t_step0 = tiger.clock_monotonic_ns();
                 var used_lookup = false;
                 if (self.ctrl.sample_inv_temp <= 0.0 and self.lookup_idx.match(&drafts)) {
                     used_lookup = true;
                     probs = @splat(0.95);
                     stats.lookup_steps += 1;
                 } else {
+                    const td0 = tiger.clock_monotonic_ns();
                     df.debug_selector = self.debug_mtp and stats.spec_steps < 4;
                     df.draft_block(pos, next_tok, self.ctrl.sample_inv_temp, self.ctrl.sample_seed, &drafts, &probs);
+                    const d_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - td0)) / 1_000_000.0;
+                    if (self.spec_stats.enabled) {
+                        self.spec_stats.draft_ms += d_ms;
+                        self.spec_stats.n_draft += 1;
+                    }
                 }
 
-                // 3. Adaptive {2, 4, 8} verify width based on selector prefix survival probability!
-                //    On RX 7800 XT (16 GB VRAM), B=4 reads ~2x fewer cold DDR5 experts than B=8;
-                //    only pay for B=8 when the draft prefix is confident enough to survive past token 3!
+                // 3. Adaptive verify width: calibrated expected-tokens/ms cost model across B in {1, 2, 4, 8}
+                //    (or legacy fixed spec_threshold heuristic when --spec-threshold >= 0 is explicitly set).
                 const rem = max_new_tokens - gen;
                 const p_surv_1 = probs[0];
                 const p_surv_3 = probs[0] * probs[1] * probs[2];
                 var v_b: u32 = 8;
-                if (mtp_k <= 1 or rem <= 2 or (self.spec_threshold > 0.0 and p_surv_1 < self.spec_threshold * 0.5)) {
-                    v_b = 2;
-                } else if (mtp_k <= 3 or rem <= 4 or (self.spec_threshold > 0.0 and p_surv_3 < self.spec_threshold)) {
-                    v_b = 4;
+                if (self.spec_threshold < 0.0) {
+                    v_b = self.cost_model.select_b(&probs, mtp_k, rem, used_lookup);
+                } else {
+                    if (mtp_k <= 1 or rem <= 2 or (self.spec_threshold > 0.0 and p_surv_1 < self.spec_threshold * 0.5)) {
+                        v_b = 2;
+                    } else if (mtp_k <= 3 or rem <= 4 or (self.spec_threshold > 0.0 and p_surv_3 < self.spec_threshold)) {
+                        v_b = 4;
+                    }
                 }
-                const n_draft_v: u32 = v_b - 1; // 1, 3, or 7 drafts
+                const n_draft_v: u32 = v_b - 1; // 0, 1, 3, or 7 drafts
 
                 self.ctrl.pos = pos;
                 self.ctrl.tokens[0] = next_tok;
@@ -2242,13 +2433,18 @@ pub const Qwen4Engine = struct {
                 }
 
                 const v_cmd = switch (v_b) {
+                    1 => self.cmd_b1,
                     2 => self.cmd_b2_verify,
                     4 => self.cmd_b4_verify,
                     else => self.cmd_b8_verify,
                 };
+                const tv0 = tiger.clock_monotonic_ns();
                 self.ctx.submit_and_wait(v_cmd);
+                const verify_step_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - tv0)) / 1_000_000.0;
+                const v_bi = SpecStats.b_idx(v_b);
+                self.cost_model.observe_verify(v_bi, verify_step_ms);
 
-                // 4. Exact greedy prefix match
+                // 4. Exact greedy / Coupled Gumbel-Max prefix match
                 var k_match: u32 = 0;
                 while (k_match < n_draft_v) : (k_match += 1) {
                     if (self.ctrl.out_tokens[k_match] != drafts[k_match]) break;
@@ -2256,9 +2452,52 @@ pub const Qwen4Engine = struct {
                 const n_acc: u32 = k_match + 1; // 1..v_b committed tokens
                 const bonus_tok: i32 = self.ctrl.out_tokens[k_match];
 
+                if (!used_lookup) {
+                    var s: u32 = 0;
+                    while (s < n_draft_v) : (s += 1) {
+                        const ok = (s < k_match);
+                        self.cost_model.observe_draft(probs[s], ok);
+                        if (!ok) break;
+                    }
+                }
+
                 stats.spec_steps += 1;
                 stats.total_drafts += n_draft_v;
                 stats.total_accepted += k_match;
+
+                if (self.spec_stats.enabled) {
+                    self.spec_stats.n_b[v_bi] += 1;
+                    self.spec_stats.verify_ms[v_bi] += verify_step_ms;
+                    self.spec_stats.commit_tok[v_bi] += n_acc;
+                    var sl: u32 = 0;
+                    while (sl < q4c.layer_count) : (sl += 1) {
+                        var seen: [q4c.expert_count]bool = @splat(false);
+                        const rbase = @as(usize, sl) * v_b * q4c.top_k_experts;
+                        for (self.routed_log[rbase .. rbase + v_b * q4c.top_k_experts]) |eid| {
+                            if (eid < 0 or eid >= q4c.expert_count) continue;
+                            const ue: usize = @intCast(eid);
+                            if (seen[ue]) continue;
+                            seen[ue] = true;
+                            self.spec_stats.uniq[v_bi] += 1;
+                            if (!self.weights.experts.is_in_vram[sl][ue]) self.spec_stats.cold[v_bi] += 1;
+                        }
+                    }
+                    if (!used_lookup) {
+                        var s: u32 = 0;
+                        while (s < n_draft_v) : (s += 1) {
+                            const p: f64 = @floatCast(std.math.clamp(probs[s], 0.0, 1.0));
+                            const ok: u64 = if (s < k_match) 1 else 0;
+                            self.spec_stats.reach[s] += 1;
+                            self.spec_stats.acc[s] += ok;
+                            self.spec_stats.psum[s] += p;
+                            const bk: usize = @min(@as(usize, @intFromFloat(p * 10.0)), 9);
+                            self.spec_stats.bin_n[bk] += 1;
+                            self.spec_stats.bin_acc[bk] += ok;
+                            self.spec_stats.bin_p[bk] += p;
+                            if (ok == 0) break;
+                        }
+                    }
+                }
 
                 if (self.debug_mtp and stats.spec_steps <= 12) {
                     tiger.print_stdout("\n[dflash2 step {d}] pos={d} B={d} lookup={} p1={d:.2} p3={d:.2} acc={d}/{d}\n", .{
@@ -2267,8 +2506,17 @@ pub const Qwen4Engine = struct {
                 }
 
                 // 5. Commit exact n_acc tokens into target recurrent/conv/QSA states AND DFlash2 draft KV!
-                self.ctrl.n_accepted = @intCast(n_acc);
-                self.ctx.submit_and_wait(self.cmd_spec_commit);
+                //    (When v_b == 1, cmd_b1 already updated target state & appended 1 token to DFlash2 KV!)
+                if (v_b > 1) {
+                    self.ctrl.n_accepted = @intCast(n_acc);
+                    const tc0 = tiger.clock_monotonic_ns();
+                    self.ctx.submit_and_wait(self.cmd_spec_commit);
+                    const c_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - tc0)) / 1_000_000.0;
+                    VerifyCostModel.update(&self.cost_model.commit_ms, c_ms, 0.2, 10.0);
+                    if (self.spec_stats.enabled) {
+                        self.spec_stats.commit_ms += c_ms;
+                    }
+                }
 
                 // Advance (prev2, prev1) and record committed tokens in prefix_cache.session_tokens!
                 for (0..n_acc) |b| {
@@ -2302,6 +2550,8 @@ pub const Qwen4Engine = struct {
                 if ((dec_steps & 31) == 0) {
                     self.weights.experts.decay_cold_hits();
                 }
+                const total_step_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t_step0)) / 1_000_000.0;
+                self.cost_model.observe_step(n_acc, total_step_ms);
 
                 // 6. Emit the k_match accepted draft tokens
                 var stop = false;
@@ -2352,6 +2602,7 @@ pub const Qwen4Engine = struct {
 
         // Warmup LRU once before measuring!
         _ = self.generate(prompt_ids, 64, 0, &ref_ids, null, null);
+        self.invalidate_prefix_cache();
         const ref_st = self.generate(prompt_ids, N, 0, &ref_ids, null, null);
         tiger.print_stdout("[dflashcheck] B=1 reference: gen={d} decode={d:.1}ms ({d:.1} tok/s)\n", .{
             ref_st.generated_tokens,
@@ -2705,7 +2956,7 @@ pub const Qwen4Engine = struct {
                     .kv_fmt = kv_fmt_u32,
                 }, B, 1, 1);
                 self.ctx.cmd_compute_barrier(cmd);
-                const n_splits: u32 = if (B == 1) 16 else if (B <= 4) 8 else if (B <= 8) 4 else 1;
+                const n_splits: u32 = if (B <= 8) 8 else 1;
                 self.pipes.dispatch(cmd, self.pipes.qsa_attn, Q4QsaAttnPC{
                     .a0 = self.qsa_q,
                     .a1 = self.qsa_gate,
@@ -2752,6 +3003,7 @@ pub const Qwen4Engine = struct {
                 .out_ids_addr = log_addr,
                 .out_w_addr = self.router_w,
                 .groups_addr = self.expert_groups,
+                .vram_mask_addr = self.weights.experts.layer_vram_mask(l),
                 .B = B,
             }, 1, 1, 1);
             self.pipes.dispatch(cmd, self.pipes.ops, Q4OpsPC{
@@ -2778,6 +3030,7 @@ pub const Qwen4Engine = struct {
             }, 240, 1, 1);
             self.pipes.cmd_linear(cmd, &lw.shared_down, self.shared_act_h, self.shared_down, B, false);
             self.ctx.cmd_compute_barrier(cmd);
+            const down_gx: u32 = if (self.pipes.moe_legacy) q4c.hidden_dim / 16 else q4c.hidden_dim / 4;
             self.pipes.dispatch(cmd, self.pipes.moe_down.pair(B), kernels.MoeDownPC{
                 .w_addr = 0,
                 .s_addr = 0,
@@ -2789,7 +3042,7 @@ pub const Qwen4Engine = struct {
                 .n_lo = 0,
                 .w_hi_addr = self.weights.experts.layer_w2_w_table(l),
                 .s_hi_addr = self.weights.experts.layer_w2_s_table(l),
-            }, q4c.hidden_dim / 16, 1, 1);
+            }, down_gx, 1, 1);
             self.ctx.cmd_compute_barrier(cmd);
             self.record_hc_inject(cmd, B, true);
         }
@@ -3006,6 +3259,139 @@ pub const Qwen4Engine = struct {
         self.invalidate_prefix_cache();
     }
 
+    /// Accurate isolated routed-MoE micro-benchmark: runs `verify_cmd` once to capture all 40 layers'
+    /// real `routed_log`, builds exact per-layer `ExpertGroups` (40 x 8 KiB) on CPU, then times
+    /// 40x `moe_up`, 40x `moe_down`, and 40x `moe_up+moe_down` separately with wall-clock precision!
+    fn profile_moe_micro(self: *Qwen4Engine, verify_cmd: vk.VkCommandBuffer, B: u32) void {
+        self.ctx.submit_and_wait(verify_cmd);
+        const grp_stride: u64 = 8192; // > 1153 u32s = 4612 B
+        var gbuf = self.ctx.try_create_buffer(@as(u64, q4c.layer_count) * grp_stride, self.ctx.mem_type_vram_rebar, true) orelse
+            self.ctx.create_host_buffer(@as(u64, q4c.layer_count) * grp_stride, false, true);
+        defer self.ctx.destroy_buffer(&gbuf);
+        const gptr: [*]u32 = @ptrCast(@alignCast(gbuf.mapped.?));
+        @memset(gptr[0 .. q4c.layer_count * (grp_stride / 4)], 0);
+
+        var uniq_sum: u32 = 0;
+        var cold_sum: u32 = 0;
+        var active_tok_sum: u32 = 0;
+        var l: u32 = 0;
+        while (l < q4c.layer_count) : (l += 1) {
+            var tmask: [q4c.expert_count]u32 = @splat(0);
+            var kslots: [q4c.expert_count][8]u32 = @splat(@splat(0));
+            const base = @as(usize, l) * B * q4c.top_k_experts;
+            for (0..B) |b| {
+                for (0..q4c.top_k_experts) |k| {
+                    const eid = self.routed_log[base + b * q4c.top_k_experts + k];
+                    if (eid < 0 or eid >= q4c.expert_count) continue;
+                    const e: usize = @intCast(eid);
+                    tmask[e] |= (@as(u32, 1) << @intCast(b));
+                    kslots[e][b] = @intCast(k);
+                }
+            }
+            const g = gptr + @as(usize, l) * (grp_stride / 4);
+            const gf: [*]f32 = @ptrCast(g);
+            var u: u32 = 0;
+            var nc: u32 = 0;
+            var nh: u32 = 0;
+            for (0..q4c.expert_count) |e| {
+                if (tmask[e] == 0) continue;
+                g[1 + u] = @intCast(e);
+                g[65 + u] = tmask[e];
+                for (0..B) |b| {
+                    if ((tmask[e] & (@as(u32, 1) << @intCast(b))) != 0) {
+                        g[129 + u * 8 + b] = kslots[e][b];
+                        gf[641 + u * 8 + b] = 0.125;
+                        active_tok_sum += 1;
+                    }
+                }
+                if (!self.weights.experts.is_in_vram[l][e]) {
+                    g[1216 + nc] = u;
+                    nc += 1;
+                    cold_sum += 1;
+                } else {
+                    g[1280 + nh] = u;
+                    nh += 1;
+                }
+                u += 1;
+            }
+            g[0] = u;
+            g[1168] = nc;
+            g[1169] = nh;
+            g[1184] = 0;
+            g[1200] = 0;
+            uniq_sum += u;
+        }
+
+        const cmd = self.ctx.alloc_command_buffer();
+        defer self.ctx.vkFreeCommandBuffers(self.ctx.device, self.ctx.cmd_pool, 1, &.{cmd});
+        var res: [3]f64 = .{ 0.0, 0.0, 0.0 }; // 0=up, 1=down, 2=up+down
+        for (0..3) |variant| {
+            const bi: vk.VkCommandBufferBeginInfo = .{};
+            tiger.assert_vk(self.ctx.vkResetCommandBuffer(cmd, 0));
+            tiger.assert_vk(self.ctx.vkBeginCommandBuffer(cmd, &bi));
+            l = 0;
+            while (l < q4c.layer_count) : (l += 1) {
+                const lw = &self.weights.layers[l];
+                const gaddr = gbuf.address + @as(u64, l) * grp_stride;
+                if (variant == 0 or variant == 2) {
+                    self.pipes.dispatch(cmd, self.pipes.moe_up.pair(B), kernels.MoeUpPC{
+                        .w_addr = 0,
+                        .s_addr = 0,
+                        .exp_sc_addr = lw.w13_exp_scales,
+                        .x_h_addr = self.sub_in_h,
+                        .groups_addr = gaddr,
+                        .out_act_h_addr = self.moe_act_h,
+                        .B = B,
+                        .n_lo = 0,
+                        .w_hi_addr = self.weights.experts.layer_w13_w_table(l),
+                        .s_hi_addr = self.weights.experts.layer_w13_s_table(l),
+                    }, 240, 1, 1);
+                    self.ctx.cmd_compute_barrier(cmd);
+                }
+                if (variant == 1 or variant == 2) {
+                    const down_gx: u32 = if (self.pipes.moe_legacy) q4c.hidden_dim / 16 else q4c.hidden_dim / 4;
+                    self.pipes.dispatch(cmd, self.pipes.moe_down.pair(B), kernels.MoeDownPC{
+                        .w_addr = 0,
+                        .s_addr = 0,
+                        .exp_sc_addr = lw.w2_exp_scales,
+                        .act_h_addr = self.moe_act_h,
+                        .groups_addr = gaddr,
+                        .out_down_addr = self.sub_out,
+                        .B = B,
+                        .n_lo = 0,
+                        .w_hi_addr = self.weights.experts.layer_w2_w_table(l),
+                        .s_hi_addr = self.weights.experts.layer_w2_s_table(l),
+                    }, down_gx, 1, 1);
+                    self.ctx.cmd_compute_barrier(cmd);
+                }
+            }
+            tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
+            for (0..q4c.layer_count) |li| {
+                const gl = gptr + li * (grp_stride / 4);
+                gl[1184] = 0;
+                gl[1200] = 0;
+            }
+            self.ctx.submit_and_wait(cmd);
+            const n_it: u32 = 20;
+            const t0 = tiger.clock_monotonic_ns();
+            for (0..n_it) |_| {
+                for (0..q4c.layer_count) |li| {
+                    const gl = gptr + li * (grp_stride / 4);
+                    gl[1184] = 0;
+                    gl[1200] = 0;
+                }
+                self.ctx.submit_and_wait(cmd);
+            }
+            res[variant] = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1_000_000.0 / @as(f64, @floatFromInt(n_it));
+        }
+        tiger.print_stdout("  moe_micro B={d}: 40x up={d:.2} ms | down={d:.2} ms | up+down={d:.2} ms | uniq/L={d:.1} cold/L={d:.2} tok/exp={d:.2}\n", .{
+            B, res[0], res[1], res[2],
+            @as(f64, @floatFromInt(uniq_sum)) / 40.0,
+            @as(f64, @floatFromInt(cold_sum)) / 40.0,
+            @as(f64, @floatFromInt(active_tok_sum)) / @as(f64, @floatFromInt(@max(uniq_sum, 1))),
+        });
+    }
+
     pub fn profile_stages(self: *Qwen4Engine, prompt_ids: []const i32) void {
         var out_buf: [128]i32 = @splat(0);
         // Warm up LRU cache first
@@ -3069,6 +3455,10 @@ pub const Qwen4Engine = struct {
             const cmt_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - tc0)) / 1_000_000.0 / @as(f64, @floatFromInt(iters));
 
             const cycle_ms = drf_ms + ver_ms + cmt_ms;
+            self.profile_moe_micro(self.cmd_b1, 1);
+            self.profile_moe_micro(self.cmd_b2_verify, 2);
+            self.profile_moe_micro(self.cmd_b4_verify, 4);
+            self.profile_moe_micro(self.cmd_b8_verify, 8);
             tiger.print_stdout("  dflash2 draft_block (@128):   {d:.2} ms | (@4096 full 2K win): {d:.2} ms\n", .{ drf_ms, drf2k_ms });
             tiger.print_stdout("  cmd_b2_verify (target B=2):   {d:.2} ms\n", .{ver2_ms});
             tiger.print_stdout("  cmd_b4_verify (target B=4):   {d:.2} ms\n", .{ver4_ms});

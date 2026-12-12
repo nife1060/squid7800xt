@@ -43,6 +43,8 @@ const shaders = [_]ShaderSpec{
     .{ .name = "spv_qwen4_ple", .src = "shaders/qwen4_ple.comp", .out = "qwen4_ple.spv" },
     .{ .name = "spv_qwen4_gdn", .src = "shaders/qwen4_gdn.comp", .out = "qwen4_gdn.spv" },
     .{ .name = "spv_qwen4_route_topk", .src = "shaders/qwen4_route_topk.comp", .out = "qwen4_route_topk.spv" },
+    .{ .name = "spv_qwen4_moe_up", .src = "shaders/qwen4_moe_up.comp", .out = "qwen4_moe_up.spv" },
+    .{ .name = "spv_qwen4_moe_down", .src = "shaders/qwen4_moe_down.comp", .out = "qwen4_moe_down.spv" },
     .{ .name = "spv_qwen4_qsa_prep", .src = "shaders/qwen4_qsa_prep.comp", .out = "qwen4_qsa_prep.spv" },
     .{ .name = "spv_qwen4_qsa_attn", .src = "shaders/qwen4_qsa_attn.comp", .out = "qwen4_qsa_attn.spv" },
     .{ .name = "spv_qwen4_moe_prefill_b64", .src = "shaders/qwen4_moe_prefill_b64.comp", .out = "qwen4_moe_prefill_b64.spv" },

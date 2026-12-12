@@ -30,29 +30,31 @@ layout(push_constant) uniform PC {
 shared f16vec2 s_x[SPEC_B][16][9]; // [b][lane16][0..7] (+1 pad -> zero LDS bank conflicts!)
 
 f16vec2 unpack_i8_lo(uint u) {
-    return f16vec2(float16_t(bitfieldExtract(int(u), 0, 8)), float16_t(bitfieldExtract(int(u), 8, 8)));
+    const float16_t INV16 = float16_t(0.0625);
+    return f16vec2(float16_t(bitfieldExtract(int(u), 0, 8)), float16_t(bitfieldExtract(int(u), 8, 8))) * INV16;
 }
 
 f16vec2 unpack_i8_hi(uint u) {
-    return f16vec2(float16_t(bitfieldExtract(int(u), 16, 8)), float16_t(bitfieldExtract(int(u), 24, 8)));
+    const float16_t INV16 = float16_t(0.0625);
+    return f16vec2(float16_t(bitfieldExtract(int(u), 16, 8)), float16_t(bitfieldExtract(int(u), 24, 8))) * INV16;
 }
 
-float dot16_h2_scaled(
+float dot16_h2(
     f16vec2 wh0, f16vec2 wh1, f16vec2 wh2, f16vec2 wh3,
     f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
     F16Vec2Buf x_buf, uint xo
 ) {
-    const float16_t INV16 = float16_t(0.0625);
-    f16vec2 p0 = wh0 * (x_buf.data[xo + 0u] * INV16);
-    f16vec2 p1 = wh1 * (x_buf.data[xo + 1u] * INV16);
-    p0 = fma(wh2, x_buf.data[xo + 2u] * INV16, p0);
-    p1 = fma(wh3, x_buf.data[xo + 3u] * INV16, p1);
-    p0 = fma(wh4, x_buf.data[xo + 4u] * INV16, p0);
-    p1 = fma(wh5, x_buf.data[xo + 5u] * INV16, p1);
-    p0 = fma(wh6, x_buf.data[xo + 6u] * INV16, p0);
-    p1 = fma(wh7, x_buf.data[xo + 7u] * INV16, p1);
-    f16vec2 s2 = p0 + p1;
-    return float(s2.x) + float(s2.y);
+    precise f16vec2 p0 = wh0 * x_buf.data[xo + 0u];
+    precise f16vec2 p1 = wh1 * x_buf.data[xo + 1u];
+    p0 = fma(wh2, x_buf.data[xo + 2u], p0);
+    p1 = fma(wh3, x_buf.data[xo + 3u], p1);
+    p0 = fma(wh4, x_buf.data[xo + 4u], p0);
+    p1 = fma(wh5, x_buf.data[xo + 5u], p1);
+    p0 = fma(wh6, x_buf.data[xo + 6u], p0);
+    p1 = fma(wh7, x_buf.data[xo + 7u], p1);
+    precise f16vec2 s2 = p0 + p1;
+    precise float res = float(s2.x) + float(s2.y);
+    return res;
 }
 
 float dot16_lds(
@@ -60,16 +62,17 @@ float dot16_lds(
     f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
     uint b, uint lane16
 ) {
-    f16vec2 p0 = wh0 * s_x[b][lane16][0u];
-    f16vec2 p1 = wh1 * s_x[b][lane16][1u];
+    precise f16vec2 p0 = wh0 * s_x[b][lane16][0u];
+    precise f16vec2 p1 = wh1 * s_x[b][lane16][1u];
     p0 = fma(wh2, s_x[b][lane16][2u], p0);
     p1 = fma(wh3, s_x[b][lane16][3u], p1);
     p0 = fma(wh4, s_x[b][lane16][4u], p0);
     p1 = fma(wh5, s_x[b][lane16][5u], p1);
     p0 = fma(wh6, s_x[b][lane16][6u], p0);
     p1 = fma(wh7, s_x[b][lane16][7u], p1);
-    f16vec2 s2 = p0 + p1;
-    return float(s2.x) + float(s2.y);
+    precise f16vec2 s2 = p0 + p1;
+    precise float res = float(s2.x) + float(s2.y);
+    return res;
 }
 
 void store_out(F32Buf y_buf, uint b, uint row, uint lane16, float v, float rsc) {
@@ -109,8 +112,8 @@ void main() {
     Uvec4Buf w_buf = Uvec4Buf(pc.w_addr + uint64_t(row) * uint64_t(pc.cols));
     float rsc = row_valid ? F32Buf(pc.s_addr).data[row] : 0.0;
 
-    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+    precise float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    precise float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
 
     if (SPEC_B == 1u) {
         if (!row_valid) return;
@@ -125,22 +128,21 @@ void main() {
             f16vec2 wh6 = unpack_i8_lo(w16.w);
             f16vec2 wh7 = unpack_i8_hi(w16.w);
 
-            a0 += dot16_h2_scaled(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, blk * 8u);
+            a0 += dot16_h2(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, blk * 8u);
         }
         store_out(y_buf, 0u, row, lane16, a0, rsc);
         return;
     }
 
-    // SPEC_B >= 2: cooperatively stage 16 blocks (128 f16vec2s) of X/16 per batch row into LDS!
+    // SPEC_B >= 2: cooperatively stage 16 blocks (128 f16vec2s) of X per batch row into LDS!
     const uint total_x = SPEC_B * 128u;
-    const float16_t INV16 = float16_t(0.0625);
     for (uint blk0 = blk_begin; blk0 < blk_end; blk0 += 16u) {
         for (uint i = tid; i < total_x; i += 256u) {
             uint b = i >> 7u;
             uint l = (i >> 3u) & 15u;
             uint k = i & 7u;
             uint gblk = blk0 + l;
-            s_x[b][l][k] = (gblk < blk_end) ? (x_buf.data[b * cols_h2 + gblk * 8u + k] * INV16) : f16vec2(0.0);
+            s_x[b][l][k] = (gblk < blk_end) ? x_buf.data[b * cols_h2 + gblk * 8u + k] : f16vec2(0.0);
         }
         barrier();
 

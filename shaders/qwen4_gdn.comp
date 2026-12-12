@@ -74,6 +74,14 @@ vec4 read_sq4(uint k) {
     return vec4(s_q[k + 0u], s_q[k + 1u], s_q[k + 2u], s_q[k + 3u]);
 }
 
+float dot4_exact(vec4 a, vec4 b) {
+    precise float t = a.x * b.x;
+    t = fma(a.y, b.y, t);
+    t = fma(a.z, b.z, t);
+    t = fma(a.w, b.w, t);
+    return t;
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x; // 0..511
 
@@ -157,17 +165,21 @@ void main() {
                 s_sg[2u + sg] = ksq;
             }
             if (tid == 0u) {
-                s_beta  = fast_sigmoid(ab_buf.data[b * 64u + 32u + vh]);
-                s_decay = exp(neg_A * softplus(ab_buf.data[b * 64u + vh] + dt_bias_v));
+                precise float b_v = fast_sigmoid(ab_buf.data[b * 64u + 32u + vh]);
+                precise float sp_v = softplus(ab_buf.data[b * 64u + vh] + dt_bias_v);
+                precise float d_v = exp(neg_A * sp_v);
+                s_beta  = b_v;
+                s_decay = d_v;
             }
         }
         barrier();
 
         if (k_grp == 0u) {
-            float q_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS) * INV_SQRT_128;
-            float k_inv = inversesqrt(s_sg[2] + s_sg[3] + RMS_EPS);
+            precise float q_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS) * INV_SQRT_128;
+            precise float k_inv = inversesqrt(s_sg[2] + s_sg[3] + RMS_EPS);
             s_q[j] = q_raw * q_inv;
-            s_k[j] = k_raw * k_inv;
+            precise float kj = k_raw * k_inv;
+            s_k[j] = kj;
             s_v[j] = v_j;
         }
         barrier();
@@ -176,37 +188,38 @@ void main() {
         float beta = s_beta;
 
         // Pass 1 (in registers!): partial kv_mem = sum_{k=k0..k0+31} (S[k,j] * decay) * k[k]
-        float kv_p = (
-            (dot(s0, read_sk4(k0 + 0u))  + dot(s1, read_sk4(k0 + 4u))) +
-            (dot(s2, read_sk4(k0 + 8u))  + dot(s3, read_sk4(k0 + 12u)))
+        precise float kv_p = (
+            (dot4_exact(s0, read_sk4(k0 + 0u))  + dot4_exact(s1, read_sk4(k0 + 4u))) +
+            (dot4_exact(s2, read_sk4(k0 + 8u))  + dot4_exact(s3, read_sk4(k0 + 12u)))
         ) + (
-            (dot(s4, read_sk4(k0 + 16u)) + dot(s5, read_sk4(k0 + 20u))) +
-            (dot(s6, read_sk4(k0 + 24u)) + dot(s7, read_sk4(k0 + 28u)))
+            (dot4_exact(s4, read_sk4(k0 + 16u)) + dot4_exact(s5, read_sk4(k0 + 20u))) +
+            (dot4_exact(s6, read_sk4(k0 + 24u)) + dot4_exact(s7, read_sk4(k0 + 28u)))
         );
-        s_red_kv[k_grp][j] = kv_p * decay;
+        precise float kv_scaled = kv_p * decay;
+        s_red_kv[k_grp][j] = kv_scaled;
         barrier();
 
-        float kv_mem = (s_red_kv[0][j] + s_red_kv[1][j]) + (s_red_kv[2][j] + s_red_kv[3][j]);
-        float delta_j = (s_v[j] - kv_mem) * beta;
+        precise float kv_mem = (s_red_kv[0][j] + s_red_kv[1][j]) + (s_red_kv[2][j] + s_red_kv[3][j]);
+        precise float delta_j = (s_v[j] - kv_mem) * beta;
 
         // Pass 2 (in registers!): update s0..s7 AND accumulate partial out_j = sum_k S_new[k,j] * q[k]
         vec4 dvec = vec4(delta_j);
         vec4 decv = vec4(decay);
-        s0 = fma(read_sk4(k0 + 0u),  dvec, s0 * decv);
-        s1 = fma(read_sk4(k0 + 4u),  dvec, s1 * decv);
-        s2 = fma(read_sk4(k0 + 8u),  dvec, s2 * decv);
-        s3 = fma(read_sk4(k0 + 12u), dvec, s3 * decv);
-        s4 = fma(read_sk4(k0 + 16u), dvec, s4 * decv);
-        s5 = fma(read_sk4(k0 + 20u), dvec, s5 * decv);
-        s6 = fma(read_sk4(k0 + 24u), dvec, s6 * decv);
-        s7 = fma(read_sk4(k0 + 28u), dvec, s7 * decv);
+        precise vec4 sd0 = s0 * decv; s0 = fma(read_sk4(k0 + 0u),  dvec, sd0);
+        precise vec4 sd1 = s1 * decv; s1 = fma(read_sk4(k0 + 4u),  dvec, sd1);
+        precise vec4 sd2 = s2 * decv; s2 = fma(read_sk4(k0 + 8u),  dvec, sd2);
+        precise vec4 sd3 = s3 * decv; s3 = fma(read_sk4(k0 + 12u), dvec, sd3);
+        precise vec4 sd4 = s4 * decv; s4 = fma(read_sk4(k0 + 16u), dvec, sd4);
+        precise vec4 sd5 = s5 * decv; s5 = fma(read_sk4(k0 + 20u), dvec, sd5);
+        precise vec4 sd6 = s6 * decv; s6 = fma(read_sk4(k0 + 24u), dvec, sd6);
+        precise vec4 sd7 = s7 * decv; s7 = fma(read_sk4(k0 + 28u), dvec, sd7);
 
-        float out_p = (
-            (dot(s0, read_sq4(k0 + 0u))  + dot(s1, read_sq4(k0 + 4u))) +
-            (dot(s2, read_sq4(k0 + 8u))  + dot(s3, read_sq4(k0 + 12u)))
+        precise float out_p = (
+            (dot4_exact(s0, read_sq4(k0 + 0u))  + dot4_exact(s1, read_sq4(k0 + 4u))) +
+            (dot4_exact(s2, read_sq4(k0 + 8u))  + dot4_exact(s3, read_sq4(k0 + 12u)))
         ) + (
-            (dot(s4, read_sq4(k0 + 16u)) + dot(s5, read_sq4(k0 + 20u))) +
-            (dot(s6, read_sq4(k0 + 24u)) + dot(s7, read_sq4(k0 + 28u)))
+            (dot4_exact(s4, read_sq4(k0 + 16u)) + dot4_exact(s5, read_sq4(k0 + 20u))) +
+            (dot4_exact(s6, read_sq4(k0 + 24u)) + dot4_exact(s7, read_sq4(k0 + 28u)))
         );
         s_red_out[k_grp][j] = out_p;
         barrier();

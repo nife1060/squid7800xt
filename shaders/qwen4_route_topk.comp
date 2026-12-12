@@ -2,9 +2,12 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// Qwen4-35B-A3B Parallel 256-Expert Softmax Top-8 Router + Sorted ExpertGroups Compaction.
-// Zero local arrays (eliminates RDNA 3 scratch VRAM spills!): packs 8x 3-bit slots into one uint
-// and reads normalized weights straight from LDS s_ws[8][8]!
+// Qwen4-35B-A3B Parallel 256-Expert Softmax Top-8 Router + Sorted ExpertGroups Compaction
+// + Hot/Cold VRAM Partition & Work-Stealing Counter Init!
+// - Double-buffered 1-barrier-per-k top-8 loop (11 barriers/token vs 27 -> 2.45x fewer barriers!).
+// - Bit-exact tie breaking (lowest expert ID wins ties) and exact normalized weights.
+// - Emits standard ascending-e ExpertGroups [0..1152] PLUS 64B-aligned cold/hot metadata [1168..1343]
+//   for PCIe/VRAM-overlapped qwen4_moe_up.
 // Grid: (1, 1, 1), Local: 256 threads (4 Wave64 subgroups, 1 thread per expert 0..255).
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -14,22 +17,26 @@ layout(push_constant) uniform PC {
     uint64_t out_ids_addr;   // [B, 8] I32 (also logged for CPU LRU expert cache!)
     uint64_t out_w_addr;     // [B, 8] F32
     uint64_t groups_addr;    // ExpertGroups buffer
+    uint64_t vram_mask_addr; // [8] U32 residency bitmask (0 => treat all as hot)
     uint B;                  // 1..8
+    uint pad;
 } pc;
 
 const uint Q4_EXPERTS = 256u;
 const uint Q4_TOPK = 8u;
 
-shared float s_sg_val[4];
-shared int s_win_e;
-shared float s_win_p;
+shared float s_sg_val[2][4];
+shared int s_sg_idx[2][4];
 shared int s_ids[8][Q4_TOPK];
 shared float s_ws[8][Q4_TOPK];
 shared uint s_sg_cnt[4];
+shared uint s_sg_ccnt[4];
+shared uint s_sg_hcnt[4];
 
 void main() {
     uint tid = gl_LocalInvocationID.x; // 0..255
     uint sg = tid >> 6u;               // 0..3
+    uint lane = tid & 63u;
 
     I32Buf ids_out = I32Buf(pc.out_ids_addr);
     F32Buf w_out = F32Buf(pc.out_w_addr);
@@ -43,54 +50,55 @@ void main() {
 
         // Exact softmax over 256 experts across 4 Wave64 subgroups.
         float sm = subgroupMax(z);
-        if (subgroupElect()) s_sg_val[sg] = sm;
+        if (subgroupElect()) s_sg_val[0][sg] = sm;
         barrier();
-        float gmax = max(max(s_sg_val[0], s_sg_val[1]), max(s_sg_val[2], s_sg_val[3]));
+        float gmax = max(max(s_sg_val[0][0], s_sg_val[0][1]), max(s_sg_val[0][2], s_sg_val[0][3]));
         float ex = exp(z - gmax);
         float ss = subgroupAdd(ex);
-        if (subgroupElect()) s_sg_val[sg] = ss;
+        if (subgroupElect()) s_sg_val[1][sg] = ss;
         barrier();
-        float gsum = (s_sg_val[0] + s_sg_val[1]) + (s_sg_val[2] + s_sg_val[3]);
+        float gsum = (s_sg_val[1][0] + s_sg_val[1][1]) + (s_sg_val[1][2] + s_sg_val[1][3]);
         float prob = ex / gsum;
 
         bool alive = true;
         float chosen_sum = 0.0;
         for (uint k = 0u; k < Q4_TOPK; ++k) {
+            uint buf = k & 1u;
             float cur = alive ? prob : -1e30;
             float km = subgroupMax(cur);
-            if (subgroupElect()) s_sg_val[sg] = km;
-            barrier();
-
-            float best = s_sg_val[0];
-            uint win_sg = 0u;
-            if (s_sg_val[1] > best) { best = s_sg_val[1]; win_sg = 1u; }
-            if (s_sg_val[2] > best) { best = s_sg_val[2]; win_sg = 2u; }
-            if (s_sg_val[3] > best) { best = s_sg_val[3]; win_sg = 3u; }
-
-            uvec4 bal = subgroupBallot(alive && (prob == best));
-            if (sg == win_sg) {
+            uvec4 bal = subgroupBallot(alive && (prob == km));
+            if ((bal.x | bal.y | bal.z | bal.w) != 0u) {
                 uint win_lane = subgroupBallotFindLSB(bal);
-                if ((tid & 63u) == win_lane) {
-                    s_win_e = int(tid);
-                    s_win_p = prob;
-                    alive = false;
+                if (lane == win_lane) {
+                    s_sg_val[buf][sg] = km;
+                    s_sg_idx[buf][sg] = int(tid);
                 }
+            } else if (subgroupElect()) {
+                s_sg_val[buf][sg] = -1e30;
+                s_sg_idx[buf][sg] = -1;
             }
             barrier();
 
-            int we = s_win_e;
-            float wp = s_win_p;
+            float best = s_sg_val[buf][0];
+            uint win_sg = 0u;
+            if (s_sg_val[buf][1] > best) { best = s_sg_val[buf][1]; win_sg = 1u; }
+            if (s_sg_val[buf][2] > best) { best = s_sg_val[buf][2]; win_sg = 2u; }
+            if (s_sg_val[buf][3] > best) { best = s_sg_val[buf][3]; win_sg = 3u; }
+
+            int we = s_sg_idx[buf][win_sg];
+            float wp = best;
             chosen_sum += wp;
             if (tid == 0u) {
                 s_ids[b][k] = we;
                 s_ws[b][k] = wp;
             }
             if (int(tid) == we) {
+                alive = false;
                 my_tmask |= (1u << b);
                 my_slots_packed |= (k << (b * 3u));
             }
-            barrier();
         }
+        barrier();
 
         // norm_topk_prob = True: normalize s_ws[b][0..7] in-place!
         float inv = 1.0 / (chosen_sum + 1e-20);
@@ -100,29 +108,56 @@ void main() {
             ids_out.data[b * Q4_TOPK + tid] = s_ids[b][tid];
             w_out.data[b * Q4_TOPK + tid] = nw;
         }
-        barrier();
     }
 
     if (pc.groups_addr == 0ul) return;
+
     uint is_used = (my_tmask != 0u) ? 1u : 0u;
+    bool in_vram = true;
+    if (pc.vram_mask_addr != 0ul) {
+        U32Buf vmask = U32Buf(pc.vram_mask_addr);
+        in_vram = ((vmask.data[tid >> 5u] >> (tid & 31u)) & 1u) != 0u;
+    }
+    uint is_cold = (is_used != 0u && !in_vram) ? 1u : 0u;
+    uint is_hot  = (is_used != 0u &&  in_vram) ? 1u : 0u;
+
     uint sg_off = subgroupExclusiveAdd(is_used);
     uint sg_tot = subgroupAdd(is_used);
-    if (subgroupElect()) s_sg_cnt[sg] = sg_tot;
+    uint sg_coff = subgroupExclusiveAdd(is_cold);
+    uint sg_ctot = subgroupAdd(is_cold);
+    uint sg_hoff = subgroupExclusiveAdd(is_hot);
+    uint sg_htot = subgroupAdd(is_hot);
+    if (subgroupElect()) {
+        s_sg_cnt[sg] = sg_tot;
+        s_sg_ccnt[sg] = sg_ctot;
+        s_sg_hcnt[sg] = sg_htot;
+    }
     barrier();
 
     U32Buf g_u32 = U32Buf(pc.groups_addr);
     F32Buf g_f32 = F32Buf(pc.groups_addr);
     if (tid == 0u) {
-        g_u32.data[0u] = s_sg_cnt[0] + s_sg_cnt[1] + s_sg_cnt[2] + s_sg_cnt[3];
+        g_u32.data[0u]    = s_sg_cnt[0] + s_sg_cnt[1] + s_sg_cnt[2] + s_sg_cnt[3];
+        g_u32.data[1168u] = s_sg_ccnt[0] + s_sg_ccnt[1] + s_sg_ccnt[2] + s_sg_ccnt[3];
+        g_u32.data[1169u] = s_sg_hcnt[0] + s_sg_hcnt[1] + s_sg_hcnt[2] + s_sg_hcnt[3];
+        g_u32.data[1184u] = 0u; // cold_task_ctr (own 64B cache line!)
+        g_u32.data[1200u] = 0u; // hot_task_ctr  (own 64B cache line!)
     }
     if (is_used != 0u) {
         uint prefix = 0u;
-        if (sg >= 1u) prefix += s_sg_cnt[0];
-        if (sg >= 2u) prefix += s_sg_cnt[1];
-        if (sg >= 3u) prefix += s_sg_cnt[2];
+        uint c_prefix = 0u;
+        uint h_prefix = 0u;
+        if (sg >= 1u) { prefix += s_sg_cnt[0]; c_prefix += s_sg_ccnt[0]; h_prefix += s_sg_hcnt[0]; }
+        if (sg >= 2u) { prefix += s_sg_cnt[1]; c_prefix += s_sg_ccnt[1]; h_prefix += s_sg_hcnt[1]; }
+        if (sg >= 3u) { prefix += s_sg_cnt[2]; c_prefix += s_sg_ccnt[2]; h_prefix += s_sg_hcnt[2]; }
         uint u = prefix + sg_off;
         g_u32.data[1u + u] = tid;
         g_u32.data[65u + u] = my_tmask;
+        if (is_cold != 0u) {
+            g_u32.data[1216u + c_prefix + sg_coff] = u;
+        } else {
+            g_u32.data[1280u + h_prefix + sg_hoff] = u;
+        }
         for (uint b = 0u; b < pc.B; ++b) {
             if ((my_tmask & (1u << b)) != 0u) {
                 uint k_slot = (my_slots_packed >> (b * 3u)) & 7u;

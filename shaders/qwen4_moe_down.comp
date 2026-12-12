@@ -1,0 +1,191 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Dedicated Qwen4-35B-A3B Zero-Atomic Deterministic Wave64 NVFP4 MoE Down (w2: [2048, 512]).
+// Keeps Inkling's moe_down.comp untouched while attacking all 4 bottlenecks on RX 7800 XT:
+// 1. 512 WGs x 128 threads (4 rows/WG x 32 lanes/row): fixes 128-WG on 60-CU wave-tail imbalance
+//    (1.50x -> 1.125x) AND covers K=512 (32 blocks of 16) in ONE SINGLE ITERATION (zero K-loop,
+//    zero a0..a7 / s0..s7 VGPRs -> ~16 fewer VGPRs!).
+// 2. 100% Bit-Exact PCIe + GDDR6 overlap across B=1..8 and dynamic LRU promotions:
+//    Even WGs traverse u = 0..n_uniq-1 (ascending expert ID); odd WGs traverse n_uniq-1..0
+//    (descending expert ID). Because wg_id depends only on output row (0..2047) and expert IDs
+//    are sorted ascending, every output row sums a token's 8 experts in the EXACT same order
+//    for B=1, 2, 4, and 8 regardless of VRAM residency!
+// 3. 128-bit uvec4 loads (2 global_load_b128 vs 8 b32) for act_buf!
+// 4. Wave-uniform half-mask skips for SPEC_B == 8!
+// Grid: (512, 1, 1), Local: 128 threads (2 Wave64s, 4 rows/WG x 32 lanes/row -> 8.53 WGs/CU!).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_B = 1u;
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;        // unused
+    uint64_t s_addr;        // unused
+    uint64_t exp_sc_addr;   // [256] F32
+    uint64_t act_h_addr;    // [B, 8, 512] F16
+    uint64_t groups_addr;   // Standard ExpertGroups [0..1152]
+    uint64_t out_down_addr; // [B, 2048] F32
+    uint B;
+    uint n_lo;
+    uint64_t w_hi_addr;     // [256] U64 w2_w address table
+    uint64_t s_hi_addr;     // [256] U64 w2_s address table
+} pc;
+
+const uint Q4_HIDDEN = 2048u;
+const uint Q4_INTER  = 512u;
+const uint Q4_TOPK   = 8u;
+const uint N_BLK16   = Q4_INTER >> 4u;  // 32 (exact 1:1 with lane32!)
+const uint K_U4      = Q4_INTER >> 3u;  // 64 uvec4s per (b, k_slot)
+
+shared f16vec2 s_e2m1x2[256];
+shared float s_e4m3[256];
+
+float dot16_u4(
+    f16vec2 wh0, f16vec2 wh1, f16vec2 wh2, f16vec2 wh3,
+    f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
+    Uvec4Buf act_buf, uint xo
+) {
+    uvec4 xv0 = act_buf.data[xo];
+    uvec4 xv1 = act_buf.data[xo + 1u];
+    precise f16vec2 p0 = wh0 * unpackFloat2x16(xv0.x);
+    precise f16vec2 p1 = wh1 * unpackFloat2x16(xv0.y);
+    p0 = fma(wh2, unpackFloat2x16(xv0.z), p0);
+    p1 = fma(wh3, unpackFloat2x16(xv0.w), p1);
+    p0 = fma(wh4, unpackFloat2x16(xv1.x), p0);
+    p1 = fma(wh5, unpackFloat2x16(xv1.y), p1);
+    p0 = fma(wh6, unpackFloat2x16(xv1.z), p0);
+    p1 = fma(wh7, unpackFloat2x16(xv1.w), p1);
+    precise f16vec2 s2 = p0 + p1;
+    precise float res = float(s2.x) + float(s2.y);
+    return res;
+}
+
+void store_out32(F32Buf out_d, uint b, uint row, uint lane32, float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    if (lane32 == 0u) out_d.data[b * Q4_HIDDEN + row] = v;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    s_e2m1x2[tid]        = f16vec2(E2M1_LUT[tid & 0xFu], E2M1_LUT[(tid >> 4u) & 0xFu]);
+    s_e2m1x2[tid + 128u] = f16vec2(E2M1_LUT[(tid + 128u) & 0xFu], E2M1_LUT[((tid + 128u) >> 4u) & 0xFu]);
+    s_e4m3[tid]        = decode_e4m3(tid);
+    s_e4m3[tid + 128u] = decode_e4m3(tid + 128u);
+    barrier();
+
+    uint row_in_wg = tid >> 5u;   // 0..3
+    uint lane32 = tid & 31u;      // 0..31 == blk!
+    uint row = gl_WorkGroupID.x * 4u + row_in_wg;
+    if (row >= Q4_HIDDEN) return;
+
+    U32Buf g_u32 = U32Buf(pc.groups_addr);
+    F32Buf g_f32 = F32Buf(pc.groups_addr);
+    F32Buf exp_sc = F32Buf(pc.exp_sc_addr);
+    Uvec4Buf act_buf = Uvec4Buf(pc.act_h_addr);
+    U64Buf wt = U64Buf(pc.w_hi_addr);
+    U64Buf st = U64Buf(pc.s_hi_addr);
+
+    uint n_uniq = g_u32.data[0u];
+    bool rev_order = (gl_WorkGroupID.x & 1u) != 0u;
+    uint xb = lane32 * 2u;
+
+    precise float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+    precise float t4 = 0.0, t5 = 0.0, t6 = 0.0, t7 = 0.0;
+
+    // 100% Bit-Exact across B=1,2,4,8 AND dynamic LRU promotions:
+    // Even WGs sum experts in ascending e (0..255); odd WGs sum in descending e (255..0).
+    // Since wg_id is a pure function of output row (0..2047), every row sums a token's 8 experts
+    // in the EXACT same order regardless of B or is_in_vram, while overlapping cold/hot reads!
+    for (uint idx = 0u; idx < n_uniq; ++idx) {
+        uint u = rev_order ? (n_uniq - 1u - idx) : idx;
+        uint e = g_u32.data[1u + u];
+        uint tmask = g_u32.data[65u + u];
+        float es = exp_sc.data[e];
+
+        Uvec2Buf w_buf = Uvec2Buf(wt.data[e] + uint64_t(row) * uint64_t(N_BLK16) * 8ul);
+        U8Buf s_buf = U8Buf(st.data[e] + uint64_t(row) * uint64_t(N_BLK16));
+
+        uvec2 w8 = w_buf.data[lane32];
+        float sc = s_e4m3[uint(s_buf.data[lane32])];
+
+        f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
+        f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
+        f16vec2 wh2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu];
+        f16vec2 wh3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu];
+        f16vec2 wh4 = s_e2m1x2[w8.y & 0xFFu];
+        f16vec2 wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
+        f16vec2 wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
+        f16vec2 wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+
+        uint u8 = u * 8u;
+        if (SPEC_B == 1u) {
+            uint s0 = g_u32.data[129u + u8] * K_U4;
+            float a0 = dot16_u4(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s0 + xb) * sc;
+            t0 = fma(a0, es * g_f32.data[641u + u8], t0);
+        } else {
+            if ((tmask & 0x0Fu) != 0u) {
+                if ((tmask & 1u) != 0u) {
+                    uint s0 = g_u32.data[129u + u8 + 0u] * K_U4;
+                    float a0 = dot16_u4(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s0 + xb) * sc;
+                    t0 = fma(a0, es * g_f32.data[641u + u8 + 0u], t0);
+                }
+                if (SPEC_B >= 2u && (tmask & 2u) != 0u) {
+                    uint s1 = (1u * Q4_TOPK + g_u32.data[129u + u8 + 1u]) * K_U4;
+                    float a1 = dot16_u4(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s1 + xb) * sc;
+                    t1 = fma(a1, es * g_f32.data[641u + u8 + 1u], t1);
+                }
+                if (SPEC_B >= 4u && (tmask & 4u) != 0u) {
+                    uint s2 = (2u * Q4_TOPK + g_u32.data[129u + u8 + 2u]) * K_U4;
+                    float a2 = dot16_u4(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s2 + xb) * sc;
+                    t2 = fma(a2, es * g_f32.data[641u + u8 + 2u], t2);
+                }
+                if (SPEC_B >= 4u && (tmask & 8u) != 0u) {
+                    uint s3 = (3u * Q4_TOPK + g_u32.data[129u + u8 + 3u]) * K_U4;
+                    float a3 = dot16_u4(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s3 + xb) * sc;
+                    t3 = fma(a3, es * g_f32.data[641u + u8 + 3u], t3);
+                }
+            }
+            if (SPEC_B >= 8u && (tmask & 0xF0u) != 0u) {
+                if ((tmask & 16u) != 0u) {
+                    uint s4 = (4u * Q4_TOPK + g_u32.data[129u + u8 + 4u]) * K_U4;
+                    float a4 = dot16_u4(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s4 + xb) * sc;
+                    t4 = fma(a4, es * g_f32.data[641u + u8 + 4u], t4);
+                }
+                if ((tmask & 32u) != 0u) {
+                    uint s5 = (5u * Q4_TOPK + g_u32.data[129u + u8 + 5u]) * K_U4;
+                    float a5 = dot16_u4(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s5 + xb) * sc;
+                    t5 = fma(a5, es * g_f32.data[641u + u8 + 5u], t5);
+                }
+                if ((tmask & 64u) != 0u) {
+                    uint s6 = (6u * Q4_TOPK + g_u32.data[129u + u8 + 6u]) * K_U4;
+                    float a6 = dot16_u4(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s6 + xb) * sc;
+                    t6 = fma(a6, es * g_f32.data[641u + u8 + 6u], t6);
+                }
+                if ((tmask & 128u) != 0u) {
+                    uint s7 = (7u * Q4_TOPK + g_u32.data[129u + u8 + 7u]) * K_U4;
+                    float a7 = dot16_u4(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, act_buf, s7 + xb) * sc;
+                    t7 = fma(a7, es * g_f32.data[641u + u8 + 7u], t7);
+                }
+            }
+        }
+    }
+
+    F32Buf out_d = F32Buf(pc.out_down_addr);
+    store_out32(out_d, 0u, row, lane32, t0);
+    if (SPEC_B >= 2u) store_out32(out_d, 1u, row, lane32, t1);
+    if (SPEC_B >= 4u) {
+        store_out32(out_d, 2u, row, lane32, t2);
+        store_out32(out_d, 3u, row, lane32, t3);
+    }
+    if (SPEC_B >= 8u) {
+        store_out32(out_d, 4u, row, lane32, t4);
+        store_out32(out_d, 5u, row, lane32, t5);
+        store_out32(out_d, 6u, row, lane32, t6);
+        store_out32(out_d, 7u, row, lane32, t7);
+    }
+}

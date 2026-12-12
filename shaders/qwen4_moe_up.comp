@@ -1,0 +1,270 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Dedicated Qwen4-35B-A3B Wave64 LDS-LUT256 NVFP4 MoE Gate+Up (w13: [1024, 2048]) + Zero-Barrier SwiGLU!
+// v2:
+// - Dual-queue PCIe + GDDR6 overlapping dynamic work-stealing with 64B-separated atomic counters
+//   and 4-tile chunk claiming (4x fewer atomics & barriers, zero cache-line false sharing!).
+// - Max 4 live accumulators (peels <=4 active tokens per pass; 97% of experts finish in 1 pass,
+//   cutting VGPR pressure for SPEC_B == 8!).
+// - Full X cached in LDS for SPEC_B == 2 (8 KiB -> 4 WGs/CU); direct 128-bit uvec4 loads for
+//   SPEC_B == 1, 4, 8 (3 KiB LDS -> 4 WGs/CU, 2 global_load_b128 vs 8 b32!).
+// Grid: (240, 1, 1), Local: 256 threads (Wave64).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_B = 1u;
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;        // unused (indirect table mode)
+    uint64_t s_addr;        // unused
+    uint64_t exp_sc_addr;   // [256, 2] F32 (gate, up per expert)
+    uint64_t x_h_addr;      // [B, 2048] F16
+    uint64_t groups_addr;   // ExpertGroups [0..1152] + 64B-aligned cold/hot queues [1168..1343]
+    uint64_t out_act_h_addr;// [B, 8, 512] F16
+    uint B;
+    uint n_lo;
+    uint64_t w_hi_addr;     // [256] U64 w13_w address table
+    uint64_t s_hi_addr;     // [256] U64 w13_s address table
+} pc;
+
+const uint Q4_HIDDEN = 2048u;
+const uint Q4_INTER  = 512u;
+const uint Q4_TOPK   = 8u;
+const uint N_TILES   = Q4_INTER >> 3u;   // 64 tiles of 16 rows (8 gate+up pairs)
+const uint CHUNK_TILES = 4u;             // 4 tiles per atomic claim -> 16 chunks/expert
+const uint CHUNKS_PER_EXP = N_TILES / CHUNK_TILES; // 16
+const uint N_BLK16   = Q4_HIDDEN >> 4u;  // 128 blocks of 16
+const uint N_ITERS   = Q4_HIDDEN >> 8u;  // 8 iterations (16 blocks/iter)
+const uint COLS_U4   = Q4_HIDDEN >> 3u;  // 256 uvec4s per token
+
+const bool USE_XFULL = (SPEC_B == 2u);
+const uint X_FULL_U4 = USE_XFULL ? (SPEC_B * COLS_U4) : 1u;
+
+shared f16vec2 s_e2m1x2[256];
+shared float s_e4m3[256];
+shared uvec4 s_xfull[X_FULL_U4];
+shared uint s_chunk;
+shared uint s_is_cold;
+
+float dot16_u4_pair(
+    f16vec2 wh0, f16vec2 wh1, f16vec2 wh2, f16vec2 wh3,
+    f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
+    uvec4 xv0, uvec4 xv1
+) {
+    precise f16vec2 p0 = wh0 * unpackFloat2x16(xv0.x);
+    precise f16vec2 p1 = wh1 * unpackFloat2x16(xv0.y);
+    p0 = fma(wh2, unpackFloat2x16(xv0.z), p0);
+    p1 = fma(wh3, unpackFloat2x16(xv0.w), p1);
+    p0 = fma(wh4, unpackFloat2x16(xv1.x), p0);
+    p1 = fma(wh5, unpackFloat2x16(xv1.y), p1);
+    p0 = fma(wh6, unpackFloat2x16(xv1.z), p0);
+    p1 = fma(wh7, unpackFloat2x16(xv1.w), p1);
+    precise f16vec2 s2 = p0 + p1;
+    precise float res = float(s2.x) + float(s2.y);
+    return res;
+}
+
+float dot16_x(
+    f16vec2 wh0, f16vec2 wh1, f16vec2 wh2, f16vec2 wh3,
+    f16vec2 wh4, f16vec2 wh5, f16vec2 wh6, f16vec2 wh7,
+    Uvec4Buf x_buf, uint xo
+) {
+    if (USE_XFULL) {
+        return dot16_u4_pair(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, s_xfull[xo], s_xfull[xo + 1u]);
+    } else {
+        return dot16_u4_pair(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf.data[xo], x_buf.data[xo + 1u]);
+    }
+}
+
+void swiglu_store(F16Buf out_act, U32Buf g_u32, uint u, uint b, uint tile, uint row_in_wg, uint lane16, float v, float es) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    float scaled = v * es;
+    float up = subgroupShuffleXor(scaled, 16u);
+    if (lane16 == 0u && (row_in_wg & 1u) == 0u) {
+        uint p = row_in_wg >> 1u;
+        uint k_slot = g_u32.data[129u + u * 8u + b];
+        float act = (scaled * fast_sigmoid(scaled)) * up;
+        out_act.data[(b * Q4_TOPK + k_slot) * Q4_INTER + tile * 8u + p] = float16_t(act);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    s_e2m1x2[tid] = f16vec2(E2M1_LUT[tid & 0xFu], E2M1_LUT[(tid >> 4u) & 0xFu]);
+    s_e4m3[tid] = decode_e4m3(tid);
+
+    Uvec4Buf x_buf = Uvec4Buf(pc.x_h_addr);
+    if (USE_XFULL) {
+        for (uint i = tid; i < X_FULL_U4; i += 256u) s_xfull[i] = x_buf.data[i];
+    }
+    barrier();
+
+    U32Buf g_u32 = U32Buf(pc.groups_addr);
+    uint n_cold = g_u32.data[1168u];
+    uint n_hot  = g_u32.data[1169u];
+    uint n_cold_chunks = n_cold * CHUNKS_PER_EXP;
+    uint n_hot_chunks  = n_hot  * CHUNKS_PER_EXP;
+
+    uint row_in_wg = tid >> 4u;
+    uint lane16 = tid & 15u;
+
+    U64Buf wt = U64Buf(pc.w_hi_addr);
+    U64Buf st = U64Buf(pc.s_hi_addr);
+    F32Buf exp_sc = F32Buf(pc.exp_sc_addr);
+    F16Buf out_act = F16Buf(pc.out_act_h_addr);
+
+    bool cold_first = (gl_WorkGroupID.x % 3u) == 0u;
+    uint phase = 0u;
+
+    while (true) {
+        if (tid == 0u) {
+            uint ch = 0xFFFFFFFFu;
+            uint is_c = 0u;
+            while (phase < 2u) {
+                bool want_cold = (phase == 0u) ? cold_first : !cold_first;
+                if (want_cold) {
+                    if (n_cold_chunks > 0u) {
+                        uint got = atomicAdd(g_u32.data[1184u], 1u);
+                        if (got < n_cold_chunks) { ch = got; is_c = 1u; break; }
+                    }
+                } else {
+                    if (n_hot_chunks > 0u) {
+                        uint got = atomicAdd(g_u32.data[1200u], 1u);
+                        if (got < n_hot_chunks) { ch = got; is_c = 0u; break; }
+                    }
+                }
+                phase += 1u;
+            }
+            s_chunk = ch;
+            s_is_cold = is_c;
+        }
+        barrier();
+        uint ch = s_chunk;
+        if (ch == 0xFFFFFFFFu) break;
+
+        uint idx_u = ch >> 4u;               // ch / 16
+        uint tile0 = (ch & 15u) * CHUNK_TILES;
+        uint u = (s_is_cold != 0u) ? g_u32.data[1216u + idx_u] : g_u32.data[1280u + idx_u];
+        uint e = g_u32.data[1u + u];
+        uint tmask = g_u32.data[65u + u];
+        uint64_t w_exp = wt.data[e];
+        uint64_t s_exp = st.data[e];
+        float es = exp_sc.data[2u * e + (row_in_wg & 1u)];
+
+        for (uint dt = 0u; dt < CHUNK_TILES; ++dt) {
+            uint tile = tile0 + dt;
+            uint row = tile * 16u + row_in_wg;
+            Uvec2Buf w_buf = Uvec2Buf(w_exp + uint64_t(row) * uint64_t(N_BLK16) * 8ul);
+            U8Buf s_buf = U8Buf(s_exp + uint64_t(row) * uint64_t(N_BLK16));
+
+            if (SPEC_B == 1u) {
+                precise float a0 = 0.0;
+                for (uint iter = 0u; iter < N_ITERS; ++iter) {
+                    uint blk = lane16 + iter * 16u;
+                    uvec2 w8 = w_buf.data[blk];
+                    float sc = s_e4m3[uint(s_buf.data[blk])];
+                    f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
+                    f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
+                    f16vec2 wh2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu];
+                    f16vec2 wh3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu];
+                    f16vec2 wh4 = s_e2m1x2[w8.y & 0xFFu];
+                    f16vec2 wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
+                    f16vec2 wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
+                    f16vec2 wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+                    a0 = fma(dot16_x(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, blk * 2u), sc, a0);
+                }
+                swiglu_store(out_act, g_u32, u, 0u, tile, row_in_wg, lane16, a0, es);
+            } else {
+                uint rem = tmask;
+                while (rem != 0u) {
+                    uint n_act = bitCount(rem);
+                    if (n_act == 1u) {
+                        uint b0 = findLSB(rem);
+                        rem = 0u;
+                        uint o0 = b0 * COLS_U4;
+                        precise float a0 = 0.0;
+                        for (uint iter = 0u; iter < N_ITERS; ++iter) {
+                            uint blk = lane16 + iter * 16u;
+                            uvec2 w8 = w_buf.data[blk];
+                            float sc = s_e4m3[uint(s_buf.data[blk])];
+                            f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
+                            f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
+                            f16vec2 wh2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu];
+                            f16vec2 wh3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu];
+                            f16vec2 wh4 = s_e2m1x2[w8.y & 0xFFu];
+                            f16vec2 wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
+                            f16vec2 wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
+                            f16vec2 wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+                            a0 = fma(dot16_x(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, o0 + blk * 2u), sc, a0);
+                        }
+                        swiglu_store(out_act, g_u32, u, b0, tile, row_in_wg, lane16, a0, es);
+                    } else if (n_act == 2u) {
+                        uint b0 = findLSB(rem); rem &= rem - 1u;
+                        uint b1 = findLSB(rem); rem = 0u;
+                        uint o0 = b0 * COLS_U4;
+                        uint o1 = b1 * COLS_U4;
+                        precise float a0 = 0.0, a1 = 0.0;
+                        for (uint iter = 0u; iter < N_ITERS; ++iter) {
+                            uint blk = lane16 + iter * 16u;
+                            uvec2 w8 = w_buf.data[blk];
+                            float sc = s_e4m3[uint(s_buf.data[blk])];
+                            f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
+                            f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
+                            f16vec2 wh2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu];
+                            f16vec2 wh3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu];
+                            f16vec2 wh4 = s_e2m1x2[w8.y & 0xFFu];
+                            f16vec2 wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
+                            f16vec2 wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
+                            f16vec2 wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+                            uint xb = blk * 2u;
+                            a0 = fma(dot16_x(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, o0 + xb), sc, a0);
+                            a1 = fma(dot16_x(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, o1 + xb), sc, a1);
+                        }
+                        swiglu_store(out_act, g_u32, u, b0, tile, row_in_wg, lane16, a0, es);
+                        swiglu_store(out_act, g_u32, u, b1, tile, row_in_wg, lane16, a1, es);
+                    } else {
+                        // Peel 3 or 4 active tokens (max 4 live accumulators -> low VGPR pressure!)
+                        uint b0 = findLSB(rem); rem &= rem - 1u;
+                        uint b1 = findLSB(rem); rem &= rem - 1u;
+                        uint b2 = findLSB(rem); rem &= rem - 1u;
+                        bool has3 = (rem != 0u);
+                        uint b3 = 0u;
+                        if (has3) { b3 = findLSB(rem); rem &= rem - 1u; }
+                        uint o0 = b0 * COLS_U4;
+                        uint o1 = b1 * COLS_U4;
+                        uint o2 = b2 * COLS_U4;
+                        uint o3 = b3 * COLS_U4;
+                        precise float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                        for (uint iter = 0u; iter < N_ITERS; ++iter) {
+                            uint blk = lane16 + iter * 16u;
+                            uvec2 w8 = w_buf.data[blk];
+                            float sc = s_e4m3[uint(s_buf.data[blk])];
+                            f16vec2 wh0 = s_e2m1x2[w8.x & 0xFFu];
+                            f16vec2 wh1 = s_e2m1x2[(w8.x >> 8u) & 0xFFu];
+                            f16vec2 wh2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu];
+                            f16vec2 wh3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu];
+                            f16vec2 wh4 = s_e2m1x2[w8.y & 0xFFu];
+                            f16vec2 wh5 = s_e2m1x2[(w8.y >> 8u) & 0xFFu];
+                            f16vec2 wh6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu];
+                            f16vec2 wh7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu];
+                            uint xb = blk * 2u;
+                            a0 = fma(dot16_x(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, o0 + xb), sc, a0);
+                            a1 = fma(dot16_x(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, o1 + xb), sc, a1);
+                            a2 = fma(dot16_x(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, o2 + xb), sc, a2);
+                            if (has3) a3 = fma(dot16_x(wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7, x_buf, o3 + xb), sc, a3);
+                        }
+                        swiglu_store(out_act, g_u32, u, b0, tile, row_in_wg, lane16, a0, es);
+                        swiglu_store(out_act, g_u32, u, b1, tile, row_in_wg, lane16, a1, es);
+                        swiglu_store(out_act, g_u32, u, b2, tile, row_in_wg, lane16, a2, es);
+                        if (has3) swiglu_store(out_act, g_u32, u, b3, tile, row_in_wg, lane16, a3, es);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+}
