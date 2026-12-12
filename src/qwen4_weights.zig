@@ -180,12 +180,21 @@ pub const ExpertLruCache = struct {
     w2_s_base: u64 = 0,
     table_u64: [*]u64 = undefined,
 
+    // Optional global frequency recorder (attached only by `calibrate-experts`; null in normal inference).
+    freq_counts: ?*[q4c.layer_count][q4c.expert_count]u64 = null,
+    freq_tokens: u64 = 0,
+
     tick: u64 = 1,
     total_hits: u64 = 0,
     total_misses: u64 = 0,
     total_promotions: u64 = 0,
 
-    pub fn init(self: *ExpertLruCache, ctx: *const vk.Context, vram_per_layer_in: u32) void {
+    pub fn init(
+        self: *ExpertLruCache,
+        ctx: *const vk.Context,
+        vram_per_layer_in: u32,
+        initial_order: ?*const [q4c.layer_count][q4c.expert_count]u16,
+    ) void {
         const vpl = @min(vram_per_layer_in, q4c.expert_count);
         const hpl = q4c.expert_count - vpl;
         self.vram_per_layer = vpl;
@@ -266,20 +275,25 @@ pub const ExpertLruCache = struct {
             idx += take;
         }
 
-        // Initial placement: experts [0..vpl) in VRAM, [vpl..256) in pinned DDR5.
+        // Initial placement: rank r in [0..vpl) -> VRAM slot r, rank r in [vpl..256) -> pinned DDR5.
+        // Assign descending initial ticks (vpl..1) by rank so any Turn-1 eviction drops the coldest
+        // pre-seeded expert (rank vpl-1) rather than rank 0, while any dynamically hit expert gets
+        // tick >= 258 and immediately overrides the static prior.
+        self.tick = @as(u64, q4c.expert_count) + 1;
         var l: u32 = 0;
         while (l < q4c.layer_count) : (l += 1) {
-            var e: u32 = 0;
-            while (e < q4c.expert_count) : (e += 1) {
-                if (e < vpl) {
+            var r: u32 = 0;
+            while (r < q4c.expert_count) : (r += 1) {
+                const e: u32 = if (initial_order) |ord| ord[l][r] else r;
+                if (r < vpl) {
                     self.is_in_vram[l][e] = true;
-                    self.slot_of_expert[l][e] = @intCast(e);
-                    const si = @as(usize, l) * vpl + e;
+                    self.slot_of_expert[l][e] = @intCast(r);
+                    const si = @as(usize, l) * vpl + r;
                     self.vram_owner[si] = @intCast(e);
-                    self.vram_last_tick[si] = 0;
+                    self.vram_last_tick[si] = @as(u64, vpl - r);
                     self.set_table_entry(l, e, self.vram_slots[si].addr);
                 } else {
-                    const hs: u32 = e - vpl;
+                    const hs: u32 = r - vpl;
                     self.is_in_vram[l][e] = false;
                     self.slot_of_expert[l][e] = @intCast(hs);
                     const si = @as(usize, l) * hpl + hs;
@@ -343,11 +357,29 @@ pub const ExpertLruCache = struct {
     /// Records only the first `valid_B` tokens out of a `stride_B` verify batch so rejected
     /// speculative draft tokens never pollute LRU timestamps or trigger thrashing swaps!
     pub fn record_hits_prefix(self: *ExpertLruCache, routed_ids: []const i32, stride_B: u32, valid_B: u32) void {
-        if (self.host_per_layer == 0 or self.vram_per_layer == 0 or valid_B == 0) return;
+        if (valid_B == 0) return;
+        const clamped_B = @min(valid_B, stride_B);
+        const row_stride = @as(usize, stride_B) * q4c.top_k_experts;
+        const n_valid = @as(usize, clamped_B) * q4c.top_k_experts;
+
+        if (self.freq_counts) |fc| {
+            self.freq_tokens += clamped_B;
+            var fl: u32 = 0;
+            while (fl < q4c.layer_count) : (fl += 1) {
+                const row_base = @as(usize, fl) * row_stride;
+                var idx: usize = 0;
+                while (idx < n_valid) : (idx += 1) {
+                    const eid_i = routed_ids[row_base + idx];
+                    if (eid_i >= 0 and eid_i < q4c.expert_count) {
+                        fc[fl][@intCast(eid_i)] += 1;
+                    }
+                }
+            }
+        }
+
+        if (self.host_per_layer == 0 or self.vram_per_layer == 0) return;
         self.tick += 1;
         const cur_tick = self.tick;
-        const row_stride = @as(usize, stride_B) * q4c.top_k_experts;
-        const n_valid = @as(usize, @min(valid_B, stride_B)) * q4c.top_k_experts;
 
         var l: u32 = 0;
         while (l < q4c.layer_count) : (l += 1) {
@@ -559,6 +591,7 @@ pub const Qwen4ModelWeights = struct {
     lm_head: LinearWeight = .{}, // [248320, 2048] per-row FP8 E4M3 in VRAM (0.47 GiB)
     dense_bf16_mask: u32 = 0, // Track 7 ablation (SQUID_DENSE_BF16)
     dense_fp8_mask: u32 = default_dense_fp8_mask, // Per-row FP8 dense mask (SQUID_DENSE_FP8)
+    use_expert_order: bool = true, // Track 1 static frequency-sorted VRAM pre-seeding (expert_order.bin)
     final_hc: HyperConnWeights = .{},
     ple: PleWeights = .{},
     layers: [q4c.layer_count]Qwen4LayerWeights = @splat(.{}),
@@ -641,8 +674,10 @@ pub const Qwen4ModelWeights = struct {
         self.arena = vram_arena.VRAMArena.init(ctx, ctx.mem_type_vram_only, false);
         self.arena.slab_size_max = 512 * 1024 * 1024;
 
-        // 3. Allocate expert LRU pools (VRAM + pinned DDR5)
-        self.experts.init(ctx, vpl);
+        // 3. Allocate expert LRU pools (VRAM + pinned DDR5), pre-seeded from expert_order.bin if present
+        var exp_order_file: ExpertOrderFile = undefined;
+        const initial_order = self.maybe_load_expert_order(model_dir, vpl, &exp_order_file);
+        self.experts.init(ctx, vpl, initial_order);
 
         // 4. Create GPU packer (staging buffer: 128 MiB handles LM head rows / dense weights / expert batching).
         var pk = PackCtx.init(ctx, 128 * 1024 * 1024);
@@ -692,6 +727,152 @@ pub const Qwen4ModelWeights = struct {
             _ = self.save_squid_cache(model_dir);
         }
         return true;
+    }
+
+    // ---- Frequency-Sorted Static Expert Pre-Seeding (`<model_dir>/expert_order.bin`) ----
+
+    pub const expert_order_filename = "/expert_order.bin";
+    const expert_order_magic = "SQEXORD\x00".*;
+    const expert_order_version: u32 = 1;
+
+    pub const ExpertOrderFile = extern struct {
+        magic: [8]u8 = expert_order_magic,
+        version: u32 = expert_order_version,
+        layer_count: u32 = q4c.layer_count,
+        expert_count: u32 = q4c.expert_count,
+        pad: u32 = 0,
+        total_tokens: u64 = 0,
+        checksum: u64 = 0,
+        order: [q4c.layer_count][q4c.expert_count]u16 = @splat(@splat(0)),
+        counts: [q4c.layer_count][q4c.expert_count]u64 = @splat(@splat(0)),
+    };
+
+    pub fn compute_expert_order_checksum(f_in: *const ExpertOrderFile) u64 {
+        var f = f_in.*;
+        f.checksum = 0;
+        var h: u64 = 14695981039346656037;
+        for (std.mem.asBytes(&f)) |b| {
+            h ^= @as(u64, b);
+            h *%= 1099511628211;
+        }
+        return if (h == 0) 1 else h;
+    }
+
+    pub fn build_expert_order_file(counts: *const [q4c.layer_count][q4c.expert_count]u64, total_tokens: u64) ExpertOrderFile {
+        var f: ExpertOrderFile = .{ .total_tokens = total_tokens, .counts = counts.* };
+        for (0..q4c.layer_count) |l| {
+            for (0..q4c.expert_count) |e| f.order[l][e] = @intCast(e);
+            // Insertion sort descending by count (tie-break by smaller expert ID for determinism).
+            var i: usize = 1;
+            while (i < q4c.expert_count) : (i += 1) {
+                const key_e = f.order[l][i];
+                const key_c = counts[l][key_e];
+                var j = i;
+                while (j > 0) : (j -= 1) {
+                    const prev_e = f.order[l][j - 1];
+                    const prev_c = counts[l][prev_e];
+                    if (prev_c > key_c or (prev_c == key_c and prev_e < key_e)) break;
+                    f.order[l][j] = prev_e;
+                }
+                f.order[l][j] = key_e;
+            }
+        }
+        f.checksum = compute_expert_order_checksum(&f);
+        return f;
+    }
+
+    pub fn save_expert_order_file(path: []const u8, f: *const ExpertOrderFile) bool {
+        var final_buf: [600]u8 = undefined;
+        var tmp_buf: [600]u8 = undefined;
+        const final_z = tiger.format_path_z(&final_buf, path, "");
+        const tmp_z = tiger.format_path_z(&tmp_buf, path, ".tmp");
+
+        const fh = tiger.CreateFileA(tmp_z, tiger.GENERIC_WRITE, 0, null, tiger.CREATE_ALWAYS, tiger.FILE_ATTRIBUTE_NORMAL, null);
+        if (fh == null or fh == tiger.INVALID_HANDLE_VALUE) {
+            tiger.print_stderr("[qwen4_order] Failed to create {s}\n", .{std.mem.span(tmp_z)});
+            return false;
+        }
+        const ok_w = tiger.write_file_exact(fh, std.mem.asBytes(f));
+        _ = tiger.CloseHandle(fh);
+        if (!ok_w) {
+            _ = tiger.DeleteFileA(tmp_z);
+            return false;
+        }
+        if (tiger.MoveFileExA(tmp_z, final_z, tiger.MOVEFILE_REPLACE_EXISTING) == 0) {
+            _ = tiger.DeleteFileA(tmp_z);
+            tiger.print_stderr("[qwen4_order] Failed to rename tmp file to {s}\n", .{std.mem.span(final_z)});
+            return false;
+        }
+        return true;
+    }
+
+    pub fn expert_order_coverage_pct(f: *const ExpertOrderFile, top_k: u32, use_ranked: bool) f64 {
+        const k = @min(top_k, q4c.expert_count);
+        var covered: u64 = 0;
+        var total: u64 = 0;
+        for (0..q4c.layer_count) |l| {
+            for (0..q4c.expert_count) |e| total += f.counts[l][e];
+            for (0..k) |r| {
+                const eid: usize = if (use_ranked) f.order[l][r] else r;
+                covered += f.counts[l][eid];
+            }
+        }
+        return if (total > 0) (100.0 * @as(f64, @floatFromInt(covered)) / @as(f64, @floatFromInt(total))) else 0.0;
+    }
+
+    fn maybe_load_expert_order(
+        self: *const Qwen4ModelWeights,
+        model_dir: []const u8,
+        vpl: u32,
+        out_file: *ExpertOrderFile,
+    ) ?*const [q4c.layer_count][q4c.expert_count]u16 {
+        if (!self.use_expert_order or vpl == 0 or vpl >= q4c.expert_count) return null;
+        var env_buf: [16]u8 = undefined;
+        const n_env = tiger.GetEnvironmentVariableA("SQUID_NO_EXPERT_ORDER", &env_buf, env_buf.len);
+        if (n_env > 0 and env_buf[0] != '0') {
+            tiger.print_stdout("[qwen4_order] SQUID_NO_EXPERT_ORDER=1: using default [0..{d}) expert order\n", .{vpl});
+            return null;
+        }
+
+        var path_buf: [600]u8 = undefined;
+        const path_z = tiger.format_path_z(&path_buf, model_dir, expert_order_filename);
+        const fh = tiger.CreateFileA(path_z, tiger.GENERIC_READ, tiger.FILE_SHARE_READ, null, tiger.OPEN_EXISTING, tiger.FILE_ATTRIBUTE_NORMAL, null);
+        if (fh == null or fh == tiger.INVALID_HANDLE_VALUE) return null;
+        defer _ = tiger.CloseHandle(fh);
+
+        var file_size_i64: i64 = 0;
+        if (tiger.GetFileSizeEx(fh, &file_size_i64) == 0 or file_size_i64 != @sizeOf(ExpertOrderFile)) {
+            tiger.print_stderr("[qwen4_order] Size mismatch in {s}; ignoring\n", .{std.mem.span(path_z)});
+            return null;
+        }
+        if (!tiger.read_file_exact(fh, std.mem.asBytes(out_file))) return null;
+        if (!std.mem.eql(u8, &out_file.magic, &expert_order_magic) or
+            out_file.version != expert_order_version or
+            out_file.layer_count != q4c.layer_count or
+            out_file.expert_count != q4c.expert_count or
+            compute_expert_order_checksum(out_file) != out_file.checksum)
+        {
+            tiger.print_stderr("[qwen4_order] Header/checksum mismatch in {s}; ignoring\n", .{std.mem.span(path_z)});
+            return null;
+        }
+        // Validate every layer is a strict permutation of [0..expert_count).
+        for (0..q4c.layer_count) |l| {
+            var seen: [q4c.expert_count]bool = @splat(false);
+            for (0..q4c.expert_count) |r| {
+                const eid = out_file.order[l][r];
+                if (eid >= q4c.expert_count or seen[eid]) {
+                    tiger.print_stderr("[qwen4_order] Invalid permutation at layer {d} in {s}; ignoring\n", .{ l, std.mem.span(path_z) });
+                    return null;
+                }
+                seen[eid] = true;
+            }
+        }
+        const ranked_cov = expert_order_coverage_pct(out_file, vpl, true);
+        const raw_cov = expert_order_coverage_pct(out_file, vpl, false);
+        tiger.print_stdout("[qwen4_order] Pre-seeding VRAM top-{d} from expert_order.bin (cal_tok={d}, cal_cov={d:.1}% vs raw [0..{d}) {d:.1}%)\n", .{
+            vpl, out_file.total_tokens, ranked_cov, vpl, raw_cov,
+        });
+        return &out_file.order;
     }
 
     // ---- Pre-Packed `.squid` Fast-Load Binary Cache (v2: per-row FP8 GDN/QSA/HC dense) ----
@@ -1185,8 +1366,10 @@ pub const Qwen4ModelWeights = struct {
             self.arena.total_reserved_bytes += alloc_sz;
         }
 
-        // 2. Allocate dynamic LRU expert pools (VRAM + pinned DDR5)
-        self.experts.init(ctx, vpl);
+        // 2. Allocate dynamic LRU expert pools (VRAM + pinned DDR5), pre-seeded from expert_order.bin if present
+        var exp_order_file: ExpertOrderFile = undefined;
+        const initial_order = self.maybe_load_expert_order(model_dir, vpl, &exp_order_file);
+        self.experts.init(ctx, vpl, initial_order);
 
         // 3. Stream embed_tokens (0.95 GiB) directly into pinned DDR5 (zero extra copy!)
         self.host_embed_buf = ctx.create_host_buffer(hdr.embed_bytes, false, true);
@@ -1253,73 +1436,126 @@ pub const Qwen4ModelWeights = struct {
             }
         }
 
-        // 6. Stream all 40 layers x 256 pre-interleaved experts sequentially!
-        //    - [0..vpl): overlapped ReadFile -> stage[cur] -> coalesced vkCmdCopyBuffer into VRAM slabs
-        //    - [vpl..256): ReadFile DIRECTLY into pinned DDR5 host_slabs (zero copy, zero GPU submit!)
+        // 6. Stream all 40 layers x 256 pre-interleaved experts sequentially (zero seeks!):
+        //    - VRAM-assigned experts: run-coalesced ReadFile -> stage[cur] -> coalesced vkCmdCopyBuffer into VRAM slabs
+        //    - DDR5-assigned experts: run-coalesced ReadFile DIRECTLY into pinned DDR5 host_slabs (zero copy, zero GPU submit!)
         tiger.assert(tiger.seek_file(fh, hdr.experts_offset));
         const max_vbatch: u32 = @intCast(stage_bytes / q4c.expert_slot_bytes); // 40 experts/batch
+        tiger.assert(max_vbatch > 0 and max_vbatch <= 64);
+
+        const StageCopy = struct {
+            dst_buf: vk.VkBuffer = vk.VK_NULL_HANDLE,
+            dst_off: u64 = 0,
+        };
+        var vbatch: [64]StageCopy = @splat(.{});
+        var vbatch_len: u32 = 0;
+
         var l: u32 = 0;
         while (l < q4c.layer_count) : (l += 1) {
-            // VRAM portion: [0..vpl)
             var e: u32 = 0;
-            while (e < vpl) {
-                const cur = slot_idx & 1;
-                if (in_flight[cur]) {
-                    const fs = [_]vk.VkFence{fences[cur]};
-                    tiger.assert_vk(ctx.vkWaitForFences(ctx.device, 1, &fs, vk.VK_TRUE, std.math.maxInt(u64)));
-                    in_flight[cur] = false;
-                }
-                const cnt = @min(max_vbatch, vpl - e);
-                const rbytes: usize = @intCast(@as(u64, cnt) * q4c.expert_slot_bytes);
-                tiger.assert(tiger.read_file_exact(fh, stages[cur].mapped.?[0..rbytes]));
-
-                const fs = [_]vk.VkFence{fences[cur]};
-                tiger.assert_vk(ctx.vkResetFences(ctx.device, 1, &fs));
-                const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-                tiger.assert_vk(ctx.vkResetCommandBuffer(cmds[cur], 0));
-                tiger.assert_vk(ctx.vkBeginCommandBuffer(cmds[cur], &bi));
-
-                // Coalesce consecutive experts sharing the same VRAM slab into 1-2 vkCmdCopyBuffer calls!
-                var k: u32 = 0;
-                while (k < cnt) {
-                    const loc0 = self.experts.slot_loc_of(l, e + k);
+            while (e < q4c.expert_count) {
+                if (!self.experts.is_in_vram[l][e]) {
+                    const loc0 = self.experts.slot_loc_of(l, e);
                     var run: u32 = 1;
-                    while (k + run < cnt) {
-                        const loc_n = self.experts.slot_loc_of(l, e + k + run);
+                    while (e + run < q4c.expert_count and !self.experts.is_in_vram[l][e + run]) {
+                        const loc_n = self.experts.slot_loc_of(l, e + run);
                         if (loc_n.buf != loc0.buf or loc_n.offset != loc0.offset + @as(u64, run) * q4c.expert_slot_bytes) break;
                         run += 1;
                     }
-                    const reg = [_]vk.VkBufferCopy{.{
-                        .srcOffset = @as(u64, k) * q4c.expert_slot_bytes,
-                        .dstOffset = loc0.offset,
-                        .size = @as(u64, run) * q4c.expert_slot_bytes,
-                    }};
-                    ctx.vkCmdCopyBuffer(cmds[cur], stages[cur].buffer, loc0.buf, 1, &reg);
-                    k += run;
-                }
+                    const rbytes: usize = @intCast(@as(u64, run) * q4c.expert_slot_bytes);
+                    tiger.assert(tiger.read_file_exact(fh, loc0.mapped.?[0..rbytes]));
+                    e += run;
+                } else {
+                    const cur = slot_idx & 1;
+                    if (vbatch_len == 0 and in_flight[cur]) {
+                        const fs = [_]vk.VkFence{fences[cur]};
+                        tiger.assert_vk(ctx.vkWaitForFences(ctx.device, 1, &fs, vk.VK_TRUE, std.math.maxInt(u64)));
+                        in_flight[cur] = false;
+                    }
+                    const space = max_vbatch - vbatch_len;
+                    var run: u32 = 1;
+                    while (run < space and e + run < q4c.expert_count and self.experts.is_in_vram[l][e + run]) : (run += 1) {}
+                    const stage_off: usize = @intCast(@as(u64, vbatch_len) * q4c.expert_slot_bytes);
+                    const rbytes: usize = @intCast(@as(u64, run) * q4c.expert_slot_bytes);
+                    tiger.assert(tiger.read_file_exact(fh, stages[cur].mapped.?[stage_off .. stage_off + rbytes]));
 
-                tiger.assert_vk(ctx.vkEndCommandBuffer(cmds[cur]));
-                const cb_arr = [_]vk.VkCommandBuffer{cmds[cur]};
-                const sub = [_]vk.VkSubmitInfo{.{ .commandBufferCount = 1, .pCommandBuffers = &cb_arr }};
-                tiger.assert_vk(ctx.vkQueueSubmit(ctx.queue, 1, &sub, fences[cur]));
-                in_flight[cur] = true;
-                slot_idx += 1;
-                e += cnt;
+                    var k: u32 = 0;
+                    while (k < run) : (k += 1) {
+                        const loc = self.experts.slot_loc_of(l, e + k);
+                        vbatch[vbatch_len + k] = .{ .dst_buf = loc.buf, .dst_off = loc.offset };
+                    }
+                    vbatch_len += run;
+                    e += run;
+
+                    if (vbatch_len == max_vbatch) {
+                        const fs = [_]vk.VkFence{fences[cur]};
+                        tiger.assert_vk(ctx.vkResetFences(ctx.device, 1, &fs));
+                        const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+                        tiger.assert_vk(ctx.vkResetCommandBuffer(cmds[cur], 0));
+                        tiger.assert_vk(ctx.vkBeginCommandBuffer(cmds[cur], &bi));
+
+                        var bi_k: u32 = 0;
+                        while (bi_k < vbatch_len) {
+                            const c0 = vbatch[bi_k];
+                            var crun: u32 = 1;
+                            while (bi_k + crun < vbatch_len) {
+                                const cn = vbatch[bi_k + crun];
+                                if (cn.dst_buf != c0.dst_buf or cn.dst_off != c0.dst_off + @as(u64, crun) * q4c.expert_slot_bytes) break;
+                                crun += 1;
+                            }
+                            const reg = [_]vk.VkBufferCopy{.{
+                                .srcOffset = @as(u64, bi_k) * q4c.expert_slot_bytes,
+                                .dstOffset = c0.dst_off,
+                                .size = @as(u64, crun) * q4c.expert_slot_bytes,
+                            }};
+                            ctx.vkCmdCopyBuffer(cmds[cur], stages[cur].buffer, c0.dst_buf, 1, &reg);
+                            bi_k += crun;
+                        }
+
+                        tiger.assert_vk(ctx.vkEndCommandBuffer(cmds[cur]));
+                        const cb_arr = [_]vk.VkCommandBuffer{cmds[cur]};
+                        const sub = [_]vk.VkSubmitInfo{.{ .commandBufferCount = 1, .pCommandBuffers = &cb_arr }};
+                        tiger.assert_vk(ctx.vkQueueSubmit(ctx.queue, 1, &sub, fences[cur]));
+                        in_flight[cur] = true;
+                        slot_idx += 1;
+                        vbatch_len = 0;
+                    }
+                }
+            }
+        }
+        if (vbatch_len > 0) {
+            const cur = slot_idx & 1;
+            const fs = [_]vk.VkFence{fences[cur]};
+            tiger.assert_vk(ctx.vkResetFences(ctx.device, 1, &fs));
+            const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+            tiger.assert_vk(ctx.vkResetCommandBuffer(cmds[cur], 0));
+            tiger.assert_vk(ctx.vkBeginCommandBuffer(cmds[cur], &bi));
+
+            var bi_k: u32 = 0;
+            while (bi_k < vbatch_len) {
+                const c0 = vbatch[bi_k];
+                var crun: u32 = 1;
+                while (bi_k + crun < vbatch_len) {
+                    const cn = vbatch[bi_k + crun];
+                    if (cn.dst_buf != c0.dst_buf or cn.dst_off != c0.dst_off + @as(u64, crun) * q4c.expert_slot_bytes) break;
+                    crun += 1;
+                }
+                const reg = [_]vk.VkBufferCopy{.{
+                    .srcOffset = @as(u64, bi_k) * q4c.expert_slot_bytes,
+                    .dstOffset = c0.dst_off,
+                    .size = @as(u64, crun) * q4c.expert_slot_bytes,
+                }};
+                ctx.vkCmdCopyBuffer(cmds[cur], stages[cur].buffer, c0.dst_buf, 1, &reg);
+                bi_k += crun;
             }
 
-            // Cold pinned-DDR5 portion: [vpl..256) -> ReadFile DIRECTLY into host_slabs!
-            while (e < q4c.expert_count) {
-                const loc0 = self.experts.slot_loc_of(l, e);
-                var run: u32 = 1;
-                while (e + run < q4c.expert_count) {
-                    const loc_n = self.experts.slot_loc_of(l, e + run);
-                    if (loc_n.buf != loc0.buf or loc_n.offset != loc0.offset + @as(u64, run) * q4c.expert_slot_bytes) break;
-                    run += 1;
-                }
-                const rbytes: usize = @intCast(@as(u64, run) * q4c.expert_slot_bytes);
-                tiger.assert(tiger.read_file_exact(fh, loc0.mapped.?[0..rbytes]));
-                e += run;
-            }
+            tiger.assert_vk(ctx.vkEndCommandBuffer(cmds[cur]));
+            const cb_arr = [_]vk.VkCommandBuffer{cmds[cur]};
+            const sub = [_]vk.VkSubmitInfo{.{ .commandBufferCount = 1, .pCommandBuffers = &cb_arr }};
+            tiger.assert_vk(ctx.vkQueueSubmit(ctx.queue, 1, &sub, fences[cur]));
+            in_flight[cur] = true;
+            slot_idx += 1;
+            vbatch_len = 0;
         }
 
         // Wait for final in-flight GPU uploads before finishing!

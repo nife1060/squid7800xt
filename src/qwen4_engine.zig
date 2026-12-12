@@ -2445,6 +2445,22 @@ pub const Qwen4Engine = struct {
         self.prefill_range(padded, 0, n_pad, &prev2, &prev1, &pos, false, .{});
     }
 
+    /// Runs super-chunk prefill over `tokens` without computing the final LM head (used by
+    /// `calibrate-experts` to record per-layer routed expert frequencies at full prefill speed).
+    pub fn prefill_only(self: *Qwen4Engine, tokens: []const i32) void {
+        if (tokens.len == 0) return;
+        tiger.assert(tokens.len < self.ctx_cap);
+        self.reset_state();
+        self.ctrl.sample_inv_temp = 0.0;
+        self.ctrl.vis_embed_base = 0;
+        self.ctrl.mrope_active = 0;
+        self.lookup_idx.reset();
+        var prev2: i32 = q4c.pad_token_id;
+        var prev1: i32 = q4c.pad_token_id;
+        var pos: i32 = 0;
+        self.prefill_range(tokens, 0, tokens.len, &prev2, &prev1, &pos, false, .{});
+    }
+
     /// Teacher-forced full-vocab logit scoring over `tokens` in B=8 chunks (exact decode numerics).
     pub fn score_tokens(self: *Qwen4Engine, tokens: []const i32, on_row: ScoreRowFn, cb_ctx: ?*anyopaque) void {
         const V: u64 = q4c.vocab_size;

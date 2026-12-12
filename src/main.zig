@@ -380,9 +380,10 @@ pub fn main() void {
         return;
     }
 
-    if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "dflashcheck") or std.mem.eql(u8, subcmd, "sccheck") or std.mem.eql(u8, subcmd, "score") or std.mem.eql(u8, subcmd, "kld")) {
+    if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "dflashcheck") or std.mem.eql(u8, subcmd, "sccheck") or std.mem.eql(u8, subcmd, "score") or std.mem.eql(u8, subcmd, "kld") or std.mem.eql(u8, subcmd, "calibrate-experts")) {
         const is_score = std.mem.eql(u8, subcmd, "score");
         const is_kld = std.mem.eql(u8, subcmd, "kld");
+        const is_cal = std.mem.eql(u8, subcmd, "calibrate-experts");
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
         var prompt_text: []const u8 = "Write a Python LRU cache with tests.";
@@ -413,6 +414,7 @@ pub fn main() void {
         var draft_model_dir: []const u8 = "";
         var no_squid_cache: bool = false;
         var save_squid_cache: bool = false;
+        var no_expert_order: bool = false;
         var preload_vision: bool = false;
         var no_vision: bool = false;
         var image_paths: [8][]const u8 = undefined;
@@ -497,6 +499,8 @@ pub fn main() void {
                 no_squid_cache = true;
             } else if (std.mem.eql(u8, flag, "--save-cache")) {
                 save_squid_cache = true;
+            } else if (std.mem.eql(u8, flag, "--no-expert-order")) {
+                no_expert_order = true;
             } else if (std.mem.eql(u8, flag, "--vision")) {
                 preload_vision = true;
             } else if (std.mem.eql(u8, flag, "--no-vision")) {
@@ -530,6 +534,10 @@ pub fn main() void {
                 }
                 mtp = 0;
             }
+            if (is_cal) {
+                mtp = 0;
+                if (score_tokens_path.len == 0) score_tokens_path = "eval/out/kld_ref_ctx5120_every1.qkld";
+            }
             var qtok: qwen4_tokenizer.Qwen4Tokenizer = .{};
             tiger.assert(qtok.load(model_dir));
             defer qtok.deinit();
@@ -546,6 +554,7 @@ pub fn main() void {
             const want_dflash = resolved_draft != null;
 
             var qw: qwen4_weights.Qwen4ModelWeights = .{};
+            qw.use_expert_order = !no_expert_order;
             const vram_exp_override: ?u32 = if (expert_tier) |hi| (qwen4_constants.expert_count - @min(hi, qwen4_constants.expert_count)) else null;
             const rt_reserve = qwen4_engine.Qwen4Engine.estimate_runtime_vram_bytes(ctx_len, kv_format, want_dflash);
             tiger.assert(qw.load_opts(&ctx, model_dir, vram_exp_override, rt_reserve, !no_squid_cache, save_squid_cache));
@@ -598,6 +607,15 @@ pub fn main() void {
             }
             if (std.mem.eql(u8, subcmd, "longctx")) {
                 qeng.bench_longctx(&qtok);
+                return;
+            }
+            if (is_cal) {
+                var default_out_buf: [600]u8 = undefined;
+                const cal_out: []const u8 = if (score_out_path.len > 0)
+                    score_out_path
+                else
+                    std.mem.span(tiger.format_path_z(&default_out_buf, model_dir, qwen4_weights.Qwen4ModelWeights.expert_order_filename));
+                score_mod.run_qwen4_calibrate_experts(&qeng, score_tokens_path, cal_out);
                 return;
             }
             if (is_kld) {

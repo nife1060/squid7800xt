@@ -13,6 +13,7 @@ const engine_mod = @import("engine.zig");
 const q4c = @import("qwen4_constants.zig");
 const q4e = @import("qwen4_engine.zig");
 const q4t = @import("qwen4_tokenizer.zig");
+const q4w = @import("qwen4_weights.zig");
 const tiger = @import("tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 
@@ -437,4 +438,104 @@ fn on_row_kld_bounded(cb_ctx: ?*anyopaque, pos: usize, logits: []const f32) void
     const kb: *const KldBounded = @ptrCast(@alignCast(cb_ctx.?));
     if (pos + 1 >= kb.len) return; // padded rows (and their row_off entries) do not exist
     on_row_kld(@ptrCast(kb.c), pos, logits);
+}
+
+// ---------------------------------------------------------------- Track 1: Expert frequency calibration
+//
+// Sweeps a QKLD corpus through super-chunk prefill (no LM head) to record exact per-layer
+// routed expert activation frequencies and writes `<model_dir>/expert_order.bin` for zero-cost
+// static VRAM pre-seeding at load time.
+
+pub fn run_qwen4_calibrate_experts(eng: *q4e.Qwen4Engine, ref_path: []const u8, out_path: []const u8) void {
+    const raw = read_text_file(ref_path);
+    defer tiger.free_host_slice(u8, raw);
+    if (raw.len < 32 or !std.mem.eql(u8, raw[0..4], "QKLD") or std.mem.readInt(u32, raw[4..8], .little) != 1) {
+        tiger.print_stderr("[cal] {s} is not a QKLD v1 file (run eval/kld.py prepare)\n", .{ref_path});
+        std.process.exit(1);
+    }
+    const n_conv: usize = @intCast(std.mem.readInt(u64, raw[8..16], .little));
+    const n_tok: usize = @intCast(std.mem.readInt(u64, raw[16..24], .little));
+    const n_ids: usize = @intCast(std.mem.readInt(u64, raw[24..32], .little));
+    var off: usize = 32;
+    const conv_off: []const i64 = @alignCast(std.mem.bytesAsSlice(i64, raw[off..][0 .. 8 * (n_conv + 1)]));
+    off += 8 * (n_conv + 1);
+    off += 8 * (n_tok + 1); // skip row_off
+    const tokens: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, raw[off..][0 .. 4 * n_tok]));
+    off += 4 * n_tok;
+    tiger.assert(off + 4 * n_ids == raw.len);
+    for (tokens) |t| tiger.assert(t >= 0 and t < q4c.vocab_size);
+
+    tiger.print_stdout("[cal] Calibrating expert frequencies over {d} conversations ({d} tokens) from {s}\n", .{ n_conv, n_tok, ref_path });
+
+    var counts: [q4c.layer_count][q4c.expert_count]u64 = @splat(@splat(0));
+    eng.weights.experts.freq_counts = &counts;
+    eng.weights.experts.freq_tokens = 0;
+    defer eng.weights.experts.freq_counts = null;
+
+    const t0 = tiger.clock_monotonic_ns();
+    var skipped: usize = 0;
+    for (0..n_conv) |ci| {
+        const a: usize = @intCast(conv_off[ci]);
+        const b: usize = @intCast(conv_off[ci + 1]);
+        const conv = tokens[a..b];
+        if (conv.len >= eng.ctx_cap) {
+            skipped += 1;
+            continue;
+        }
+        eng.prefill_only(conv);
+        if ((ci + 1) % 4 == 0) {
+            eng.weights.experts.flush_promotions(eng.ctx, 2, 64);
+        }
+        if ((ci + 1) % 25 == 0 or ci + 1 == n_conv) {
+            const secs = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1e9;
+            const tps = @as(f64, @floatFromInt(eng.weights.experts.freq_tokens)) / @max(secs, 0.001);
+            tiger.print_stdout("[cal] {d}/{d} convs  tokens={d}  {d:.1} tok/s  {d:.1}s\n", .{
+                ci + 1, n_conv, eng.weights.experts.freq_tokens, tps, secs,
+            });
+        }
+    }
+    const total_tokens = eng.weights.experts.freq_tokens;
+    tiger.assert(total_tokens > 0);
+    if (skipped > 0) {
+        tiger.print_stdout("[cal] Skipped {d} conversations exceeding --ctx {d}\n", .{ skipped, eng.ctx_cap });
+    }
+
+    const order_file = q4w.Qwen4ModelWeights.build_expert_order_file(&counts, total_tokens);
+    tiger.assert(q4w.Qwen4ModelWeights.save_expert_order_file(out_path, &order_file));
+
+    // Print coverage curve across common RX 7800 XT VRAM capacities (and per-layer min/max at K=162).
+    const ks = [_]u32{ 128, 150, 162, 164, 167, 192, 205 };
+    tiger.print_stdout("[cal] Wrote {s} ({d} bytes, {d} tokens, {d} expert activations)\n", .{
+        out_path, @sizeOf(q4w.Qwen4ModelWeights.ExpertOrderFile), total_tokens, total_tokens * q4c.layer_count * q4c.top_k_experts,
+    });
+    tiger.print_stdout("[cal] Static VRAM coverage (frequency-sorted vs arbitrary [0..K)):\n", .{});
+    for (ks) |k| {
+        const cov_sorted = q4w.Qwen4ModelWeights.expert_order_coverage_pct(&order_file, k, true);
+        const cov_raw = q4w.Qwen4ModelWeights.expert_order_coverage_pct(&order_file, k, false);
+        tiger.print_stdout("  top-{d: >3}/256: {d: >5.2}%  (vs raw [0..{d}): {d: >5.2}%, gain +{d:.2} pp)\n", .{
+            k, cov_sorted, k, cov_raw, cov_sorted - cov_raw,
+        });
+    }
+    var min_cov: f64 = 100.0;
+    var max_cov: f64 = 0.0;
+    var min_l: usize = 0;
+    var max_l: usize = 0;
+    for (0..q4c.layer_count) |l| {
+        var l_tot: u64 = 0;
+        var l_cov: u64 = 0;
+        for (0..q4c.expert_count) |e| l_tot += order_file.counts[l][e];
+        for (0..162) |r| l_cov += order_file.counts[l][order_file.order[l][r]];
+        const pct = 100.0 * @as(f64, @floatFromInt(l_cov)) / @as(f64, @floatFromInt(@max(l_tot, 1)));
+        if (pct < min_cov) {
+            min_cov = pct;
+            min_l = l;
+        }
+        if (pct > max_cov) {
+            max_cov = pct;
+            max_l = l;
+        }
+    }
+    tiger.print_stdout("[cal] Per-layer top-162 coverage range: min={d:.2}% (L{d}) .. max={d:.2}% (L{d})\n", .{
+        min_cov, min_l, max_cov, max_l,
+    });
 }
