@@ -380,7 +380,7 @@ pub fn main() void {
         return;
     }
 
-    if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "dflashcheck") or std.mem.eql(u8, subcmd, "sccheck") or std.mem.eql(u8, subcmd, "score") or std.mem.eql(u8, subcmd, "kld") or std.mem.eql(u8, subcmd, "calibrate-experts")) {
+    if (std.mem.eql(u8, subcmd, "generate") or std.mem.eql(u8, subcmd, "bench") or std.mem.eql(u8, subcmd, "profile") or std.mem.eql(u8, subcmd, "serve") or std.mem.eql(u8, subcmd, "longctx") or std.mem.eql(u8, subcmd, "prefixcheck") or std.mem.eql(u8, subcmd, "attncheck") or std.mem.eql(u8, subcmd, "dflashcheck") or std.mem.eql(u8, subcmd, "sccheck") or std.mem.eql(u8, subcmd, "score") or std.mem.eql(u8, subcmd, "kld") or std.mem.eql(u8, subcmd, "calibrate-experts")) {
         const is_score = std.mem.eql(u8, subcmd, "score");
         const is_kld = std.mem.eql(u8, subcmd, "kld");
         const is_cal = std.mem.eql(u8, subcmd, "calibrate-experts");
@@ -607,6 +607,10 @@ pub fn main() void {
             }
             if (std.mem.eql(u8, subcmd, "longctx")) {
                 qeng.bench_longctx(&qtok);
+                return;
+            }
+            if (std.mem.eql(u8, subcmd, "prefixcheck")) {
+                qeng.verify_prefix_cache(&qtok);
                 return;
             }
             if (is_cal) {

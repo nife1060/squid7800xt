@@ -118,6 +118,8 @@ pub const VK_ACCESS_MEMORY_WRITE_BIT: u32 = 0x00010000;
 pub const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: u64 = 0x00000800;
 pub const VK_PIPELINE_STAGE_2_COPY_BIT: u64 = 0x100000000;
 pub const VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT: u64 = 0x00010000;
+pub const VK_ACCESS_2_TRANSFER_READ_BIT: u64 = 0x00000800;
+pub const VK_ACCESS_2_TRANSFER_WRITE_BIT: u64 = 0x00001000;
 pub const VK_ACCESS_2_SHADER_STORAGE_READ_BIT: u64 = 0x200000000;
 pub const VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT: u64 = 0x400000000;
 pub const VK_ACCESS_2_MEMORY_READ_BIT: u64 = 0x00008000;
@@ -1144,6 +1146,20 @@ pub const Context = struct {
             .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        }};
+        const dep: VkDependencyInfo = .{
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &mb,
+        };
+        self.vkCmdPipelineBarrier2(cmd, &dep);
+    }
+
+    pub fn cmd_transfer_barrier(self: *const Context, cmd: VkCommandBuffer) void {
+        const mb = [_]VkMemoryBarrier2{.{
+            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
         }};
         const dep: VkDependencyInfo = .{
             .memoryBarrierCount = 1,

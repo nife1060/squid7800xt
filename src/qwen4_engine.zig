@@ -419,14 +419,23 @@ const Qwen4Pipelines = struct {
     }
 };
 
+pub const max_prefix_slots: usize = 12;
+pub const prefix_kv_max_tokens: u32 = 32768;
+
 const Q4PrefixCheckpoint = struct {
     valid: bool = false,
+    has_kv: bool = false,
     pos: u32 = 0,
     prev2: i32 = q4c.pad_token_id,
     prev1: i32 = q4c.pad_token_id,
     rope_delta: i32 = 0,
-    state_ram: []u8 = &.{}, // host copy of state_buf (~63.1 MiB)
-    df_kv_ram: []u8 = &.{}, // host copy of dflash.kv_buf (10.0 MiB when DFlash2 loaded)
+    mm_hash: u64 = 0,
+    first_vis_pos: u32 = std.math.maxInt(u32),
+    last_used_tick: u64 = 0,
+    tokens: []i32 = &.{}, // exact prefix token IDs [0..pos) (lazily allocated/resized)
+    state_ram: []u8 = &.{}, // host copy of state_buf (~63.1 MiB, lazily allocated)
+    df_kv_ram: []u8 = &.{}, // host copy of dflash.kv_buf (10.0 MiB when DFlash2 loaded, lazily allocated)
+    kv_ram: []u8 = &.{}, // tight-packed QSA K+V+IdxK snapshot for [0..pos) (7.04 KiB/tok Q4_1)
 };
 
 pub const Q4PrefixCache = struct {
@@ -439,8 +448,11 @@ pub const Q4PrefixCache = struct {
     gpu_live_prev2: i32 = q4c.pad_token_id,
     gpu_live_prev1: i32 = q4c.pad_token_id,
     gpu_live_rope_delta: i32 = 0,
+    lru_tick: u64 = 0,
+    hits: u64 = 0,
+    evictions: u64 = 0,
     stage_buf: vk.GpuBuffer = .{}, // 16 MiB cached host staging for fast D2H & H2D
-    checkpoints: [3]Q4PrefixCheckpoint = .{ .{}, .{}, .{} },
+    checkpoints: [max_prefix_slots]Q4PrefixCheckpoint = @splat(.{}),
 };
 
 pub const Qwen4Engine = struct {
@@ -472,10 +484,13 @@ pub const Qwen4Engine = struct {
     ple_conv_state: u64 = 0,
     qsa_idx_tail: [q4c.qsa_layer_count]u64 = @splat(0),
 
-    // QSA KV & Indexer K caches
+    // QSA KV & Indexer K caches (with arena allocations for O(1) batched prefix snapshot/restore)
     qsa_k_cache: [q4c.qsa_layer_count]u64 = @splat(0),
     qsa_v_cache: [q4c.qsa_layer_count]u64 = @splat(0),
     qsa_idx_k_cache: [q4c.qsa_layer_count]u64 = @splat(0),
+    qsa_k_alloc: [q4c.qsa_layer_count]vram_arena.Allocation = @splat(.{}),
+    qsa_v_alloc: [q4c.qsa_layer_count]vram_arena.Allocation = @splat(.{}),
+    qsa_idx_k_alloc: [q4c.qsa_layer_count]vram_arena.Allocation = @splat(.{}),
 
     // Scratch activation buffers (B <= 8)
     hyper: u64 = 0,
@@ -819,9 +834,12 @@ pub const Qwen4Engine = struct {
         const kv_pair_bytes: u64 = @as(u64, q4c.kv_head_count) * self.ctx_cap * slot_bytes;
         const idx_k_bytes: u64 = @as(u64, self.ctx_cap / 4) * q4c.idx_head_dim * 2;
         for (0..q4c.qsa_layer_count) |q| {
-            self.qsa_k_cache[q] = self.rt_arena.alloc_addr(kv_pair_bytes);
-            self.qsa_v_cache[q] = self.rt_arena.alloc_addr(kv_pair_bytes);
-            self.qsa_idx_k_cache[q] = self.rt_arena.alloc_addr(idx_k_bytes);
+            self.qsa_k_alloc[q] = self.rt_arena.alloc(kv_pair_bytes);
+            self.qsa_v_alloc[q] = self.rt_arena.alloc(kv_pair_bytes);
+            self.qsa_idx_k_alloc[q] = self.rt_arena.alloc(idx_k_bytes);
+            self.qsa_k_cache[q] = self.qsa_k_alloc[q].addr;
+            self.qsa_v_cache[q] = self.qsa_v_alloc[q].addr;
+            self.qsa_idx_k_cache[q] = self.qsa_idx_k_alloc[q].addr;
         }
 
         // Scratch buffers (B_max = 64 for WMMA prefill!)
@@ -932,27 +950,24 @@ pub const Qwen4Engine = struct {
         }
         self.re_record_all();
 
-        // Pre-allocate 3-slot Host-RAM Prefix State Cache (Slot 0: system/tools, Slot 1: 2K boundary, Slot 2: prefill end)
+        // Initialize 12-slot Host-RAM Prefix State LRU Pool (slots lazily allocate host RAM on first save, 0 VRAM!)
         self.prefix_cache.session_tokens = tiger.alloc_host_zeroed(i32, self.ctx_cap);
-        self.prefix_cache.stage_buf = ctx.create_host_buffer(16 * 1024 * 1024, true, true);
+        self.prefix_cache.stage_buf = ctx.try_create_host_buffer(16 * 1024 * 1024, true, true) orelse
+            ctx.try_create_host_buffer(8 * 1024 * 1024, true, true) orelse
+            ctx.create_host_buffer(4 * 1024 * 1024, true, true);
         {
             var ss_env: [8]u8 = undefined;
             self.spec_stats.enabled = tiger.GetEnvironmentVariableA("SQUID_SPEC_STATS", &ss_env, ss_env.len) > 0 and ss_env[0] == '1';
         }
         const df_kv_bytes: usize = if (self.dflash) |df| @intCast(df.kv_buf.size) else 0;
-        for (&self.prefix_cache.checkpoints) |*cp| {
-            cp.state_ram = tiger.alloc_host_zeroed(u8, @intCast(self.state_buf.size));
-            if (df_kv_bytes > 0) {
-                cp.df_kv_ram = tiger.alloc_host_zeroed(u8, df_kv_bytes);
-            }
-        }
 
-        tiger.print_stdout("[qwen4_eng] Runtime VRAM={d:.2} GiB (state={d:.1} MiB, ctx={d}, QSA={s} KV + Top512 Indexer{s}) | PrefixCache=3x{d:.1} MiB RAM\n", .{
+        tiger.print_stdout("[qwen4_eng] Runtime VRAM={d:.2} GiB (state={d:.1} MiB, ctx={d}, QSA={s} KV + Top512 Indexer{s}) | PrefixCache={d}xLRU ({d:.1} MiB/slot + QSA KV lazy RAM)\n", .{
             @as(f64, @floatFromInt(self.rt_arena.total_reserved_bytes + self.state_buf.size)) / (1024.0 * 1024.0 * 1024.0),
             @as(f64, @floatFromInt(self.state_buf.size)) / (1024.0 * 1024.0),
             self.ctx_cap,
             if (self.kv_format == .bf16) "BF16" else "Q4_1",
             if (self.dflash != null) " + DFlash2" else "",
+            max_prefix_slots,
             @as(f64, @floatFromInt(self.state_buf.size + df_kv_bytes)) / (1024.0 * 1024.0),
         });
     }
@@ -1048,8 +1063,10 @@ pub const Qwen4Engine = struct {
             tiger.free_host_slice(i32, self.prefix_cache.session_tokens);
         }
         for (&self.prefix_cache.checkpoints) |*cp| {
+            if (cp.tokens.len > 0) tiger.free_host_slice(i32, cp.tokens);
             if (cp.state_ram.len > 0) tiger.free_host_slice(u8, cp.state_ram);
             if (cp.df_kv_ram.len > 0) tiger.free_host_slice(u8, cp.df_kv_ram);
+            if (cp.kv_ram.len > 0) tiger.free_host_slice(u8, cp.kv_ram);
         }
         self.* = .{};
     }
@@ -1064,8 +1081,12 @@ pub const Qwen4Engine = struct {
         self.prefix_cache.gpu_live_rope_delta = 0;
         for (&self.prefix_cache.checkpoints) |*cp| {
             cp.valid = false;
+            cp.has_kv = false;
             cp.pos = 0;
             cp.rope_delta = 0;
+            cp.mm_hash = 0;
+            cp.first_vis_pos = std.math.maxInt(u32);
+            cp.last_used_tick = 0;
         }
     }
 
@@ -1126,28 +1147,271 @@ pub const Qwen4Engine = struct {
         }
     }
 
-    fn save_prefix_checkpoint(self: *Qwen4Engine, slot: usize, pos: u32, prev2: i32, prev1: i32, rope_delta: i32) void {
-        tiger.assert(slot < self.prefix_cache.checkpoints.len);
-        self.copy_gpu_to_host(self.state_buf, self.prefix_cache.checkpoints[slot].state_ram);
-        if (self.dflash) |df| {
-            if (df.kv_buf.buffer != vk.VK_NULL_HANDLE and self.prefix_cache.checkpoints[slot].df_kv_ram.len >= df.kv_buf.size) {
-                self.copy_gpu_to_host(df.kv_buf, self.prefix_cache.checkpoints[slot].df_kv_ram);
-            }
-        }
-        self.prefix_cache.checkpoints[slot].valid = true;
-        self.prefix_cache.checkpoints[slot].pos = pos;
-        self.prefix_cache.checkpoints[slot].prev2 = prev2;
-        self.prefix_cache.checkpoints[slot].prev1 = prev1;
-        self.prefix_cache.checkpoints[slot].rope_delta = rope_delta;
+    const QsaCopySpan = struct {
+        vram_buf: vk.VkBuffer,
+        vram_off: u64,
+        host_off: usize,
+        size: u64,
+    };
+
+    fn qsa_kv_snapshot_bytes(self: *const Qwen4Engine, pos: u32) usize {
+        const slot_bytes: u64 = if (self.kv_format == .bf16) (@as(u64, q4c.head_dim) * 2) else 160;
+        const k_head_bytes: u64 = @as(u64, pos) * slot_bytes;
+        const idx_bytes: u64 = @as(u64, pos / 4) * @as(u64, q4c.idx_head_dim) * 2;
+        return @intCast(@as(u64, q4c.qsa_layer_count) * (4 * k_head_bytes + idx_bytes));
     }
 
-    fn restore_prefix_checkpoint(self: *Qwen4Engine, slot: usize) void {
-        tiger.assert(slot < self.prefix_cache.checkpoints.len and self.prefix_cache.checkpoints[slot].valid);
-        self.copy_host_to_gpu(self.prefix_cache.checkpoints[slot].state_ram, self.state_buf);
-        if (self.dflash) |df| {
-            if (df.kv_buf.buffer != vk.VK_NULL_HANDLE and self.prefix_cache.checkpoints[slot].df_kv_ram.len >= df.kv_buf.size) {
-                self.copy_host_to_gpu(self.prefix_cache.checkpoints[slot].df_kv_ram, df.kv_buf);
+    fn exec_qsa_kv_spans(self: *const Qwen4Engine, spans: []const QsaCopySpan, host_buf: []u8, to_host: bool) void {
+        const stg = &self.prefix_cache.stage_buf;
+        if (stg.buffer == vk.VK_NULL_HANDLE or stg.mapped == null) return;
+        const cmd = self.ctx.imm_cmd;
+        const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+
+        const Entry = struct {
+            vram_buf: vk.VkBuffer,
+            vram_off: u64,
+            stg_off: u64,
+            host_off: usize,
+            size: u64,
+        };
+        var batch: [64]Entry = undefined;
+        var bcnt: usize = 0;
+        var stg_used: u64 = 0;
+
+        const flush_fn = struct {
+            fn run(ctx: *const vk.Context, c: vk.VkCommandBuffer, b_info: *const vk.VkCommandBufferBeginInfo, s: *const vk.GpuBuffer, items: []const Entry, hbuf: []u8, d2h: bool) void {
+                if (items.len == 0) return;
+                if (!d2h) {
+                    for (items) |e| {
+                        const sz: usize = @intCast(e.size);
+                        const so: usize = @intCast(e.stg_off);
+                        @memcpy(s.mapped.?[so .. so + sz], hbuf[e.host_off .. e.host_off + sz]);
+                    }
+                }
+                tiger.assert_vk(ctx.vkResetCommandBuffer(c, 0));
+                tiger.assert_vk(ctx.vkBeginCommandBuffer(c, b_info));
+                for (items) |e| {
+                    const region = [_]vk.VkBufferCopy{.{
+                        .srcOffset = if (d2h) e.vram_off else e.stg_off,
+                        .dstOffset = if (d2h) e.stg_off else e.vram_off,
+                        .size = e.size,
+                    }};
+                    if (d2h) {
+                        ctx.vkCmdCopyBuffer(c, e.vram_buf, s.buffer, 1, &region);
+                    } else {
+                        ctx.vkCmdCopyBuffer(c, s.buffer, e.vram_buf, 1, &region);
+                    }
+                }
+                tiger.assert_vk(ctx.vkEndCommandBuffer(c));
+                ctx.submit_and_wait(c);
+                if (d2h) {
+                    for (items) |e| {
+                        const sz: usize = @intCast(e.size);
+                        const so: usize = @intCast(e.stg_off);
+                        @memcpy(hbuf[e.host_off .. e.host_off + sz], s.mapped.?[so .. so + sz]);
+                    }
+                }
             }
+        }.run;
+
+        for (spans) |sp| {
+            var done: u64 = 0;
+            while (done < sp.size) {
+                if (stg_used == stg.size or bcnt == batch.len) {
+                    flush_fn(self.ctx, cmd, &bi, stg, batch[0..bcnt], host_buf, to_host);
+                    bcnt = 0;
+                    stg_used = 0;
+                }
+                const chunk: u64 = @min(sp.size - done, stg.size - stg_used);
+                batch[bcnt] = .{
+                    .vram_buf = sp.vram_buf,
+                    .vram_off = sp.vram_off + done,
+                    .stg_off = stg_used,
+                    .host_off = sp.host_off + @as(usize, @intCast(done)),
+                    .size = chunk,
+                };
+                bcnt += 1;
+                stg_used += chunk;
+                done += chunk;
+            }
+        }
+        flush_fn(self.ctx, cmd, &bi, stg, batch[0..bcnt], host_buf, to_host);
+    }
+
+    fn build_qsa_kv_spans(self: *const Qwen4Engine, saved_pos: u32, from_pos: u32, out_spans: *[q4c.qsa_layer_count * 5]QsaCopySpan) usize {
+        const slot_bytes: u64 = if (self.kv_format == .bf16) (@as(u64, q4c.head_dim) * 2) else 160;
+        const head_stride: u64 = @as(u64, self.ctx_cap) * slot_bytes;
+        const saved_k_head: u64 = @as(u64, saved_pos) * slot_bytes;
+        const saved_idx_bytes: u64 = @as(u64, saved_pos / 4) * @as(u64, q4c.idx_head_dim) * 2;
+        const layer_stride: usize = @intCast(4 * saved_k_head + saved_idx_bytes);
+
+        const kv_off_bytes: u64 = @as(u64, from_pos) * slot_bytes;
+        const kv_copy_bytes: u64 = if (saved_pos > from_pos) (@as(u64, saved_pos - from_pos) * slot_bytes) else 0;
+        const blk0: u64 = from_pos / 4;
+        const blk1: u64 = saved_pos / 4;
+        const idx_blk_bytes: u64 = @as(u64, q4c.idx_head_dim) * 2;
+        const idx_off_bytes: u64 = blk0 * idx_blk_bytes;
+        const idx_copy_bytes: u64 = if (blk1 > blk0) ((blk1 - blk0) * idx_blk_bytes) else 0;
+
+        var n: usize = 0;
+        for (0..q4c.qsa_layer_count) |q| {
+            const lbase: usize = q * layer_stride;
+            const ka = self.qsa_k_alloc[q];
+            const va = self.qsa_v_alloc[q];
+            const ia = self.qsa_idx_k_alloc[q];
+            const k_buf = self.rt_arena.slabs[ka.slab_idx].buffer;
+            const v_buf = self.rt_arena.slabs[va.slab_idx].buffer;
+            const i_buf = self.rt_arena.slabs[ia.slab_idx].buffer;
+
+            if (kv_copy_bytes > 0) {
+                for (0..2) |h| {
+                    out_spans[n] = .{
+                        .vram_buf = k_buf,
+                        .vram_off = ka.offset + @as(u64, h) * head_stride + kv_off_bytes,
+                        .host_off = lbase + h * @as(usize, @intCast(saved_k_head)) + @as(usize, @intCast(kv_off_bytes)),
+                        .size = kv_copy_bytes,
+                    };
+                    n += 1;
+                }
+                for (0..2) |h| {
+                    out_spans[n] = .{
+                        .vram_buf = v_buf,
+                        .vram_off = va.offset + @as(u64, h) * head_stride + kv_off_bytes,
+                        .host_off = lbase + (2 + h) * @as(usize, @intCast(saved_k_head)) + @as(usize, @intCast(kv_off_bytes)),
+                        .size = kv_copy_bytes,
+                    };
+                    n += 1;
+                }
+            }
+            if (idx_copy_bytes > 0) {
+                out_spans[n] = .{
+                    .vram_buf = i_buf,
+                    .vram_off = ia.offset + idx_off_bytes,
+                    .host_off = lbase + 4 * @as(usize, @intCast(saved_k_head)) + @as(usize, @intCast(idx_off_bytes)),
+                    .size = idx_copy_bytes,
+                };
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    fn checkpoint_matches_prefix(cp: *const Q4PrefixCheckpoint, prompt_ids: []const i32, mm_hash: u64, first_vis_pos: u32) bool {
+        if (!cp.valid or cp.pos == 0 or cp.pos > prompt_ids.len or cp.tokens.len < cp.pos) return false;
+        if (cp.mm_hash != mm_hash) {
+            const vis_lim = @min(cp.first_vis_pos, first_vis_pos);
+            if (cp.pos > vis_lim) return false;
+        }
+        return std.mem.eql(i32, cp.tokens[0..cp.pos], prompt_ids[0..cp.pos]);
+    }
+
+    fn save_prefix_checkpoint_lru(
+        self: *Qwen4Engine,
+        prompt_ids: []const i32,
+        pos: u32,
+        prev2: i32,
+        prev1: i32,
+        rope_delta: i32,
+        mm_hash: u64,
+        first_vis_pos: u32,
+        pinned_slot: ?usize,
+    ) void {
+        if (pos == 0 or pos > prompt_ids.len) return;
+        self.prefix_cache.lru_tick += 1;
+        const tick = self.prefix_cache.lru_tick;
+
+        // 1. Deduplicate: if an identical valid checkpoint already exists in the LRU pool, just touch it!
+        for (&self.prefix_cache.checkpoints) |*cp| {
+            if (cp.valid and cp.pos == pos and checkpoint_matches_prefix(cp, prompt_ids, mm_hash, first_vis_pos)) {
+                cp.last_used_tick = tick;
+                return;
+            }
+        }
+
+        // 2. Pick an empty slot, or evict the least-recently-used slot (never evicting pinned_slot!).
+        var slot: usize = 0;
+        var found_empty: bool = false;
+        var oldest_tick: u64 = std.math.maxInt(u64);
+        for (self.prefix_cache.checkpoints, 0..) |cp, si| {
+            if (pinned_slot != null and si == pinned_slot.?) continue;
+            if (!cp.valid) {
+                slot = si;
+                found_empty = true;
+                break;
+            }
+            if (cp.last_used_tick < oldest_tick) {
+                oldest_tick = cp.last_used_tick;
+                slot = si;
+            }
+        }
+        if (!found_empty) self.prefix_cache.evictions += 1;
+
+        var cp = &self.prefix_cache.checkpoints[slot];
+        // Lazy-allocate host RAM buffers for this slot on first use (0 extra VRAM!)
+        const state_bytes: usize = @intCast(self.state_buf.size);
+        if (cp.state_ram.len < state_bytes) {
+            if (cp.state_ram.len > 0) tiger.free_host_slice(u8, cp.state_ram);
+            cp.state_ram = tiger.alloc_host_zeroed(u8, state_bytes);
+        }
+        self.copy_gpu_to_host(self.state_buf, cp.state_ram);
+
+        if (self.dflash) |df| {
+            if (df.kv_buf.buffer != vk.VK_NULL_HANDLE) {
+                const df_bytes: usize = @intCast(df.kv_buf.size);
+                if (cp.df_kv_ram.len < df_bytes) {
+                    if (cp.df_kv_ram.len > 0) tiger.free_host_slice(u8, cp.df_kv_ram);
+                    cp.df_kv_ram = tiger.alloc_host_zeroed(u8, df_bytes);
+                }
+                self.copy_gpu_to_host(df.kv_buf, cp.df_kv_ram);
+            }
+        }
+
+        // Snapshot QSA KV + Indexer K for [0..pos) so branch switches are 100% self-contained & bit-exact!
+        if (pos <= prefix_kv_max_tokens) {
+            const need_kv = self.qsa_kv_snapshot_bytes(pos);
+            if (cp.kv_ram.len < need_kv) {
+                if (cp.kv_ram.len > 0) tiger.free_host_slice(u8, cp.kv_ram);
+                cp.kv_ram = tiger.alloc_host_zeroed(u8, need_kv);
+            }
+            var spans: [q4c.qsa_layer_count * 5]QsaCopySpan = undefined;
+            const n_sp = self.build_qsa_kv_spans(pos, 0, &spans);
+            self.exec_qsa_kv_spans(spans[0..n_sp], cp.kv_ram, true);
+            cp.has_kv = true;
+        } else {
+            cp.has_kv = false;
+        }
+
+        if (cp.tokens.len < pos) {
+            if (cp.tokens.len > 0) tiger.free_host_slice(i32, cp.tokens);
+            cp.tokens = tiger.alloc_host_zeroed(i32, pos);
+        }
+        @memcpy(cp.tokens[0..pos], prompt_ids[0..pos]);
+
+        cp.valid = true;
+        cp.pos = pos;
+        cp.prev2 = prev2;
+        cp.prev1 = prev1;
+        cp.rope_delta = rope_delta;
+        cp.mm_hash = mm_hash;
+        cp.first_vis_pos = first_vis_pos;
+        cp.last_used_tick = tick;
+    }
+
+    fn restore_prefix_checkpoint(self: *Qwen4Engine, slot: usize, live_common: usize) void {
+        tiger.assert(slot < self.prefix_cache.checkpoints.len and self.prefix_cache.checkpoints[slot].valid);
+        const cp = &self.prefix_cache.checkpoints[slot];
+        self.copy_host_to_gpu(cp.state_ram, self.state_buf);
+        if (self.dflash) |df| {
+            if (df.kv_buf.buffer != vk.VK_NULL_HANDLE and cp.df_kv_ram.len >= df.kv_buf.size) {
+                self.copy_host_to_gpu(cp.df_kv_ram, df.kv_buf);
+            }
+        }
+        // Only restore the QSA KV + Indexer K suffix [live_common .. cp.pos) that diverged from live VRAM!
+        if (cp.pos > live_common) {
+            tiger.assert(cp.has_kv);
+            var spans: [q4c.qsa_layer_count * 5]QsaCopySpan = undefined;
+            const n_sp = self.build_qsa_kv_spans(cp.pos, @intCast(live_common), &spans);
+            self.exec_qsa_kv_spans(spans[0..n_sp], cp.kv_ram, false);
         }
     }
 
@@ -1159,12 +1423,24 @@ pub const Qwen4Engine = struct {
         tiger.assert_vk(self.ctx.vkEndCommandBuffer(self.cmd_reset));
     }
 
-    fn reset_state(self: *Qwen4Engine) void {
+    /// Reset live GPU state only (preserves the host-RAM prefix LRU pool for multi-branch/multi-agent sessions!).
+    fn reset_gpu_state(self: *Qwen4Engine) void {
         self.ctx.submit_and_wait(self.cmd_reset);
         self.ctrl.pos = 0;
         self.ctrl.rope_delta = 0;
         self.ctrl.mrope_active = 0;
         self.ctrl.vis_embed_base = 0;
+        self.prefix_cache.session_len = 0;
+        self.prefix_cache.session_mm_hash = 0;
+        self.prefix_cache.session_first_vis_pos = std.math.maxInt(u32);
+        self.prefix_cache.gpu_live_at_pos = 0;
+        self.prefix_cache.gpu_live_prev2 = q4c.pad_token_id;
+        self.prefix_cache.gpu_live_prev1 = q4c.pad_token_id;
+        self.prefix_cache.gpu_live_rope_delta = 0;
+    }
+
+    fn reset_state(self: *Qwen4Engine) void {
+        self.reset_gpu_state();
         self.invalidate_prefix_cache();
     }
 
@@ -2678,48 +2954,74 @@ pub const Qwen4Engine = struct {
             final_rope_delta = cur_pos - @as(i32, @intCast(prompt_ids.len));
         }
 
-        // ---- 3-Slot Host-RAM + Live-GPU Prefix Cache Lookup ----
+        // ---- 12-Slot Host-RAM LRU Pool + Live-GPU Prefix Cache Lookup ----
         const t_pf0 = tiger.clock_monotonic_ns();
         var start_pos: usize = 0;
         var prev2: i32 = q4c.pad_token_id;
         var prev1: i32 = q4c.pad_token_id;
 
-        if (self.prefix_cache.enabled and self.prefix_cache.session_len > 0 and prompt_ids.len > 1) {
-            var max_cmp = @min(@as(usize, self.prefix_cache.session_len), prompt_ids.len - 1);
-            // If multimodal content changed, never match across any vision tokens (Slot 0 sys/tools still hits!)
-            if (self.prefix_cache.session_mm_hash != mm_hash) {
-                max_cmp = @min(max_cmp, @min(@as(usize, self.prefix_cache.session_first_vis_pos), @as(usize, first_vis_pos)));
+        if (self.prefix_cache.enabled and prompt_ids.len > 1) {
+            // 1. Measure how many leading tokens are ALREADY live in VRAM (zero-copy QSA KV prefix!)
+            var live_common: usize = 0;
+            if (self.prefix_cache.session_len > 0) {
+                var max_cmp = @min(@as(usize, self.prefix_cache.session_len), prompt_ids.len - 1);
+                if (self.prefix_cache.session_mm_hash != mm_hash) {
+                    max_cmp = @min(max_cmp, @min(@as(usize, self.prefix_cache.session_first_vis_pos), @as(usize, first_vis_pos)));
+                }
+                while (live_common < max_cmp and self.prefix_cache.session_tokens[live_common] == prompt_ids[live_common]) : (live_common += 1) {}
             }
-            var common: usize = 0;
-            while (common < max_cmp and self.prefix_cache.session_tokens[common] == prompt_ids[common]) : (common += 1) {}
 
-            // Choose deepest reusable state <= common (live GPU state or host checkpoints 0..2).
+            // 2. Choose deepest reusable state: live GPU state OR any matching slot in the 12-slot LRU pool!
             var best_pos: usize = 0;
             var best_slot: ?usize = null;
-            if (self.prefix_cache.gpu_live_at_pos > 0 and self.prefix_cache.gpu_live_at_pos <= common) {
+            if (self.prefix_cache.gpu_live_at_pos > 0 and self.prefix_cache.gpu_live_at_pos <= live_common) {
                 best_pos = self.prefix_cache.gpu_live_at_pos;
                 best_slot = null;
             }
-            for (self.prefix_cache.checkpoints, 0..) |cp, si| {
-                if (cp.valid and cp.pos <= common and cp.pos > best_pos) {
+            self.prefix_cache.lru_tick += 1;
+            const lookup_tick = self.prefix_cache.lru_tick;
+            for (&self.prefix_cache.checkpoints, 0..) |*cp, si| {
+                if (!cp.valid or cp.pos == 0 or cp.pos >= prompt_ids.len) continue;
+                if (!checkpoint_matches_prefix(cp, prompt_ids, mm_hash, first_vis_pos)) continue;
+                // Keep shared ancestor checkpoints (e.g. system prompts) warm in LRU!
+                cp.last_used_tick = lookup_tick;
+                // Usable if self-contained (has_kv) OR its QSA KV is still intact in live VRAM!
+                if (!cp.has_kv and cp.pos > live_common) continue;
+                if (cp.pos > best_pos) {
                     best_pos = cp.pos;
                     best_slot = si;
                 }
             }
-            // Invalidate any checkpoint strictly beyond the shared prefix!
-            for (&self.prefix_cache.checkpoints) |*cp| {
-                if (cp.valid and cp.pos > common) {
-                    cp.valid = false;
-                    cp.pos = 0;
-                    cp.rope_delta = 0;
-                }
+
+            // Before leaving the current live GPU branch (either switching to another slot or starting cold),
+            // spill the completed live GPU state (including previous turn's decode tokens!) into the LRU pool!
+            const leaving_live: bool = (best_pos == 0 or best_slot != null);
+            if (leaving_live and self.prefix_cache.gpu_live_at_pos >= 32 and self.prefix_cache.gpu_live_at_pos <= self.prefix_cache.session_len) {
+                const live_pos = self.prefix_cache.gpu_live_at_pos;
+                self.save_prefix_checkpoint_lru(
+                    self.prefix_cache.session_tokens[0..live_pos],
+                    live_pos,
+                    self.prefix_cache.gpu_live_prev2,
+                    self.prefix_cache.gpu_live_prev1,
+                    self.prefix_cache.gpu_live_rope_delta,
+                    self.prefix_cache.session_mm_hash,
+                    self.prefix_cache.session_first_vis_pos,
+                    best_slot,
+                );
             }
 
             if (best_pos > 0) {
+                self.prefix_cache.hits += 1;
                 if (best_slot) |si| {
-                    self.restore_prefix_checkpoint(si);
+                    self.restore_prefix_checkpoint(si, live_common);
                     prev2 = self.prefix_cache.checkpoints[si].prev2;
                     prev1 = self.prefix_cache.checkpoints[si].prev1;
+                    // Sync session_tokens[0..best_pos] to reflect what is now live in GPU VRAM!
+                    const sync_len = @min(best_pos, self.prefix_cache.session_tokens.len);
+                    @memcpy(self.prefix_cache.session_tokens[0..sync_len], prompt_ids[0..sync_len]);
+                    self.prefix_cache.session_len = @intCast(sync_len);
+                    self.prefix_cache.session_mm_hash = mm_hash;
+                    self.prefix_cache.session_first_vis_pos = first_vis_pos;
                 } else {
                     prev2 = self.prefix_cache.gpu_live_prev2;
                     prev1 = self.prefix_cache.gpu_live_prev1;
@@ -2731,7 +3033,7 @@ pub const Qwen4Engine = struct {
         }
 
         if (start_pos == 0) {
-            self.reset_state();
+            self.reset_gpu_state();
         }
         stats.cached_tokens = @intCast(start_pos);
 
@@ -2745,25 +3047,25 @@ pub const Qwen4Engine = struct {
         self.ctrl.mrope_active = if (has_mm) 1 else 0;
         self.ctrl.rope_delta = 0;
 
-        // ---- Prefill uncached suffix [start_pos .. prompt_ids.len) with Checkpoint Saves ----
+        // ---- Prefill uncached suffix [start_pos .. prompt_ids.len) with LRU Checkpoint Saves ----
         var pos: i32 = @intCast(start_pos);
         var cur_pos: usize = start_pos;
 
-        // Slot 0: System + tools prefix boundary
+        // System + tools prefix boundary (shared root across branching sessions!)
         const sys_end: usize = if (system_prefix_hint >= 64 and system_prefix_hint < prompt_ids.len) system_prefix_hint else 0;
         if (self.prefix_cache.enabled and sys_end > cur_pos) {
             self.prefill_range(prompt_ids, cur_pos, sys_end, &prev2, &prev1, &pos, false, mm_plan);
             const sys_delta: i32 = if (has_mm) (pos_thw[sys_end - 1][0] + 1 - @as(i32, @intCast(sys_end))) else 0;
-            self.save_prefix_checkpoint(0, @intCast(sys_end), prev2, prev1, sys_delta);
+            self.save_prefix_checkpoint_lru(prompt_ids, @intCast(sys_end), prev2, prev1, sys_delta, mm_hash, first_vis_pos, null);
             cur_pos = sys_end;
         }
 
-        // Slot 1: Deepest 2048-token boundary before prompt end
+        // Deepest 2048-token boundary before prompt end
         const p2k: usize = ((prompt_ids.len - 1) / 2048) * 2048;
         if (self.prefix_cache.enabled and p2k >= 2048 and p2k > cur_pos) {
             self.prefill_range(prompt_ids, cur_pos, p2k, &prev2, &prev1, &pos, false, mm_plan);
             const p2k_delta: i32 = if (has_mm) (pos_thw[p2k - 1][0] + 1 - @as(i32, @intCast(p2k))) else 0;
-            self.save_prefix_checkpoint(1, @intCast(p2k), prev2, prev1, p2k_delta);
+            self.save_prefix_checkpoint_lru(prompt_ids, @intCast(p2k), prev2, prev1, p2k_delta, mm_hash, first_vis_pos, null);
             cur_pos = p2k;
         }
 
@@ -2775,7 +3077,7 @@ pub const Qwen4Engine = struct {
         self.ctrl.mrope_active = 0;
         self.ctrl.rope_delta = final_rope_delta;
 
-        // Record full prompt into session_tokens and save Slot 2 (prefill end) before decode mutates state!
+        // Record full prompt into session_tokens and save prefill-end checkpoint into LRU pool before decode mutates state!
         if (self.prefix_cache.enabled) {
             const copy_len = @min(prompt_ids.len, self.prefix_cache.session_tokens.len);
             @memcpy(self.prefix_cache.session_tokens[start_pos..copy_len], prompt_ids[start_pos..copy_len]);
@@ -2787,9 +3089,12 @@ pub const Qwen4Engine = struct {
             self.prefix_cache.gpu_live_prev1 = prev1;
             self.prefix_cache.gpu_live_rope_delta = final_rope_delta;
             if (prompt_ids.len >= 32) {
-                self.save_prefix_checkpoint(2, @intCast(pos), prev2, prev1, final_rope_delta);
+                self.save_prefix_checkpoint_lru(prompt_ids, @intCast(pos), prev2, prev1, final_rope_delta, mm_hash, first_vis_pos, null);
             }
         }
+
+        // Coupled Gumbel-Max speculative verification works bit-identically for BOTH greedy (T=0) AND sampled (T>0)!
+        const use_spec = (mtp_k > 0 and self.dflash != null);
 
         // Promote the hottest experts observed during prefill in parallel 32-slot DMA bursts so decode starts warm!
         if (prompt_ids.len - start_pos >= 8) {
@@ -2801,8 +3106,6 @@ pub const Qwen4Engine = struct {
         var next_tok: i32 = self.ctrl.out_tokens[0];
         var gen: u32 = 0;
         var dec_steps: u32 = 0;
-        // Coupled Gumbel-Max speculative verification works bit-identically for BOTH greedy (T=0) AND sampled (T>0)!
-        const use_spec = (mtp_k > 0 and self.dflash != null);
         const t_dec0 = tiger.clock_monotonic_ns();
 
         if (!use_spec) {
@@ -4103,5 +4406,199 @@ pub const Qwen4Engine = struct {
                 p, st.prefill_ms, pf_tps, dec_tps, if (pass) "PASS" else "FAIL", dw.slice(),
             });
         }
+    }
+
+    /// Multi-branch / multi-agent Host-RAM Prefix Cache LRU Pool verification (bit-exact parity + LRU eviction).
+    pub fn verify_prefix_cache(self: *Qwen4Engine, qtok: *const q4t.Qwen4Tokenizer) void {
+        var scratch = tokenizer_mod.TokenizerScratch.init();
+        defer scratch.deinit();
+
+        const sys_a = "<|im_start|>system\nYou are Agent Alpha, a systems engineer reviewing Vulkan shaders and RDNA 3 memory layouts. Be concise and exact. " ++
+            "Always verify alignment, subgroup ballot semantics, LDS bank stride padding, cooperative matrix tile dimensions, register pressure, " ++
+            "and PCIe DMA synchronization barriers before approving any kernel change. Follow TigerStyle engineering discipline: assert all invariants, " ++
+            "keep allocations bounded, avoid hidden work on the critical path, and confirm bit-exact numerical parity against scalar reference baselines.<|im_end|>\n<|im_start|>user\n";
+        const sys_b = "<|im_start|>system\nYou are Agent Beta, a formal verification mathematician proving invariants about numerical stability and IEEE-754 rounding. " ++
+            "Check associativity, fused multiply-add contraction bounds, deterministic reduction trees, online softmax rescaling stability, " ++
+            "and exact floating-point reproducibility across batch sizes and dispatch schedules before certifying any transformation. " ++
+            "Report discrepancies in relative L2 norm, maximum absolute error, and differing byte counts.<|im_end|>\n<|im_start|>user\n";
+        const body_a1 = "Explain in one sentence why 128-bit shared uvec4 LDS tiles double WMMA throughput on RDNA 3.";
+        const body_b1 = "Explain in one sentence why strict FMA contraction eliminates B=1 vs B=8 numerical drift.";
+        const tail_end = "<|im_end|>\n<|im_start|>assistant\n<think></think>\n";
+        const follow_a2 = "<|im_start|>user\nNow list two concrete memory barriers needed in a double-buffered WMMA loop.<|im_end|>\n<|im_start|>assistant\n<think></think>\n";
+        const follow_b2 = "<|im_start|>user\nNow list two concrete invariants of online softmax normalization.<|im_end|>\n<|im_start|>assistant\n<think></think>\n";
+
+        var ids_a1: [512]i32 = undefined;
+        var ids_b1: [512]i32 = undefined;
+        var ids_a2: [512]i32 = undefined;
+        var ids_b2: [512]i32 = undefined;
+        var ids_a_alt: [512]i32 = undefined;
+
+        var buf: [2048]u8 = undefined;
+        var w = tiger.ByteWriter.init(&buf);
+        w.append_slice(sys_a);
+        const sys_a_len = qtok.encode_into(w.slice(), true, &scratch, &ids_a1);
+        w.append_slice(body_a1);
+        w.append_slice(tail_end);
+        const n_a1 = qtok.encode_into(w.slice(), true, &scratch, &ids_a1);
+
+        w = tiger.ByteWriter.init(&buf);
+        w.append_slice(sys_b);
+        const sys_b_len = qtok.encode_into(w.slice(), true, &scratch, &ids_b1);
+        w.append_slice(body_b1);
+        w.append_slice(tail_end);
+        const n_b1 = qtok.encode_into(w.slice(), true, &scratch, &ids_b1);
+
+        // Turn-2 prompts extending A1 and B1 (exact multi-turn + cross-agent prefix!)
+        w = tiger.ByteWriter.init(&buf);
+        w.append_slice(sys_a);
+        w.append_slice(body_a1);
+        w.append_slice(tail_end);
+        w.append_slice(follow_a2);
+        const n_a2 = qtok.encode_into(w.slice(), true, &scratch, &ids_a2);
+
+        w = tiger.ByteWriter.init(&buf);
+        w.append_slice(sys_b);
+        w.append_slice(body_b1);
+        w.append_slice(tail_end);
+        w.append_slice(follow_b2);
+        const n_b2 = qtok.encode_into(w.slice(), true, &scratch, &ids_b2);
+
+        w = tiger.ByteWriter.init(&buf);
+        w.append_slice(sys_a);
+        w.append_slice("Compare cooperative matrix wave32 vs wave64 register pressure in one sentence.");
+        w.append_slice(tail_end);
+        const n_a_alt = qtok.encode_into(w.slice(), true, &scratch, &ids_a_alt);
+
+        const state_bytes: usize = @intCast(self.state_buf.size);
+        const ref_a2_st = tiger.alloc_host_zeroed(u8, state_bytes);
+        defer tiger.free_host_slice(u8, ref_a2_st);
+        const ref_b2_st = tiger.alloc_host_zeroed(u8, state_bytes);
+        defer tiger.free_host_slice(u8, ref_b2_st);
+        const got_st = tiger.alloc_host_zeroed(u8, state_bytes);
+        defer tiger.free_host_slice(u8, got_st);
+
+        var ref_a2_out: [32]i32 = @splat(0);
+        var ref_b2_out: [32]i32 = @splat(0);
+        var got_a2_out: [32]i32 = @splat(0);
+        var got_b2_out: [32]i32 = @splat(0);
+        var tmp_out: [32]i32 = @splat(0);
+
+        const mtp_k: u32 = if (self.dflash != null) 7 else 0;
+
+        // 1. Cold ground truth for A2 and B2 (using identical system_prefix_hint splits for exact kernel schedule parity,
+        //    plus a 64-aligned cross-agent test with 0 differing state bytes!)
+        self.prefix_cache.enabled = false;
+        self.invalidate_prefix_cache();
+        _ = self.generate(ids_a2[0..n_a2], 16, mtp_k, &ref_a2_out, null, null);
+        self.copy_gpu_to_host(self.state_buf, ref_a2_st);
+
+        self.invalidate_prefix_cache();
+        _ = self.generate(ids_b2[0..n_b2], 16, mtp_k, &ref_b2_out, null, null);
+        self.copy_gpu_to_host(self.state_buf, ref_b2_st);
+
+        // 2. Interleaved multi-agent sequence with 12-slot LRU pool ENABLED:
+        //    Agent A Turn 1 -> Agent B Turn 1 -> Agent A Branch (shared sys_a) -> Agent A Turn 2 -> Agent B Turn 2!
+        self.prefix_cache.enabled = true;
+        self.invalidate_prefix_cache();
+        self.prefix_cache.hits = 0;
+        self.prefix_cache.evictions = 0;
+
+        const st_a1 = self.generate_with_hint(ids_a1[0..n_a1], sys_a_len, 16, mtp_k, &tmp_out, null, null);
+        const st_b1 = self.generate_with_hint(ids_b1[0..n_b1], sys_b_len, 16, mtp_k, &tmp_out, null, null);
+        const st_a_alt = self.generate_with_hint(ids_a_alt[0..n_a_alt], sys_a_len, 8, mtp_k, &tmp_out, null, null);
+        const st_a2 = self.generate_with_hint(ids_a2[0..n_a2], sys_a_len, 16, mtp_k, &got_a2_out, null, null);
+        var diff_a2_toks: usize = 0;
+        for (0..16) |i| {
+            if (ref_a2_out[i] != got_a2_out[i]) diff_a2_toks += 1;
+        }
+
+        const st_b2 = self.generate_with_hint(ids_b2[0..n_b2], sys_b_len, 16, mtp_k, &got_b2_out, null, null);
+        var diff_b2_toks: usize = 0;
+        for (0..16) |i| {
+            if (ref_b2_out[i] != got_b2_out[i]) diff_b2_toks += 1;
+        }
+
+        // 2b. Bit-exact cross-agent state & QSA KV restore proof (64-aligned system_prefix_hint=128 so cold & cached
+        //     execute identical 2xB=64 WMMA + B=8/B=1 kernels; Agent B runs in between to overwrite all VRAM!).
+        self.prefix_cache.enabled = false;
+        self.invalidate_prefix_cache();
+        _ = self.generate(ids_a2[0..n_a2], 16, mtp_k, &ref_a2_out, null, null);
+        self.copy_gpu_to_host(self.state_buf, ref_a2_st);
+
+        self.prefix_cache.enabled = true;
+        self.invalidate_prefix_cache();
+        _ = self.generate_with_hint(ids_a2[0..140], 128, 1, mtp_k, &tmp_out, null, null); // saves exact 2xB=64 A[0..128]
+        _ = self.generate_with_hint(ids_b2[0..136], 128, 1, mtp_k, &tmp_out, null, null); // overwrites VRAM with B[0..128]!
+        const st_a2_exact = self.generate(ids_a2[0..n_a2], 16, mtp_k, &got_a2_out, null, null); // restores A[0..128] + QSA KV!
+        self.copy_gpu_to_host(self.state_buf, got_st);
+        var diff_exact_bytes: usize = 0;
+        for (0..state_bytes) |i| {
+            if (ref_a2_st[i] != got_st[i]) diff_exact_bytes += 1;
+        }
+        var diff_exact_toks: usize = 0;
+        for (0..16) |i| {
+            if (ref_a2_out[i] != got_a2_out[i]) diff_exact_toks += 1;
+        }
+
+        // 3. Test post-decode turn continuation after switching away and back:
+        var ids_a1_cont: [512]i32 = undefined;
+        @memcpy(ids_a1_cont[0..n_a1], ids_a1[0..n_a1]);
+        var n_cont: usize = n_a1;
+        var a1_reply: [16]i32 = @splat(0);
+        const st_a1_r = self.generate_with_hint(ids_a1[0..n_a1], sys_a_len, 8, mtp_k, &a1_reply, null, null);
+        _ = self.generate_with_hint(ids_b1[0..n_b1], sys_b_len, 4, mtp_k, &tmp_out, null, null);
+        for (0..st_a1_r.generated_tokens) |gi| {
+            ids_a1_cont[n_cont] = a1_reply[gi];
+            n_cont += 1;
+        }
+        ids_a1_cont[n_cont] = q4c.eos_token_id;
+        n_cont += 1;
+        const st_cont = self.generate_with_hint(ids_a1_cont[0..n_cont], sys_a_len, 4, mtp_k, &tmp_out, null, null);
+
+        // 4. Test LRU eviction (> max_prefix_slots distinct prompts)
+        var evict_ids: [256]i32 = undefined;
+        for (0..max_prefix_slots + 3) |bi| {
+            w = tiger.ByteWriter.init(&buf);
+            w.append_slice(sys_a);
+            var nbuf: [64]u8 = undefined;
+            const s = std.fmt.bufPrint(&nbuf, "Branch test number {d} for LRU eviction stress test.", .{bi}) catch "";
+            w.append_slice(s);
+            w.append_slice(tail_end);
+            const nb = qtok.encode_into(w.slice(), true, &scratch, &evict_ids);
+            _ = self.generate_with_hint(evict_ids[0..nb], sys_a_len, 1, mtp_k, &tmp_out, null, null);
+        }
+        // Verify sys_a (touched on every branch!) survived eviction and still hits!
+        const st_after_evict = self.generate_with_hint(ids_a_alt[0..n_a_alt], sys_a_len, 1, mtp_k, &tmp_out, null, null);
+
+        var valid_slots: usize = 0;
+        for (self.prefix_cache.checkpoints) |cp| {
+            if (cp.valid) valid_slots += 1;
+        }
+
+        tiger.print_stdout("\n[prefixcheck] 12-slot Host-RAM LRU Pool Verification (mtp={d}):\n", .{mtp_k});
+        tiger.print_stdout("  A1 cold={d}/{d}  B1 cold={d}/{d}  A_alt(sys_a hit)={d}/{d}\n", .{
+            st_a1.cached_tokens, n_a1, st_b1.cached_tokens, n_b1, st_a_alt.cached_tokens, n_a_alt,
+        });
+        tiger.print_stdout("  A2 cross-agent hit={d}/{d}  tok_diff={d}/16 -> {s}\n", .{
+            st_a2.cached_tokens, n_a2, diff_a2_toks,
+            if (diff_a2_toks == 0 and st_a2.cached_tokens == n_a1) "PASS" else "FAIL",
+        });
+        tiger.print_stdout("  B2 cross-agent hit={d}/{d}  tok_diff={d}/16 -> {s}\n", .{
+            st_b2.cached_tokens, n_b2, diff_b2_toks,
+            if (diff_b2_toks == 0 and st_b2.cached_tokens == n_b1) "PASS" else "FAIL",
+        });
+        tiger.print_stdout("  A2 64-aligned cross-agent restore hit={d}/{d}  tok_diff={d}/16  state_diff={d}/{d} -> {s}\n", .{
+            st_a2_exact.cached_tokens, n_a2, diff_exact_toks, diff_exact_bytes, state_bytes,
+            if (diff_exact_toks == 0 and diff_exact_bytes == 0 and st_a2_exact.cached_tokens >= 128) "PASS (BIT-EXACT)" else "FAIL",
+        });
+        tiger.print_stdout("  Post-decode spill-on-switch hit={d}/{d} (expected >={d}) -> {s}\n", .{
+            st_cont.cached_tokens, n_cont, n_a1 + st_a1_r.generated_tokens - 1,
+            if (st_cont.cached_tokens >= n_a1 + st_a1_r.generated_tokens - 1) "PASS" else "FAIL",
+        });
+        tiger.print_stdout("  LRU stress ({d} branches): slots={d}/{d} hits={d} evictions={d} sys_a_survived_hit={d}/{d} -> {s}\n", .{
+            max_prefix_slots + 3, valid_slots, max_prefix_slots, self.prefix_cache.hits, self.prefix_cache.evictions,
+            st_after_evict.cached_tokens, n_a_alt,
+            if (self.prefix_cache.evictions > 0 and st_after_evict.cached_tokens >= sys_a_len) "PASS" else "FAIL",
+        });
     }
 };
