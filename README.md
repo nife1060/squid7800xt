@@ -130,8 +130,7 @@ Common flags:
 - `--image <path>` — attach one or more local images (PNG/JPEG/WebP/BMP) to `squid7800xt generate` (Qwen4)
 
 Connect any client:
-- **`pi` (`llama.cpp` provider):** URL `http://127.0.0.1:8000`, API key `none`
-- **OpenCode / Cline / Cursor / OpenAI SDK:** Base URL `http://127.0.0.1:8000/v1`, Model `qwen4-35b-a3b` or `inkling-2-mini`, API key `none`
+- **Pi / OpenCode / Cline / Cursor / OpenAI SDK:** Base URL `http://127.0.0.1:8000/v1`, Model `qwen4-35b-a3b` or `inkling-2-mini`, API key `none`
 
 ### 3. CLI Generation, Profiling & Verification
 
