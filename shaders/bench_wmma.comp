@@ -14,8 +14,8 @@
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer F16Buf {
-    float16_t data[];
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Uvec4Buf {
+    uvec4 data[];
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer F32Buf {
     float data[];
@@ -30,8 +30,9 @@ layout(push_constant) uniform PC {
     uint K;
 } pc;
 
-shared float16_t smA[64 * 36];
-shared float16_t smB[64 * 36];
+// 64 rows x (32 FP16s = 4 uvec4s), padded to 5 uvec4s (80 B) per row -> 128-bit ds_load/store_b128!
+shared uvec4 smA[64 * 5];
+shared uvec4 smB[64 * 5];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -47,32 +48,24 @@ void main() {
         for (int j = 0; j < 2; ++j)
             acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
-        // Load 64x32 tile of A and 64x32 tile of B (2048 f16s each = 16 f16s per thread)
-        for (uint idx = tid; idx < 64u * 32u / 4u; idx += 128u) {
-            uint r = idx >> 3u;       // 0..63
-            uint c4 = (idx & 7u) * 4u; // 0..28
-            F16Buf Arow = F16Buf(pc.a_addr + (uint64_t(m0 + r) * uint64_t(pc.K) + uint64_t(k0 + c4)) * 2ul);
-            F16Buf Brow = F16Buf(pc.b_addr + (uint64_t(n0 + r) * uint64_t(pc.K) + uint64_t(k0 + c4)) * 2ul);
-            uint base = r * 36u + c4;
-            smA[base + 0u] = Arow.data[0u];
-            smA[base + 1u] = Arow.data[1u];
-            smA[base + 2u] = Arow.data[2u];
-            smA[base + 3u] = Arow.data[3u];
-            smB[base + 0u] = Brow.data[0u];
-            smB[base + 1u] = Brow.data[1u];
-            smB[base + 2u] = Brow.data[2u];
-            smB[base + 3u] = Brow.data[3u];
+    uint k_u4 = pc.K >> 3u;
+    for (uint k0 = 0u; k0 < k_u4; k0 += 4u) {
+        // Load 64x4 uvec4 = 256 uvec4s -> 2 uvec4s per thread (128-bit coalesced global + LDS!)
+        for (uint idx = tid; idx < 256u; idx += 128u) {
+            uint r = idx >> 2u;
+            uint c = idx & 3u;
+            smA[r * 5u + c] = Uvec4Buf(pc.a_addr + (uint64_t(m0 + r) * uint64_t(k_u4) + uint64_t(k0 + c)) * 16ul).data[0];
+            smB[r * 5u + c] = Uvec4Buf(pc.b_addr + (uint64_t(n0 + r) * uint64_t(k_u4) + uint64_t(k0 + c)) * 16ul).data[0];
         }
         barrier();
 
-        for (uint ks = 0u; ks < 32u; ks += 16u) {
+        for (uint ks = 0u; ks < 4u; ks += 2u) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA[2];
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB[2];
-            coopMatLoad(matA[0], smA, (wy * 32u + 0u) * 36u + ks, 36u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(matA[1], smA, (wy * 32u + 16u) * 36u + ks, 36u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(matB[0], smB, (wx * 32u + 0u) * 36u + ks, 36u, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(matB[1], smB, (wx * 32u + 16u) * 36u + ks, 36u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(matA[0], smA, (wy * 32u + 0u) * 5u + ks, 5u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matA[1], smA, (wy * 32u + 16u) * 5u + ks, 5u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matB[0], smB, (wx * 32u + 0u) * 5u + ks, 5u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(matB[1], smB, (wx * 32u + 16u) * 5u + ks, 5u, gl_CooperativeMatrixLayoutColumnMajor);
 
             acc[0][0] = coopMatMulAdd(matA[0], matB[0], acc[0][0]);
             acc[0][1] = coopMatMulAdd(matA[0], matB[1], acc[0][1]);

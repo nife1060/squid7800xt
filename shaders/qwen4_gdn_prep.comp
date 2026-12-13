@@ -1,0 +1,97 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Parallel Pre/Post Helpers for Zero-Barrier Gated DeltaNet Prefill (Wave64, Local=128 = 2 Wave64s):
+//   mode 0: In-place L2-norm of Q & K (exact 2-Wave64 subgroupAdd matching qwen4_gdn.comp) +
+//           in-place beta & decay precompute in ab_buf (when kh == 0).
+//           Grid: (16, B, 1), Local: 128.
+//   mode 1: Parallel RMSNormGated on raw GDN out -> out_h [B, 4096] F16 (exact 2-Wave64 subgroupAdd).
+//           Grid: (32, B, 1), Local: 128.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a0; // mode0: qkv (in-place Q,K)  | mode1: qkv (reads raw out at +4096)
+    uint64_t a1; // mode0: qkvz (stride check) | mode1: qkvz (reads z at +8192)
+    uint64_t a2; // mode0: ab_buf (in-place)   | mode1: norm_w [128] F32
+    uint64_t a3; // mode0: a_log [32] F32      | mode1: out_h [B, 4096] F16
+    uint64_t a4; // mode0: dt_bias [32] F32    | mode1: unused
+    uint B;
+    uint mode;
+} pc;
+
+const uint GDN_CONV_DIM = 8192u;
+const uint GDN_QKVZ_DIM = 12288u;
+const uint GDN_KEY_W = 2048u;
+const uint GDN_VAL_W = 4096u;
+const uint GDN_DIM = 128u;
+const float INV_SQRT_128 = 0.08838834764831845;
+
+shared float s_sg[4];
+
+float softplus(float x) {
+    return (x > 20.0) ? x : log(1.0 + exp(x));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint sg = tid >> 6u;               // 0..1
+    uint b = gl_WorkGroupID.y;
+    if (b >= pc.B) return;
+
+    uint qkv_stride = (pc.a0 == pc.a1) ? GDN_QKVZ_DIM : GDN_CONV_DIM;
+
+    if (pc.mode == 0u) {
+        uint kh = gl_WorkGroupID.x; // 0..15
+        F32Buf qkv = F32Buf(pc.a0);
+        uint qkv_base = b * qkv_stride;
+        uint q_idx = qkv_base + kh * GDN_DIM + tid;
+        uint k_idx = qkv_base + GDN_KEY_W + kh * GDN_DIM + tid;
+        float q_raw = qkv.data[q_idx];
+        float k_raw = qkv.data[k_idx];
+
+        float qsq = subgroupAdd(q_raw * q_raw);
+        float ksq = subgroupAdd(k_raw * k_raw);
+        if ((tid & 63u) == 0u) {
+            s_sg[sg] = qsq;
+            s_sg[2u + sg] = ksq;
+        }
+        if (kh == 0u && tid < 32u) {
+            F32Buf ab = F32Buf(pc.a2);
+            float a_log_v = F32Buf(pc.a3).data[tid];
+            float dt_bias_v = F32Buf(pc.a4).data[tid];
+            float neg_A = -exp(a_log_v);
+            precise float b_v = fast_sigmoid(ab.data[b * 64u + 32u + tid]);
+            precise float sp_v = softplus(ab.data[b * 64u + tid] + dt_bias_v);
+            precise float d_v = exp(neg_A * sp_v);
+            ab.data[b * 64u + tid] = d_v;
+            ab.data[b * 64u + 32u + tid] = b_v;
+        }
+        barrier();
+
+        precise float q_inv = inversesqrt(s_sg[0] + s_sg[1] + RMS_EPS) * INV_SQRT_128;
+        precise float k_inv = inversesqrt(s_sg[2] + s_sg[3] + RMS_EPS);
+        qkv.data[q_idx] = q_raw * q_inv;
+        precise float kj = k_raw * k_inv;
+        qkv.data[k_idx] = kj;
+        return;
+    }
+
+    // mode == 1: Parallel RMSNormGated -> out_h [B, 4096] F16
+    uint vh = gl_WorkGroupID.x; // 0..31
+    F32Buf qkv = F32Buf(pc.a0);
+    F32Buf qkvz = F32Buf(pc.a1);
+    float nw_j = F32Buf(pc.a2).data[tid];
+    F16Buf out_h = F16Buf(pc.a3);
+
+    float out_j = qkv.data[b * qkv_stride + 2u * GDN_KEY_W + vh * GDN_DIM + tid];
+    float osq = subgroupAdd(out_j * out_j);
+    if ((tid & 63u) == 0u) s_sg[sg] = osq;
+    barrier();
+
+    float o_inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(GDN_DIM)) + RMS_EPS);
+    float z_j = qkvz.data[b * GDN_QKVZ_DIM + GDN_CONV_DIM + vh * GDN_DIM + tid];
+    float y_j = (out_j * o_inv * nw_j) * fast_sigmoid(z_j);
+    out_h.data[b * GDN_VAL_W + vh * GDN_DIM + tid] = float16_t(y_j);
+}

@@ -245,13 +245,25 @@ void main() {
         uint max_blks = pc.cap >> 2u;
         F32Buf sc = F32Buf(pc.a0 + uint64_t(b) * uint64_t(max_blks) * 4ul);
 
-        // Pass 1: Histogram top 11 bits (bits 30..20) of non-negative float score
+        // Pass 1: Histogram top 11 bits (bits 30..20) of non-negative float score (skip atomicAdd on bucket 0!)
         for (uint i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;
         barrier();
+        uint nz_local = 0u;
         for (uint blk = tid; blk < n_complete; blk += 256u) {
             float v = sc.data[blk];
-            uint bits = (v > 0.0) ? floatBitsToUint(v) : 0u;
-            atomicAdd(s_hist[(bits >> 20u) & 2047u], 1u);
+            if (v > 0.0) {
+                uint bkt = (floatBitsToUint(v) >> 20u) & 2047u;
+                if (bkt != 0u) {
+                    atomicAdd(s_hist[bkt], 1u);
+                    nz_local += 1u;
+                }
+            }
+        }
+        uint nz_sg = subgroupAdd(nz_local);
+        if (lane == 0u) s_sg_u[sg] = nz_sg;
+        barrier();
+        if (tid == 0u) {
+            s_hist[0] = n_complete - ((s_sg_u[0] + s_sg_u[1]) + (s_sg_u[2] + s_sg_u[3]));
         }
         barrier();
         find_hist_pivot(tid, sg, IDX_BUDGET_BLKS);

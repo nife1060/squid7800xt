@@ -179,7 +179,37 @@ void main() {
         return;
     }
 
-    // mode == 1 (in-place) or mode == 2 (verify: uses LDS s_tail, logs raw K to a7, leaves tail_buf untouched!).
+    if (pc.mode == 3u) {
+        // Parallel Indexer Q prep (Grid = (4, B, 1), Local = 256 -> lanes 0..127 active = 2 Wave64s).
+        // Exact same 2-Wave64 subgroupAdd + M-RoPE as mode 1, 256x more parallelism at B=64!
+        uint qh = gl_WorkGroupID.x; // 0..3
+        uint b  = gl_WorkGroupID.y;
+        if (qh >= IDX_Q_HEADS || b >= pc.B) return;
+        int pos0 = I32Buf(pc.a6).data[0];
+        int rdelta = I32Buf(pc.a6).data[2];
+        uint mactive = uint(I32Buf(pc.a6).data[3]);
+        vec3 pos_thw = load_tok_mrope(pc.a6, pos0, rdelta, mactive, b);
+        uint base = b * QSA_PACKED_DIM + (QSA_Q_DIM + 2u * QSA_KV_DIM);
+
+        float qnw = (tid < IDX_HDIM) ? (1.0 + F32Buf(pc.a1).data[tid]) : 0.0;
+        float v = (tid < IDX_HDIM) ? F32Buf(pc.a0).data[base + qh * IDX_HDIM + tid] : 0.0;
+        float sq = subgroupAdd(v * v);
+        if ((tid & 63u) == 0u) s_sg[sg] = sq;
+        barrier();
+        if (tid < IDX_HDIM) {
+            float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / 128.0) + RMS_EPS);
+            s_vec[tid] = v * inv * qnw;
+        }
+        barrier();
+        apply_partial_mrope_64(tid, pos_thw);
+        barrier();
+        if (tid < IDX_HDIM) {
+            F32Buf(pc.a3).data[(b * IDX_Q_HEADS + qh) * IDX_HDIM + tid] = s_vec[tid];
+        }
+        return;
+    }
+
+    // mode == 1 (in-place Q+K), mode == 2 (verify Q+K), or mode == 4 (in-place K-only, paired with parallel mode 3!)
     // Only lanes 0..127 do work (2 Wave64 subgroups).
     F32Buf iqk = F32Buf(pc.a0);
     F32Buf qn_buf = F32Buf(pc.a1);
@@ -190,7 +220,7 @@ void main() {
     int rdelta = I32Buf(pc.a6).data[2];
     uint mactive = uint(I32Buf(pc.a6).data[3]);
 
-    float qnw = (tid < IDX_HDIM) ? (1.0 + qn_buf.data[tid]) : 0.0;
+    float qnw = (pc.mode != 4u && tid < IDX_HDIM) ? (1.0 + qn_buf.data[tid]) : 0.0;
     float knw = (tid < IDX_HDIM) ? (1.0 + kn_buf.data[tid]) : 0.0;
 
     if (pc.mode == 2u) {
@@ -202,26 +232,28 @@ void main() {
 
     for (uint b = 0u; b < pc.B; ++b) {
         uint pos = uint(pos0) + b;
-        vec3 pos_thw = load_tok_mrope(pc.a6, pos0, rdelta, mactive, b);
         uint base = b * QSA_PACKED_DIM + (QSA_Q_DIM + 2u * QSA_KV_DIM);
 
-        // 4 Indexer Q heads
-        for (uint qh = 0u; qh < IDX_Q_HEADS; ++qh) {
-            float v = (tid < IDX_HDIM) ? iqk.data[base + qh * IDX_HDIM + tid] : 0.0;
-            float sq = subgroupAdd(v * v);
-            if ((tid & 63u) == 0u) s_sg[sg] = sq;
-            barrier();
-            if (tid < IDX_HDIM) {
-                float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / 128.0) + RMS_EPS);
-                s_vec[tid] = v * inv * qnw;
+        if (pc.mode != 4u) {
+            vec3 pos_thw = load_tok_mrope(pc.a6, pos0, rdelta, mactive, b);
+            // 4 Indexer Q heads
+            for (uint qh = 0u; qh < IDX_Q_HEADS; ++qh) {
+                float v = (tid < IDX_HDIM) ? iqk.data[base + qh * IDX_HDIM + tid] : 0.0;
+                float sq = subgroupAdd(v * v);
+                if ((tid & 63u) == 0u) s_sg[sg] = sq;
+                barrier();
+                if (tid < IDX_HDIM) {
+                    float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / 128.0) + RMS_EPS);
+                    s_vec[tid] = v * inv * qnw;
+                }
+                barrier();
+                apply_partial_mrope_64(tid, pos_thw);
+                barrier();
+                if (tid < IDX_HDIM) {
+                    iq_out.data[(b * IDX_Q_HEADS + qh) * IDX_HDIM + tid] = s_vec[tid];
+                }
+                barrier();
             }
-            barrier();
-            apply_partial_mrope_64(tid, pos_thw);
-            barrier();
-            if (tid < IDX_HDIM) {
-                iq_out.data[(b * IDX_Q_HEADS + qh) * IDX_HDIM + tid] = s_vec[tid];
-            }
-            barrier();
         }
 
         // Indexer K -> append to 4-token tail; on pos % 4 == 3, mean-pool + norm + M-RoPE(blk*4)!

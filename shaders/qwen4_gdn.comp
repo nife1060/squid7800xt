@@ -102,10 +102,11 @@ void main() {
         float s1 = st.data[1u * GDN_CONV_DIM + c];
         float s2 = st.data[2u * GDN_CONV_DIM + c];
 
+        const uint dst_stride = (pc.a3 == pc.a0) ? GDN_QKVZ_DIM : GDN_CONV_DIM;
         for (uint b = 0u; b < pc.B; ++b) {
             float x = src.data[b * GDN_QKVZ_DIM + c];
             float cv = fma(w0, s0, fma(w1, s1, fma(w2, s2, w3 * x)));
-            dst.data[b * GDN_CONV_DIM + c] = cv * fast_sigmoid(cv);
+            dst.data[b * dst_stride + c] = cv * fast_sigmoid(cv);
             s0 = s1;
             s1 = s2;
             s2 = x;
@@ -148,12 +149,13 @@ void main() {
     vec4 s6 = load_s4(S_buf, k0 + 24u, j);
     vec4 s7 = load_s4(S_buf, k0 + 28u, j);
 
+    const uint qkv_stride = (pc.a0 == pc.a1) ? GDN_QKVZ_DIM : GDN_CONV_DIM;
     for (uint b = 0u; b < pc.B; ++b) {
         float q_raw = 0.0;
         float k_raw = 0.0;
         float v_j = 0.0;
         if (k_grp == 0u) {
-            uint qkv_base = b * GDN_CONV_DIM;
+            uint qkv_base = b * qkv_stride;
             q_raw = qkv.data[qkv_base + kh * GDN_DIM + j];
             k_raw = qkv.data[qkv_base + GDN_KEY_W + kh * GDN_DIM + j];
             v_j   = qkv.data[qkv_base + 2u * GDN_KEY_W + vh * GDN_DIM + j];

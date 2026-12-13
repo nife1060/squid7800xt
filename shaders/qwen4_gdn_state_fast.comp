@@ -1,0 +1,162 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Zero-Spill 64-WG Wave64 Register-Resident Gated DeltaNet State Kernel for Prefill!
+// Expects Q, K already L2-normalized in qkv (by qwen4_gdn_prep mode 0) and decay/beta in ab_buf.
+// Writes raw out[b, vh, j] in-place into qkv[b * stride + 4096 + vh*128 + j] (overwriting v after read).
+//
+// Each WG = 4 Wave64s (256 threads) owning 64 contiguous columns j = col_half*64 + lane of S[128, 128]:
+//   - Grid: (32, 2, 1) = 64 WGs saturating ALL 60 CUs!
+//   - k_grp = tid >> 6 (0..3): each Wave64 holds ONLY 32 floats of S (8 explicit vec4 VGPRs -> ZERO SPILLS!)
+//   - Q[k0..k0+31], K[k0..k0+31], decay, beta are 100% uniform across all 64 lanes of each Wave64 (K$ scalar loads!).
+//   - Only 2 barriers/token across 4 Wave64s (vs 6 barriers/token across 8 Wave64s in qwen4_gdn.comp)!
+//   - Identical 4-group dot4_exact reduction tree -> 100% BIT-EXACT with qwen4_gdn.comp!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a0; // qkv [B, stride] F32 (normalized q at +0, k at +2048, v->out at +4096)
+    uint64_t a1; // qkvz (a0 == a1 => stride 12288, else stride 8192)
+    uint64_t a2; // ab_buf [B, 64] F32 (precomputed decay at +0..31, beta at +32..63)
+    uint64_t a3; // state_S [32, 128, 128] F32
+    uint64_t a4; // unused
+    uint B;
+    uint mode;
+} pc;
+
+const uint GDN_CONV_DIM = 8192u;
+const uint GDN_QKVZ_DIM = 12288u;
+const uint GDN_KEY_W = 2048u;
+const uint GDN_DIM = 128u;
+
+shared float s_red_kv[4][64];
+shared float s_red_out[4][64];
+
+vec4 load_s4(F32Buf S, uint k, uint j) {
+    return vec4(
+        S.data[(k + 0u) * GDN_DIM + j],
+        S.data[(k + 1u) * GDN_DIM + j],
+        S.data[(k + 2u) * GDN_DIM + j],
+        S.data[(k + 3u) * GDN_DIM + j]
+    );
+}
+
+void store_s4(F32Buf S, uint k, uint j, vec4 v) {
+    S.data[(k + 0u) * GDN_DIM + j] = v.x;
+    S.data[(k + 1u) * GDN_DIM + j] = v.y;
+    S.data[(k + 2u) * GDN_DIM + j] = v.z;
+    S.data[(k + 3u) * GDN_DIM + j] = v.w;
+}
+
+float dot4_exact(vec4 a, vec4 b) {
+    precise float t = a.x * b.x;
+    t = fma(a.y, b.y, t);
+    t = fma(a.z, b.z, t);
+    t = fma(a.w, b.w, t);
+    return t;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint k_grp = tid >> 6u;            // 0..3 (each Wave64 owns 32 k-rows)
+    uint lane = tid & 63u;             // 0..63
+    uint k0 = k_grp * 32u;
+
+    uint vh = gl_WorkGroupID.x;        // 0..31
+    uint kh = vh >> 1u;                // 0..15
+    uint j = gl_WorkGroupID.y * 64u + lane; // 0..127
+
+    uint qkv_stride = (pc.a0 == pc.a1) ? GDN_QKVZ_DIM : GDN_CONV_DIM;
+    uint qkv_stride_v4 = qkv_stride >> 2u;
+
+    F32Buf qkv_f32 = F32Buf(pc.a0);
+    Vec4Buf qkv_v4 = Vec4Buf(pc.a0);
+    F32Buf ab_buf  = F32Buf(pc.a2);
+    F32Buf S_buf   = F32Buf(pc.a3 + uint64_t(vh) * uint64_t(GDN_DIM * GDN_DIM) * 4ul);
+
+    // Load 32 floats of S[k0..k0+31, j] ONCE into 8 explicit vec4 VGPRs (zero spills!)
+    vec4 s0 = load_s4(S_buf, k0 +  0u, j);
+    vec4 s1 = load_s4(S_buf, k0 +  4u, j);
+    vec4 s2 = load_s4(S_buf, k0 +  8u, j);
+    vec4 s3 = load_s4(S_buf, k0 + 12u, j);
+    vec4 s4 = load_s4(S_buf, k0 + 16u, j);
+    vec4 s5 = load_s4(S_buf, k0 + 20u, j);
+    vec4 s6 = load_s4(S_buf, k0 + 24u, j);
+    vec4 s7 = load_s4(S_buf, k0 + 28u, j);
+
+    uint q_grp_v4 = kh * 32u + k_grp * 8u;
+    uint k_grp_v4 = (GDN_KEY_W >> 2u) + kh * 32u + k_grp * 8u;
+    uint v_head_f = 2u * GDN_KEY_W + vh * GDN_DIM + j;
+
+    for (uint b = 0u; b < pc.B; ++b) {
+        float decay = ab_buf.data[b * 64u + vh];
+        float beta  = ab_buf.data[b * 64u + 32u + vh];
+        uint v_idx  = b * qkv_stride + v_head_f;
+        float v_j   = qkv_f32.data[v_idx];
+
+        uint b_v4 = b * qkv_stride_v4;
+        uint kb = b_v4 + k_grp_v4;
+        uint qb = b_v4 + q_grp_v4;
+
+        // Uniform K$ scalar loads of this k_grp's 32 K values (reused in Pass 1 & Pass 2!)
+        vec4 kv0 = qkv_v4.data[kb + 0u];
+        vec4 kv1 = qkv_v4.data[kb + 1u];
+        vec4 kv2 = qkv_v4.data[kb + 2u];
+        vec4 kv3 = qkv_v4.data[kb + 3u];
+        vec4 kv4 = qkv_v4.data[kb + 4u];
+        vec4 kv5 = qkv_v4.data[kb + 5u];
+        vec4 kv6 = qkv_v4.data[kb + 6u];
+        vec4 kv7 = qkv_v4.data[kb + 7u];
+
+        // Pass 1: partial kv_mem = (sum_{k=k0..k0+31} S[k,j] * k[k]) * decay
+        precise float kv_p = (
+            (dot4_exact(s0, kv0) + dot4_exact(s1, kv1)) +
+            (dot4_exact(s2, kv2) + dot4_exact(s3, kv3))
+        ) + (
+            (dot4_exact(s4, kv4) + dot4_exact(s5, kv5)) +
+            (dot4_exact(s6, kv6) + dot4_exact(s7, kv7))
+        );
+        precise float kv_scaled = kv_p * decay;
+        s_red_kv[k_grp][lane] = kv_scaled;
+        barrier();
+
+        precise float kv_mem = (s_red_kv[0][lane] + s_red_kv[1][lane]) + (s_red_kv[2][lane] + s_red_kv[3][lane]);
+        precise float delta_j = (v_j - kv_mem) * beta;
+
+        // Pass 2: update S[k0..k0+31, j] & compute partial out_p = sum_k S_new[k,j] * q[k]
+        vec4 decv = vec4(decay);
+        vec4 dvec = vec4(delta_j);
+        precise vec4 sd0 = s0 * decv; s0 = fma(kv0, dvec, sd0);
+        precise vec4 sd1 = s1 * decv; s1 = fma(kv1, dvec, sd1);
+        precise vec4 sd2 = s2 * decv; s2 = fma(kv2, dvec, sd2);
+        precise vec4 sd3 = s3 * decv; s3 = fma(kv3, dvec, sd3);
+        precise vec4 sd4 = s4 * decv; s4 = fma(kv4, dvec, sd4);
+        precise vec4 sd5 = s5 * decv; s5 = fma(kv5, dvec, sd5);
+        precise vec4 sd6 = s6 * decv; s6 = fma(kv6, dvec, sd6);
+        precise vec4 sd7 = s7 * decv; s7 = fma(kv7, dvec, sd7);
+
+        precise float out_p = (
+            (dot4_exact(s0, qkv_v4.data[qb + 0u]) + dot4_exact(s1, qkv_v4.data[qb + 1u])) +
+            (dot4_exact(s2, qkv_v4.data[qb + 2u]) + dot4_exact(s3, qkv_v4.data[qb + 3u]))
+        ) + (
+            (dot4_exact(s4, qkv_v4.data[qb + 4u]) + dot4_exact(s5, qkv_v4.data[qb + 5u])) +
+            (dot4_exact(s6, qkv_v4.data[qb + 6u]) + dot4_exact(s7, qkv_v4.data[qb + 7u]))
+        );
+        s_red_out[k_grp][lane] = out_p;
+        barrier();
+
+        if (k_grp == 0u) {
+            qkv_f32.data[v_idx] = (s_red_out[0][lane] + s_red_out[1][lane]) + (s_red_out[2][lane] + s_red_out[3][lane]);
+        }
+    }
+
+    store_s4(S_buf, k0 +  0u, j, s0);
+    store_s4(S_buf, k0 +  4u, j, s1);
+    store_s4(S_buf, k0 +  8u, j, s2);
+    store_s4(S_buf, k0 + 12u, j, s3);
+    store_s4(S_buf, k0 + 16u, j, s4);
+    store_s4(S_buf, k0 + 20u, j, s5);
+    store_s4(S_buf, k0 + 24u, j, s6);
+    store_s4(S_buf, k0 + 28u, j, s7);
+}

@@ -48,6 +48,7 @@ shared float s_e4m3[256];
 shared int s_r_ids[512];    // 2048 B for mode 3 table scatter
 shared float s_r_ws[512];   // 2048 B for mode 3 table scatter
 shared float s_sg_val[4];
+shared uint s_sg_cnt[4];
 shared float s_win_p;
 shared int s_win_e;
 
@@ -86,10 +87,10 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
 
     if (pc.mode == 0u) {
-        // mode 0: Parallel 64-WG softmax + top-8 (1 WG per token b=0..63 across all 60 CUs!).
-        // a0 = logits[64, 256] F32, a1 = out_ids[64, 8] I32, a2 = out_w[64, 8] F32.
+        // mode 0: Parallel NT-WG softmax + top-8 (1 WG per token b=0..NT-1 across all 60 CUs!).
+        // a0 = logits[NT, 256] F32, a1 = out_ids[NT, 8] I32, a2 = out_w[NT, 8] F32.
         uint b = gl_WorkGroupID.x;
-        if (b >= B64) return;
+        if (b >= NT_tokens()) return;
         uint sg = tid >> 6u;
         F32Buf lg_buf = F32Buf(pc.a0 + uint64_t(b * Q4_EXPERTS) * 4ul);
         float z = lg_buf.data[tid];
@@ -146,9 +147,9 @@ void main() {
     }
 
     if (pc.mode == 3u) {
-        // mode 3: LDS-chunked compaction into the NT-strided ExpertTable (1 thread per expert e = tid).
-        // Scans routed (token, slot) pairs in ascending order 512 at a time, so NT == 64 is bit-identical
-        // to the original single-chunk scatter. a0 = out_ids[NT, 8] I32, a1 = out_w[NT, 8] F32, a2 = table.
+        // mode 3: Parallel 256-WG ExpertTable compaction (1 WG per expert e = gl_WorkGroupID.x!).
+        // Each WG scans NT*8 routed pairs in 256-wide chunks using subgroupInclusiveAdd -> exact ascending
+        // (token, slot) order (bit-identical to single-WG scan), 256x more parallelism!
         uint NT = NT_tokens();
         uint OFF_SLOT = OFF_SLOT_of(NT);
         uint OFF_RW = OFF_RW_of(NT);
@@ -156,29 +157,32 @@ void main() {
         F32Buf ws_in = F32Buf(pc.a1);
         U32Buf g_u32 = U32Buf(pc.a2);
         F32Buf g_f32 = F32Buf(pc.a2);
-        int my_e = int(tid);
+        int my_e = int(gl_WorkGroupID.x);
+        uint sg = tid >> 6u;
+        uint lane = tid & 63u;
         uint my_cnt = 0u;
-        uint base_e = tid * NT;
+        uint base_e = uint(my_e) * NT;
         uint total = NT * Q4_TOPK;
-        for (uint c0 = 0u; c0 < total; c0 += 512u) {
+        for (uint c0 = 0u; c0 < total; c0 += 256u) {
+            uint gi = c0 + tid;
+            uint hit = (ids_in.data[gi] == my_e) ? 1u : 0u;
+            uint sg_inc = subgroupInclusiveAdd(hit);
+            if (lane == 63u) s_sg_cnt[sg] = sg_inc;
             barrier();
-            s_r_ids[tid] = ids_in.data[c0 + tid];
-            s_r_ids[tid + 256u] = ids_in.data[c0 + tid + 256u];
-            s_r_ws[tid] = ws_in.data[c0 + tid];
-            s_r_ws[tid + 256u] = ws_in.data[c0 + tid + 256u];
-            barrier();
-            for (uint i = 0u; i < 512u; ++i) {
-                if (s_r_ids[i] == my_e) {
-                    uint idx = base_e + my_cnt;
-                    uint gi = c0 + i;
-                    g_u32.data[OFF_TOK + idx] = gi >> 3u;
-                    g_u32.data[OFF_SLOT + idx] = gi & 7u;
-                    g_f32.data[OFF_RW + idx] = s_r_ws[i];
-                    my_cnt += 1u;
-                }
+            uint off = my_cnt + sg_inc - hit;
+            if (sg > 0u) off += s_sg_cnt[0];
+            if (sg > 1u) off += s_sg_cnt[1];
+            if (sg > 2u) off += s_sg_cnt[2];
+            if (hit != 0u) {
+                uint idx = base_e + off;
+                g_u32.data[OFF_TOK + idx] = gi >> 3u;
+                g_u32.data[OFF_SLOT + idx] = gi & 7u;
+                g_f32.data[OFF_RW + idx] = ws_in.data[gi];
             }
+            my_cnt += (s_sg_cnt[0] + s_sg_cnt[1]) + (s_sg_cnt[2] + s_sg_cnt[3]);
+            barrier();
         }
-        g_u32.data[OFF_COUNT + tid] = my_cnt;
+        if (tid == 0u) g_u32.data[OFF_COUNT + uint(my_e)] = my_cnt;
         return;
     }
 
