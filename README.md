@@ -4,7 +4,7 @@ Single-binary, zero-Python **Zig + Vulkan 1.4 Compute (`SPIR-V 1.6`)** inference
 
 Supports two model families auto-detected from `config.json`:
 - **[`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (+ DSpark 3-layer MTP speculative decoding)
-- **Qwen4-35B-A3B** — both **[`AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6`](https://huggingface.co/AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6)** (`compressed-tensors` 4-over-6 NVFP4) and **[`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (ModelOpt NVFP4), with per-row FP8 E4M3 dense weights (`KLD 0.071`, `93.95%` top-1) and **[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** block-diffusion speculative decoding
+- **Qwen4-35B-A3B** — both **[`AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6`](https://huggingface.co/AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6)** (`compressed-tensors` 4-over-6 NVFP4) and **[`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (ModelOpt NVFP4), with register-direct per-row **INT8** dense weights (`v3`, full 417-conv KLD **`0.07965`**, **`93.21%`** top-1; smoke KLD **`0.068–0.069`**, **`94.1%`** top-1) and **[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** block-diffusion speculative decoding
 
 Inspired by [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) and tuned with [`sybil-solutions/inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill).
 
@@ -12,21 +12,22 @@ Inspired by [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) an
 
 ## Highlights
 
-- **>100 tok/s on both architectures (RX 7800 XT, 16 GiB VRAM):**
+- **>135–165 tok/s Qwen4-35B-A3B & >100 tok/s Inkling-2-Mini (RX 7800 XT, 16 GiB VRAM):**
+  - **Qwen4-35B-A3B / Swift + DFlash2:** **`136.07 tok/s`** median (`136.27 tok/s` warm, **`142.64 tok/s`** cold 256-tok gen) on Swift `xhigh`, **`145.34 tok/s`** on Base `xhigh`, **`164.75–166.10 tok/s`** on Base default, **`80.8–81.0 tok/s`** `B=1` without MTP (`71.3 tok/s` at 64K context), **`2,218–2,334 tok/s`** `1,024`-token super-chunk prefill (`2,620 tok/s` all-VRAM bound; `32K` prompt in `19.75 s`), and **bit-exact** `mtp=0`/`mtp=7` parity for both greedy (`T = 0`) and **Coupled Gumbel-Max** sampled (`T > 0`, **`131.8–136.4 tok/s`**) generation.
   - **Inkling-2-Mini:** **`100.58 tok/s`** on 512-token codegen with DSpark MTP (`78.6–80.6 tok/s` without MTP) — **4.1× faster** than `UD-IQ4_XS` GGUF (`24–25 tok/s`).
-  - **Qwen4-35B-A3B + DFlash2:** **`103.99 tok/s`** on 256-token codegen with DFlash2 (`74.8 tok/s` `B=1` at `pos=128`, **`71.3 tok/s` `B=1` at 64K context**), **`405–412 tok/s`** `B=64` WMMA prefill, and **Coupled Gumbel-Max** speculative verification for both greedy (`T = 0`) and sampled (`T > 0`) generation.
 - **Fits 35B MoE + 20 GB N-gram Tables natively in 16 GiB VRAM:**
   - **Inkling-2-Mini:** all 998 target + DSpark MTP weights packed on-the-fly to **NVFP4** (`13.63 GiB` VRAM), with embeddings (`0.86 GiB`), `markov_w1` (`98 MiB`), and an automatic host-RAM expert tier at 64K–128K context so the full Q4 KV cache stays in VRAM.
-  - **Qwen4-35B-A3B:** **Dynamic LRU Hot-Expert VRAM Cache** (~166–205 / 256 experts/layer in VRAM with async DMA promotions between steps) + **zero-VRAM NVMe `mmap()`** for Layer-1 PLE n-gram tables (`20.48 GB` on disk, reading only `2 KB/tok`) + pre-packed **`qwen4.squid`** binary cache (`19.28 GiB`) cutting load time **5.0×** (`51.46 s → 10.34 s`, `1.86 GiB/s` double-buffered async DMA).
-- **Hand-Tuned RDNA 3 Vulkan 1.4 Compute Kernels (42 compute shaders):**
-  - Wave64 + 256-entry LDS `f16vec2` LUT NVFP4 GEMV (`562.1 GB/s` effective on LM head) + `Grid.y` batch tiling for narrow `B=64` projections
-  - `VK_KHR_cooperative_matrix` (WMMA) `B=64` batched prefill (`240–301 tok/s` Inkling, `355–412 tok/s` Qwen4) and 27-layer Qwen4 Vision ViT (`qwen4_vision_gemm.comp` + `qwen4_vision.comp`, exact BF16 in pinned DDR5 = `0 MiB` permanent VRAM, `cosine = 0.9999990` vs. FP32 reference)
-  - Qwen4 hybrid architecture kernels: fused 4-stream Gated Hyper-Connections (`qwen4_hc_up_mix.comp`), 512-thread register-resident Gated DeltaNet (`qwen4_gdn.comp`, `8 vec4` VGPRs), Interleaved M-RoPE `[11, 11, 10]` (`qwen4_qsa_prep.comp`), deterministic O(N) 2-pass 11-bit Radix Top-512 + LDS bitonic sort + GQA-8 Split-K Sparse FlashAttention (`qwen4_qsa_attn.comp`, **`1.35 ms` at 64K**)
-  - Speculative decoding: DSpark 3-layer MTP (Inkling) & DFlash2 5-layer block-diffusion + bilinear candidate selector (Qwen4), both with adaptive `{2,4,8}` verification and O(1) prompt n-gram lookup
+  - **Qwen4-35B-A3B:** **Frequency-Pre-Seeded Dynamic LRU Hot-Expert VRAM Cache** (`~155–166 / 256` experts/layer in VRAM, pre-seeded via `expert_order.bin` for `94.9–97.7%` Turn-1 / `98.8–99.3%` warm hit rate, ReBAR VRAM indirection table + `29 GB/s` transfer-barrier DMA bursts) + **zero-VRAM NVMe `mmap()`** for Layer-1 PLE n-gram tables (`20.48 GB` on disk, reading only `2 KB/tok`) + pre-packed **`qwen4.squid` v3** binary cache (`20.01 GiB`, all-INT8 dense + concatenated projections) cutting load time **~6×** (`51.46 s → 8.44–8.78 s`, `2.3+ GiB/s`).
+- **Hand-Tuned RDNA 3 Vulkan 1.4 Compute Kernels (51 compute shaders):**
+  - Wave64 register-direct per-row symmetric **INT8** dense GEMV (`linear_i8.comp`, zero LDS LUTs, 4-way split-K `hc.down` fused into `qwen4_hc_up_mix.comp`) & NVFP4 GEMV (`562.1 GB/s` effective on LM head)
+  - Dedicated Qwen4 MoE verify kernels (`qwen4_moe_up.comp` dual-queue PCIe+GDDR6 overlapping work-stealing + 128-bit `uvec4` X loads; `qwen4_moe_down.comp` 512-WG 1-iter `K=512`) and online **Dinkelbach Renewal-Reward** adaptive verify width selector across `B ∈ {1, 2, 4, 8}`
+  - **128-bit `shared uvec4` `VK_KHR_cooperative_matrix` (WMMA)** prefill (**`46.43 TFLOPS`** microbench, `2.62×` over scalar `float16_t` LDS): `128×128` INT8 GEMM (`linear_wmma_i8_128.comp`), fused WMMA `hc.up` + 4-stream mix (`qwen4_hc_up_mix_wmma.comp`), `B=N` (`1024`/`256`) layer-major super-chunk dense prefill with `+0` VRAM (`32 MiB` aliased `sc_pool`), `KS=64` `1×4` `MT=64` expert-grouped MoE WMMA (`qwen4_moe_wmma.comp`), 256-WG parallel ExpertTable compaction, and 27-layer Qwen4 Vision ViT (`qwen4_vision_gemm.comp` + `qwen4_vision.comp`, exact BF16 in pinned DDR5 = `0 MiB` permanent VRAM, `cosine = 0.9999990` vs. FP32 reference)
+  - Qwen4 hybrid architecture kernels: fused 4-stream Gated Hyper-Connections, zero-spill 64-WG Wave64 S-resident Gated DeltaNet (`qwen4_gdn_state_fast.comp` + `qwen4_gdn_prep.comp` + 128-WG in-place causal conv1d), Interleaved M-RoPE `[11, 11, 10]` (`qwen4_qsa_prep.comp`), deterministic O(N) 2-pass 11-bit Radix Top-512 + LDS bitonic sort + GQA-8 Split-K Sparse FlashAttention (`qwen4_qsa_attn.comp`, **`1.35 ms` at 64K**)
+  - Speculative decoding: DSpark 3-layer MTP (Inkling) & DFlash2 5-layer block-diffusion + bilinear candidate selector (Qwen4), both with adaptive verification and O(1) prompt n-gram lookup
   - GPU Gumbel-Max sampling (`--temperature`, `--seed`)
-- **3-Slot Host-RAM + Live-GPU Prefix State Cache (Both Models):**
-  - **Inkling-2-Mini:** `11×` faster multi-turn prefill on cache hits (100K-token prompt re-sent: `548 s → 11 s`).
-  - **Qwen4-35B-A3B:** `3 × 73.1 MiB` host-RAM checkpoints (`state_buf` + DFlash2 10 MiB KV + PLE history) plus zero-copy live-GPU reuse: **3.4× – 23.2× faster** multi-turn & shared-system/tools prefill with bit-exact parity.
+- **Multi-Branch Host-RAM + Live-GPU Prefix State Cache (Both Models):**
+  - **Qwen4-35B-A3B:** **12-slot self-contained Host-RAM LRU pool** (lazy per-slot allocation, 0 extra VRAM) snapshotting GDN/PLE/QSA-tail state (`63.1 MiB`), DFlash2 KV (`10.0 MiB`), and tight-packed QSA KV + Indexer K (`7.04 KiB/tok` `Q4_1`, up to `32K`/slot) with partial-suffix QSA KV restore, shared-root recency touch, and automatic live-GPU spill-on-switch for multi-agent sessions and branching tool calls (`prefixcheck` verified **`0/66,179,072` bit-exact** cross-agent restore).
+  - **Inkling-2-Mini:** 3-slot Host-RAM prefix cache (`11×` faster multi-turn prefill on cache hits; 100K-token prompt re-sent: `548 s → 11 s`).
 - **Universal OpenAI + `llama.cpp` Router-Mode HTTP/SSE Server (Both Models):**
   - Zero post-init heap allocations, dual-stack IPv4/IPv6 (`127.0.0.1` + `[::1]`), `Transfer-Encoding: chunked`, `Expect: 100-continue`, optional `--api-key`, `/health`, `/props`, `/slots`, `/models`, `/v1/models`, `/models/load`, `/tokenize`, `/detokenize`, `/v1/chat/completions`, `/v1/completions`, and `/completion`.
   - Full OpenAI multimodal vision (`image_url` base64 PNG/JPEG/WebP/BMP decoded via zero-dependency Win32 WIC, 16-slot ViT cache + multimodal prefix cache) and tool calling (`tools`, `tool_calls`, `role: "tool"`, schema-aware JSON typing, streaming SSE tool calls, `reasoning_content` split, `cached_tokens`, and `timings`) — compatible with **`pi`**, **OpenCode**, **Cline**, **Cursor**, and standard OpenAI SDKs.
@@ -47,17 +48,18 @@ Inspired by [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) an
 | Long context (`pos=130,000`, `ctx=131072`, Q4 KV) | OOM / PCIe spill | **44.7 tok/s** (`22.4 ms` `B=1`), **~48–52 tok/s** with MTP |
 | Cold model load (pinned staging upload) | — | **7.2 – 9.6 s** (`13.70 / 15.98 GiB` VRAM) |
 
-### Qwen4-35B-A3B + DFlash2
+### Qwen4-35B-A3B / Swift + DFlash2
 
-| Benchmark | Result (`squid7800xt`, NVFP4 + Q4\_1 QSA KV) | Notes |
+| Benchmark | Result (`squid7800xt`, v3 INT8 dense + NVFP4 MoE + Q4\_1 QSA KV) | Notes |
 | :--- | :---: | :--- |
-| Short-context decode (`B=1`, `pos=128`) | **74.8 tok/s** (`13.37 ms/step`) | Warm LRU expert cache |
-| 64K-context decode (`B=1`, `pos=65,408`) | **71.3 tok/s** (`14.02 ms/step`) | Only `0.65 ms` overhead vs. 128 tokens (`1.35 ms` QSA @64K) |
-| 256-tok codegen (`mtp=7`, DFlash2) | **103.99 tok/s** | Adaptive `{2,4,8}` verify + `PromptLookupIndex` |
-| Sampled decode (`T=0.7`, `mtp=7`) | **Coupled Gumbel-Max (`AL=2.24`)** | Bit-exact speculative verification for `T > 0` |
-| Cold prefill (`B=64` WMMA, `pos=128` / `64K`) | **405.7 tok/s** / **354.9 tok/s** | `412.4 tok/s` sustained 32K prefill |
-| Cached multi-turn prefill (3-slot Prefix Cache) | **197.8 ms** (Slot 0, `1242/1262`, **23.2×**) / **1.27 s** (Slot 1, `2048/2564`, **5.6×**) | Live-GPU + Slot 0 (sys/tools) + Slot 1 (2K) + Slot 2 (prefill end) |
-| Model load (`qwen4.squid` vs. safetensors) | **10.34 s** (`1.86 GiB/s`) vs. `51.46 s` | **5.0× faster**; bit-exact `128/128` token parity |
+| Quality (Full 417 convs, `205,459` rows, up to `32K`) | **KLD `0.07965`** · **top-1 `93.21%`** · **PPL `1.0570`** | `2.01×` lower KLD vs. NVFP4 dense (`0.16026`); `code` `0.0176` (`97.39%`), `reason` `0.0215` (`97.35%`), `long` `0.0606` (`93.62%`) |
+| Swift `bench` (`256 tok`, `xhigh`, `mtp=7`) | **136.07 tok/s** median / **136.27 tok/s** warm | Run 1 cold **`130.06 tok/s`**, cold `generate` **`142.64 tok/s`**; Dinkelbach `{1,2,4,8}` selector + `128/128` `dflashcheck` parity |
+| Base `bench` (`256 tok`, `mtp=7`) | **164.75 tok/s** (default) / **145.34 tok/s** (`xhigh`) | Warm peak **`166.10 tok/s`** (default) / **`146.18 tok/s`** (`xhigh`) |
+| Sampled decode (`T=0.7`, Swift `xhigh`, `mtp=7`) | **131.81 tok/s** median / **136.41 tok/s** warm | Bit-exact Coupled Gumbel-Max speculative verification (`T > 0`) |
+| Decode without MTP (`B=1`, `mtp=0`) | **80.8 – 81.0 tok/s** (`13.5 ms/step`) · **71.3 tok/s** @64K | Only `0.65 ms` overhead at 64K (`1.35 ms` QSA @64K) |
+| Super-chunk prefill (`1,024`-tok `B=N` `uvec4` WMMA) | **2,218 – 2,334 tok/s** (`2,620 tok/s` all-VRAM bound) | Cold `7,281`-tok WikiText-2: **`1,496 tok/s`**; `32K` prompt: **`19.75 s` (`1,659 tok/s`)**; `B=64` WMMA: **`592–603 tok/s`**; bit-exact `sccheck` |
+| Cached multi-turn & cross-agent prefill (`12×` LRU Pool) | **Bit-exact (`0/66,179,072` bytes)** cross-agent restore | Self-contained GDN + QSA KV + DFlash2 KV snapshots (`0 VRAM`, lazy RAM); live-GPU spill-on-switch & `23.2×` multi-turn speedup |
+| Model load (`qwen4.squid` v3 vs. safetensors) | **8.44 – 8.78 s** (`2.3+ GiB/s`) vs. `51.46 s` | **~6× faster** with frequency-sorted `expert_order.bin` pre-seeding |
 | Vision (`Qwen4MoeVisionModel` 27L BF16 + M-RoPE) | **`56.8 ms` (256×256) / `220 ms` (640×320)** | `0 MiB` permanent VRAM (pinned DDR5); `cosine=0.9999990`, `max_err=0.0012` vs. FP32 ref; `114–127 tok/s` visual QA with DFlash2 |
 
 Full roofline analysis, active roadmap, and A/B experiment logs (including reverted regressions) are in [THEORY.md](THEORY.md), [ROADMAP.md](ROADMAP.md), and [ledger.jsonl](ledger.jsonl).
@@ -85,7 +87,7 @@ zig build -Doptimize=fast -Dglslang=glslang
 .\tools\zig\zig.exe build -Doptimize=fast
 ```
 
-Output binary: `zig-out\bin\squid7800xt.exe` (all 42 compiled SPIR-V shaders are embedded directly in the executable).
+Output binary: `zig-out\bin\squid7800xt.exe` (all 51 compiled SPIR-V shaders are embedded directly in the executable).
 
 ---
 
@@ -93,7 +95,7 @@ Output binary: `zig-out\bin\squid7800xt.exe` (all 42 compiled SPIR-V shaders are
 
 ### 1. (Optional, Recommended for Qwen4) Pre-Pack Fast-Load `.squid` Cache
 
-Packs Qwen4 dense weights, FP8 LM head, BF16 embeddings, and all 10,240 NVFP4 routed experts once into `models/qwen4-35b-a3b-nvfp4/qwen4.squid` (`~19.3 GiB`), cutting subsequent loads from ~51 s to ~10 s (PLE shards `00001..00005` remain mmap'd directly from safetensors):
+Packs Qwen4 per-row INT8 dense weights, FP8 LM head, BF16 embeddings, and all 10,240 NVFP4 routed experts once into `models/swift-qwen4-35b-a3b-nvfp4/qwen4.squid` (`20.01 GiB`, `v3`), cutting subsequent loads from ~51 s to ~8.6 s (PLE shards remain mmap'd directly from safetensors):
 
 ```powershell
 .\zig-out\bin\squid7800xt.exe pack models/qwen4-35b-a3b-nvfp4
@@ -122,7 +124,7 @@ Common flags:
 - `--port 8000` / `--host 127.0.0.1` — binds dual-stack `127.0.0.1` and `[::1]` (use `0.0.0.0` or `::` for LAN)
 - `--api-key <key>` — optional auth (`Authorization: Bearer` / `X-API-Key`; disabled by default)
 - `--effort off|low|high|xhigh` (Qwen4; `none`/`medium` also accepted) or `--effort none|low|medium|high` (Inkling) — default thinking effort
-- `--no-prefix-cache` — disable the 3-slot host-RAM prefix cache
+- `--no-prefix-cache` — disable the host-RAM prefix cache (12-slot LRU pool on Qwen4, 3-slot on Inkling)
 - `--no-cache` / `--save-cache` — bypass or generate the Qwen4 `.squid` weight cache
 - `--vision` / `--no-vision` — preload Qwen4 Vision weights (`852 MiB` pinned DDR5, `0 MiB` VRAM) at startup or disable vision (default: auto-detected & lazy-loaded on first image)
 - `--image <path>` — attach one or more local images (PNG/JPEG/WebP/BMP) to `squid7800xt generate` (Qwen4)
@@ -153,8 +155,10 @@ Connect any client:
 # Hardware ceilings & kernel self-tests
 .\zig-out\bin\squid7800xt.exe ceilings
 .\zig-out\bin\squid7800xt.exe attncheck models/inkling-2-mini --ctx 8192 --mtp 0
-.\zig-out\bin\squid7800xt.exe dflashcheck models/qwen4-35b-a3b-nvfp4 --ctx 8192
-.\zig-out\bin\squid7800xt.exe visioncheck models/qwen4-35b-a3b-nvfp4 --image screenshot.png
+.\zig-out\bin\squid7800xt.exe dflashcheck models/swift-qwen4-35b-a3b-nvfp4 --ctx 8192
+.\zig-out\bin\squid7800xt.exe sccheck models/swift-qwen4-35b-a3b-nvfp4 --ctx 8192 --mtp 7
+.\zig-out\bin\squid7800xt.exe prefixcheck models/swift-qwen4-35b-a3b-nvfp4 --ctx 8192 --mtp 7
+.\zig-out\bin\squid7800xt.exe visioncheck models/swift-qwen4-35b-a3b-nvfp4 --image screenshot.png
 ```
 
 > **Tip for maximum VRAM / hot-expert capacity:** on Windows the desktop compositor reserves ~1.6–1.8 GiB of VRAM on the display GPU. Driving your monitor from the CPU's iGPU frees that VRAM for larger contexts (Inkling 128K all-experts-in-VRAM) and higher Qwen4 hot-expert cache residency.
@@ -164,9 +168,9 @@ Connect any client:
 ## Project Layout
 
 ```text
-build.zig              # Zig + glslang SPIR-V 1.6 build pipeline (embeds all 42 compute shaders)
+build.zig              # Zig + glslang SPIR-V 1.6 build pipeline (embeds all 51 compute shaders)
 src/
-  main.zig             # CLI entry point (ceilings, pack, load, generate, bench, profile, longctx, attncheck, dflashcheck, score, serve)
+  main.zig             # CLI entry point (ceilings, pack, load, generate, bench, profile, longctx, prefixcheck, sccheck, attncheck, dflashcheck, visioncheck, score, kld, calibrate-experts, serve)
   model_arch.zig       # Auto-detection of Inkling-2-Mini vs. Qwen4-35B-A3B from config.json
   vulkan.zig           # Zero-dependency dynamic vulkan-1.dll loader (Vulkan 1.4, BDA, WMMA, timestamps)
   vram_arena.zig       # Multi-slab BDA VRAM allocator with host-RAM fallback
@@ -183,14 +187,14 @@ src/
   server.zig           # Zero-malloc Winsock2 OpenAI + llama.cpp router-mode HTTP/SSE server
   # Qwen4-35B-A3B + DFlash2 backend
   qwen4_constants.zig  # Comptime-verified Qwen4-35B-A3B & DFlash2 geometry & special token IDs
-  qwen4_weights.zig    # NVFP4/FP8 loader, Dynamic LRU Expert Cache, mmap PLE tables, .squid cache packer/loader
+  qwen4_weights.zig    # INT8/FP8/NVFP4 loader, Frequency-Pre-Seeded Dynamic LRU Expert Cache, mmap PLE tables, .squid v3 packer/loader
   qwen4_dflash.zig     # DFlash2 5-layer block-diffusion drafter + bilinear candidate path selector
-  qwen4_engine.zig     # Pre-recorded B=1/8/64 & adaptive verify/commit engine + 3-slot prefix cache + GPU profiler
+  qwen4_engine.zig     # Pre-recorded B=1/8/64/1024 super-chunk & Dinkelbach adaptive verify/commit engine + 12-slot LRU prefix pool + GPU profiler
   qwen4_tokenizer.zig  # Zero-malloc Qwen4 tiktoken BPE tokenizer (248,320 vocab)
   qwen4_vision.zig     # Zero-dependency Win32 WIC image loader + 27L BF16 ViT + 16-slot encoded image cache
   qwen4_server.zig     # Zero-malloc Winsock2 OpenAI + llama.cpp server + Qwen4 XML tools & multimodal vision
-shaders/               # 42 GLSL 4.60 / SPIR-V 1.6 compute shaders + 2 shared headers (common.glsl, nvfp4_scale_search.glsl)
+shaders/               # 51 GLSL 4.60 / SPIR-V 1.6 compute shaders + 2 shared headers (common.glsl, nvfp4_scale_search.glsl)
 THEORY.md              # RX 7800 XT roofline & memory-budget model
 ROADMAP.md             # Current baseline, completed tracks, and prioritized next steps
-ledger.jsonl           # Machine-readable experiment results (Exps 0-23)
+ledger.jsonl           # Machine-readable experiment results (Exps 0-28)
 ```
