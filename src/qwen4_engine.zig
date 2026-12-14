@@ -1347,11 +1347,11 @@ pub const Qwen4Engine = struct {
         if (!found_empty) self.prefix_cache.evictions += 1;
 
         var cp = &self.prefix_cache.checkpoints[slot];
-        // Lazy-allocate host RAM buffers for this slot on first use (0 extra VRAM!)
+        // Lazy-allocate host RAM buffers for this slot on first use (0 extra VRAM, unzeroed since overwritten immediately!)
         const state_bytes: usize = @intCast(self.state_buf.size);
         if (cp.state_ram.len < state_bytes) {
             if (cp.state_ram.len > 0) tiger.free_host_slice(u8, cp.state_ram);
-            cp.state_ram = tiger.alloc_host_zeroed(u8, state_bytes);
+            cp.state_ram = tiger.alloc_host_uninit(u8, state_bytes);
         }
         self.copy_gpu_to_host(self.state_buf, cp.state_ram);
 
@@ -1360,7 +1360,7 @@ pub const Qwen4Engine = struct {
                 const df_bytes: usize = @intCast(df.kv_buf.size);
                 if (cp.df_kv_ram.len < df_bytes) {
                     if (cp.df_kv_ram.len > 0) tiger.free_host_slice(u8, cp.df_kv_ram);
-                    cp.df_kv_ram = tiger.alloc_host_zeroed(u8, df_bytes);
+                    cp.df_kv_ram = tiger.alloc_host_uninit(u8, df_bytes);
                 }
                 self.copy_gpu_to_host(df.kv_buf, cp.df_kv_ram);
             }
@@ -1371,7 +1371,8 @@ pub const Qwen4Engine = struct {
             const need_kv = self.qsa_kv_snapshot_bytes(pos);
             if (cp.kv_ram.len < need_kv) {
                 if (cp.kv_ram.len > 0) tiger.free_host_slice(u8, cp.kv_ram);
-                cp.kv_ram = tiger.alloc_host_zeroed(u8, need_kv);
+                const cap_pos: u32 = @intCast(@min(@as(u64, prefix_kv_max_tokens), tiger.align_up_u64(@max(pos, 512), 4096)));
+                cp.kv_ram = tiger.alloc_host_uninit(u8, @max(need_kv, self.qsa_kv_snapshot_bytes(cap_pos)));
             }
             var spans: [q4c.qsa_layer_count * 5]QsaCopySpan = undefined;
             const n_sp = self.build_qsa_kv_spans(pos, 0, &spans);
@@ -1383,7 +1384,8 @@ pub const Qwen4Engine = struct {
 
         if (cp.tokens.len < pos) {
             if (cp.tokens.len > 0) tiger.free_host_slice(i32, cp.tokens);
-            cp.tokens = tiger.alloc_host_zeroed(i32, pos);
+            const cap_tok: usize = @intCast(tiger.align_up_u64(@max(pos, 512), 4096));
+            cp.tokens = tiger.alloc_host_uninit(i32, @max(pos, cap_tok));
         }
         @memcpy(cp.tokens[0..pos], prompt_ids[0..pos]);
 
@@ -2740,6 +2742,7 @@ pub const Qwen4Engine = struct {
                 const blocks: [*]Qwen4ControlBlock = @ptrCast(self.ctrl);
                 const ctrl0 = self.ctrl;
                 while (if (run_final_lm) (pi + N < end) else (pi + N <= end)) : (pi += N) {
+                    self.weights.ple.prefetch_sequence(prompt_ids[pi .. pi + N], prev2.*, prev1.*);
                     for (0..S) |si| {
                         if (si > 0) blocks[si] = ctrl0.*;
                         self.ctrl = &blocks[si];
@@ -2767,6 +2770,10 @@ pub const Qwen4Engine = struct {
                     pos.* += @intCast(N);
                 }
             }
+        }
+        // Batch-prefetch remaining tail (<256 tokens) in one high-QD PrefetchVirtualMemory call!
+        if (pi < end) {
+            self.weights.ple.prefetch_sequence(prompt_ids[pi..end], prev2.*, prev1.*);
         }
         if (self.cmd_b64 != null) {
             while (if (run_final_lm) (pi + 64 < end) else (pi + 64 <= end)) : (pi += 64) {
@@ -3060,16 +3067,9 @@ pub const Qwen4Engine = struct {
             cur_pos = sys_end;
         }
 
-        // Deepest 2048-token boundary before prompt end
-        const p2k: usize = ((prompt_ids.len - 1) / 2048) * 2048;
-        if (self.prefix_cache.enabled and p2k >= 2048 and p2k > cur_pos) {
-            self.prefill_range(prompt_ids, cur_pos, p2k, &prev2, &prev1, &pos, false, mm_plan);
-            const p2k_delta: i32 = if (has_mm) (pos_thw[p2k - 1][0] + 1 - @as(i32, @intCast(p2k))) else 0;
-            self.save_prefix_checkpoint_lru(prompt_ids, @intCast(p2k), prev2, prev1, p2k_delta, mm_hash, first_vis_pos, null);
-            cur_pos = p2k;
-        }
-
-        // Final uncached suffix ending with cmd_b1 (run_lm_head = true)
+        // Final uncached suffix ending with cmd_b1 (run_lm_head = true).
+        // Avoid mid-turn 2K splits: they fragment 1024-token super-chunks and double 200+ MiB GPU->Host copies
+        // on linear multi-turn sessions (spill-on-switch + prefill-end checkpoints already cover branching!).
         self.prefill_range(prompt_ids, cur_pos, prompt_ids.len, &prev2, &prev1, &pos, true, mm_plan);
 
         // Switch cleanly to fast 1D decode mode with exact `final_rope_delta` (0 for text-only)!
@@ -3077,7 +3077,8 @@ pub const Qwen4Engine = struct {
         self.ctrl.mrope_active = 0;
         self.ctrl.rope_delta = final_rope_delta;
 
-        // Record full prompt into session_tokens and save prefill-end checkpoint into LRU pool before decode mutates state!
+        // Record full prompt into session_tokens and save prefill-end checkpoint into LRU pool when cold
+        // or after substantial new prefill (>=512 tokens), avoiding 250 MiB copies on tiny linear turns!
         if (self.prefix_cache.enabled) {
             const copy_len = @min(prompt_ids.len, self.prefix_cache.session_tokens.len);
             @memcpy(self.prefix_cache.session_tokens[start_pos..copy_len], prompt_ids[start_pos..copy_len]);
@@ -3088,7 +3089,7 @@ pub const Qwen4Engine = struct {
             self.prefix_cache.gpu_live_prev2 = prev2;
             self.prefix_cache.gpu_live_prev1 = prev1;
             self.prefix_cache.gpu_live_rope_delta = final_rope_delta;
-            if (prompt_ids.len >= 32) {
+            if (prompt_ids.len >= 32 and (start_pos == 0 or prompt_ids.len - start_pos >= 512)) {
                 self.save_prefix_checkpoint_lru(prompt_ids, @intCast(pos), prev2, prev1, final_rope_delta, mm_hash, first_vis_pos, null);
             }
         }
@@ -3096,10 +3097,12 @@ pub const Qwen4Engine = struct {
         // Coupled Gumbel-Max speculative verification works bit-identically for BOTH greedy (T=0) AND sampled (T>0)!
         const use_spec = (mtp_k > 0 and self.dflash != null);
 
-        // Promote the hottest experts observed during prefill in parallel 32-slot DMA bursts so decode starts warm!
+        // Promote the hottest experts observed near the end of prefill, then clear stale prefill
+        // cold_hits so decode promotions track only active decode routing instead of thrashing!
         if (prompt_ids.len - start_pos >= 8) {
-            self.weights.experts.flush_promotions(self.ctx, 2, 192);
+            self.weights.experts.flush_promotions(self.ctx, 2, 64);
         }
+        self.weights.experts.clear_cold_hits();
         stats.prefill_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t_pf0)) / 1_000_000.0;
 
         // First sampled token came out of the last prefill step!
@@ -3121,6 +3124,7 @@ pub const Qwen4Engine = struct {
 
                 self.ctrl.pos = pos;
                 self.ctrl.tokens[0] = next_tok;
+                self.weights.ple.prefetch_sequence(self.ctrl.tokens[0..1], prev2, prev1);
                 self.weights.ple.lookup_token_f16(prev2, prev1, next_tok, self.ple_in_h);
                 prev2 = prev1;
                 prev1 = next_tok;
@@ -3201,6 +3205,9 @@ pub const Qwen4Engine = struct {
                 self.ctrl.pos = pos;
                 self.ctrl.tokens[0] = next_tok;
                 for (0..n_draft_v) |i| self.ctrl.tokens[i + 1] = drafts[i];
+
+                // Batch-prefetch all v_b * 8 PLE mmap pages in parallel at high NVMe QD before CPU lookups!
+                self.weights.ple.prefetch_sequence(self.ctrl.tokens[0..v_b], prev2, prev1);
 
                 var p2 = prev2;
                 var p1 = prev1;

@@ -103,6 +103,58 @@ pub const PleWeights = struct {
         }
     }
 
+    /// Collects the 8 mmap row addresses for a single token without dereferencing them (0 page faults).
+    inline fn collect_token_ranges(self: *const PleWeights, prev2: i32, prev1: i32, cur: i32, out: *[q4c.ple_num_heads]tiger.Win32MemoryRangeEntry) void {
+        const eos = q4c.pad_token_id;
+        const t0: i64 = cur;
+        const t1: i64 = if (cur == eos) eos else prev1;
+        const t2: i64 = if (cur == eos or prev1 == eos) eos else prev2;
+
+        const m0 = t0 * self.multipliers[0];
+        const m_bi = m0 ^ (t1 * self.multipliers[1]);
+        const m_tri = m_bi ^ (t2 * self.multipliers[2]);
+
+        var h: u32 = 0;
+        while (h < q4c.ple_num_heads) : (h += 1) {
+            const mixed: i64 = if (h < q4c.ple_heads_per_ngram) m_bi else m_tri;
+            const vs: i64 = self.head_vocab_sizes[h];
+            const rem: i64 = @mod(mixed, vs);
+            const row: u64 = @intCast(rem + self.head_offsets[h]);
+            out[h] = .{
+                .VirtualAddress = @ptrCast(self.row_ptr(row)),
+                .NumberOfBytes = q4c.ple_head_dim,
+            };
+        }
+    }
+
+    /// Batch-prefetches PLE mmap pages for `tokens` at high NVMe queue depth via PrefetchVirtualMemory.
+    /// Eliminates serialized QD=1 NVMe page faults across the 20.48 GB mmap'd table on cold prompts & decode!
+    pub fn prefetch_sequence(self: *const PleWeights, tokens: []const i32, init_prev2: i32, init_prev1: i32) void {
+        if (tokens.len == 0 or self.total_rows == 0) return;
+        const max_batch_toks: usize = 512;
+        var entries: [max_batch_toks * q4c.ple_num_heads]tiger.Win32MemoryRangeEntry = undefined;
+        var p2 = init_prev2;
+        var p1 = init_prev1;
+        var i: usize = 0;
+        while (i < tokens.len) {
+            const take = @min(max_batch_toks, tokens.len - i);
+            var k: usize = 0;
+            while (k < take) : (k += 1) {
+                const tok = tokens[i + k];
+                self.collect_token_ranges(p2, p1, tok, @ptrCast(&entries[k * q4c.ple_num_heads]));
+                if (tok == q4c.pad_token_id) {
+                    p2 = q4c.pad_token_id;
+                    p1 = q4c.pad_token_id;
+                } else {
+                    p2 = p1;
+                    p1 = tok;
+                }
+            }
+            tiger.prefetch_virtual_memory(entries[0 .. take * q4c.ple_num_heads]);
+            i += take;
+        }
+    }
+
     inline fn row_ptr(self: *const PleWeights, global_row: u64) [*]const u8 {
         tiger.assert(global_row < self.total_rows);
         // Almost all shards have identical row count (1,250,028), so direct guess + tiny adjust is O(1).
@@ -401,7 +453,20 @@ pub const ExpertLruCache = struct {
         }
 
         if (self.host_per_layer == 0 or self.vram_per_layer == 0) return;
-        self.tick += 1;
+
+        // Always update hit/miss telemetry across all valid_B tokens, but for large prefill batches
+        // (clamped_B > 8) only update LRU recency ticks & cold_hits on the final 32 tokens with
+        // per-token ticks. Updating all 160 VRAM slots with one shared tick flattens the expert_order
+        // rank prior and floods cold_hits with stale prefill counts that thrash decode!
+        const lru_start_tok: usize = if (clamped_B > 8 and clamped_B > 32) (clamped_B - 32) else 0;
+        const lru_start_idx: usize = lru_start_tok * q4c.top_k_experts;
+        const per_tok_tick: bool = (clamped_B > 8);
+        const base_tick = self.tick + 1;
+        if (per_tok_tick) {
+            self.tick += @as(u64, clamped_B - lru_start_tok);
+        } else {
+            self.tick += 1;
+        }
         const cur_tick = self.tick;
 
         var l: u32 = 0;
@@ -415,12 +480,17 @@ pub const ExpertLruCache = struct {
                 const e: u32 = @intCast(eid_i);
                 if (self.is_in_vram[l][e]) {
                     self.total_hits += 1;
-                    self.vram_last_tick[v_base + self.slot_of_expert[l][e]] = cur_tick;
+                    if (idx >= lru_start_idx) {
+                        const tok_t = if (per_tok_tick) (base_tick + @as(u64, (idx - lru_start_idx) / q4c.top_k_experts)) else cur_tick;
+                        self.vram_last_tick[v_base + self.slot_of_expert[l][e]] = tok_t;
+                    }
                 } else {
                     self.total_misses += 1;
-                    const prev = self.cold_hits[l][e];
-                    if (prev < 65535) self.cold_hits[l][e] = prev + 1;
-                    if (prev == 1) self.pending_ready += 1;
+                    if (idx >= lru_start_idx) {
+                        const prev = self.cold_hits[l][e];
+                        if (prev < 65535) self.cold_hits[l][e] = prev + 1;
+                        if (prev == 1) self.pending_ready += 1;
+                    }
                 }
             }
         }
@@ -478,10 +548,13 @@ pub const ExpertLruCache = struct {
             const v_base = @as(usize, layer) * self.vram_per_layer;
 
             // Pick least-recently-used VRAM slot in this layer (never evict a slot used this tick!).
-            var best_s: u32 = 0;
+            // Scan from highest slot down to 0 so any tick ties evict the coldest expert_order rank
+            // (slot vpl-1) rather than rank 0 (the #1 hottest expert in the layer)!
+            var best_s: u32 = self.vram_per_layer - 1;
             var best_t: u64 = std.math.maxInt(u64);
-            var s: u32 = 0;
-            while (s < self.vram_per_layer) : (s += 1) {
+            var s: u32 = self.vram_per_layer;
+            while (s > 0) {
+                s -= 1;
                 const lt = self.vram_last_tick[v_base + s];
                 if (lt < best_t) {
                     best_t = lt;
@@ -578,6 +651,13 @@ pub const ExpertLruCache = struct {
             ctx.submit_and_wait(ctx.imm_cmd);
             self.commit_wave_tables(wave[0..wn]);
         }
+    }
+
+    pub fn clear_cold_hits(self: *ExpertLruCache) void {
+        for (&self.cold_hits) |*row| {
+            @memset(row, 0);
+        }
+        self.pending_ready = 0;
     }
 
     pub fn decay_cold_hits(self: *ExpertLruCache) void {

@@ -93,6 +93,38 @@ pub const FILETIME = extern struct {
     dwHighDateTime: u32,
 };
 
+pub const Win32MemoryRangeEntry = extern struct {
+    VirtualAddress: *const anyopaque,
+    NumberOfBytes: usize,
+};
+
+pub const PrefetchVirtualMemoryFn = *const fn (
+    hProcess: HANDLE,
+    NumberOfEntries: usize,
+    VirtualAddresses: [*]const Win32MemoryRangeEntry,
+    Flags: u32,
+) callconv(.winapi) i32;
+
+var pfn_prefetch_vm: ?PrefetchVirtualMemoryFn = null;
+var pfn_prefetch_vm_init: bool = false;
+
+/// Hints Windows Memory Manager to batch-fault mmap pages in parallel at high NVMe queue depth.
+pub fn prefetch_virtual_memory(entries: []const Win32MemoryRangeEntry) void {
+    if (entries.len == 0) return;
+    if (!pfn_prefetch_vm_init) {
+        pfn_prefetch_vm_init = true;
+        if (LoadLibraryA("kernel32.dll")) |hmod| {
+            if (GetProcAddress(hmod, "PrefetchVirtualMemory")) |sym| {
+                pfn_prefetch_vm = @ptrCast(@alignCast(sym));
+            }
+        }
+    }
+    if (pfn_prefetch_vm) |f| {
+        const cur_proc: HANDLE = @ptrFromInt(std.math.maxInt(usize)); // GetCurrentProcess() pseudo-handle (-1)
+        _ = f(cur_proc, entries.len, entries.ptr, 0);
+    }
+}
+
 pub extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) HMODULE;
 pub extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 pub extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) i32;
@@ -260,6 +292,15 @@ pub fn epoch_seconds() i64 {
 pub fn alloc_host_zeroed(comptime T: type, count: usize) []T {
     assert(count > 0);
     const raw: ?*anyopaque = calloc(count, @sizeOf(T));
+    assert(raw != null);
+    const typed: [*]T = @ptrCast(@alignCast(raw.?));
+    return typed[0..count];
+}
+
+/// Allocate uninitialized host memory when the caller immediately overwrites the entire buffer.
+pub fn alloc_host_uninit(comptime T: type, count: usize) []T {
+    assert(count > 0);
+    const raw: ?*anyopaque = malloc(count * @sizeOf(T));
     assert(raw != null);
     const typed: [*]T = @ptrCast(@alignCast(raw.?));
     return typed[0..count];

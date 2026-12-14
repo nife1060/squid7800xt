@@ -44,13 +44,14 @@ const uint DF_HDIM = 128u;
 const uint DF_WIN = 2048u;
 const uint DF_BLOCK = 8u;
 const uint DF_NUM_GROUPS = 128u; // 2048 / 16
+const uint DF_SPLIT_STRIDE = 132u; // o[128] + m + l + 2 pad floats
 const float DF_ROPE_THETA = 10000000.0;
 const float DF_INV_SQRT_128 = 0.08838834764831845;
 
 shared float s_sg[2];
 shared float s_vec[128];
-shared vec2 s_df_k[2][64];
-shared vec2 s_df_v[2][64];
+shared vec2 s_df_k[4][64];
+shared vec2 s_df_v[4][64];
 
 void apply_full_rope_128(uint tid, float pos_f) {
     // NeoX rotate_half over full 128 dims: pairs (j, j+64)
@@ -210,13 +211,15 @@ void main() {
     }
 
     if (pc.mode == 4u) {
-        // GQA-4 Shared Draft Sliding-Window Attention over cached target context + ephemeral draft block KV!
-        // Grid: (4, 8, 1), Local: 128 threads (2 Wave64s = 4 Q-heads, 2 Q-heads/Wave64, 2 dims/lane).
-        // Zero barriers inside QK dot (hardware Wave64 subgroupAdd); 4x fewer KV reads & barriers!
+        // Split-K GQA-4 Shared Draft Sliding-Window Attention over cached target context + ephemeral draft block KV!
+        // Grid: (4, 8, n_splits), Local: 128 threads (2 Wave64s = 4 Q-heads, 2 Q-heads/Wave64, 2 dims/lane).
+        // 8-way Split-K (256 WGs saturating all 60 RDNA 3 CUs) + 4-token cooperative LDS tiles (16x fewer barriers)!
         uint kvh = gl_WorkGroupID.x >> 1u;   // 0 or 1
         uint q_half = gl_WorkGroupID.x & 1u; // 0 or 1
         uint b = gl_WorkGroupID.y;
-        if (kvh >= DF_KV_HEADS || b >= DF_BLOCK) return;
+        uint sp = gl_WorkGroupID.z;
+        uint n_splits = max(pc.p1, 1u);
+        if (kvh >= DF_KV_HEADS || b >= DF_BLOCK || sp >= n_splits) return;
 
         uint lane = tid & 63u;
         uint h0 = kvh * 8u + q_half * 4u + sg * 2u;
@@ -225,7 +228,25 @@ void main() {
         uint anchor_pos = uint(I32Buf(pc.a6).data[0]);
         uint q_pos = anchor_pos + b;
         uint win_start = (q_pos + 1u > DF_WIN) ? (q_pos + 1u - DF_WIN) : 0u;
+        uint ctx_len = (anchor_pos > win_start) ? (anchor_pos - win_start) : 0u;
+        uint chunk = (ctx_len + n_splits - 1u) / n_splits;
+        uint t_beg = win_start + min(sp * chunk, ctx_len);
+        uint t_end = win_start + min((sp + 1u) * chunk, ctx_len);
         uint blk_end = (pc.p0 != 0u) ? (b + 1u) : DF_BLOCK;
+
+        // Fast early exit for empty splits (when anchor_pos is small)
+        if (t_beg >= t_end && sp > 0u) {
+            if (n_splits > 1u && lane == 0u) {
+                F32Buf dst = F32Buf(pc.a5);
+                uint b0 = ((b * DF_HEADS + h0) * n_splits + sp) * DF_SPLIT_STRIDE;
+                uint b1 = ((b * DF_HEADS + h1) * n_splits + sp) * DF_SPLIT_STRIDE;
+                dst.data[b0 + 128u] = -1e30;
+                dst.data[b0 + 129u] = 0.0;
+                dst.data[b1 + 128u] = -1e30;
+                dst.data[b1 + 129u] = 0.0;
+            }
+            return;
+        }
 
         F32Buf qbuf = F32Buf(pc.a0);
         uint q0_off = (b * DF_HEADS + h0) * DF_HDIM + lane * 2u;
@@ -240,20 +261,28 @@ void main() {
         float m1 = -1e30, l1 = 0.0;
         vec2 o1 = vec2(0.0);
 
-        // 1. Target context KV in [win_start .. anchor_pos), 2 tokens per cooperative tile!
-        for (uint t0 = win_start; t0 < anchor_pos; t0 += 2u) {
-            uint n2 = min(2u, anchor_pos - t0);
-            if (sg < n2) {
-                uint slot = (t0 + sg) & (DF_WIN - 1u);
-                uint64_t off_b = kv_head_bytes + uint64_t(slot) * uint64_t(DF_HDIM) * 2ul;
-                uint kr = U32Buf(pc.a1 + off_b).data[lane];
-                uint vr = U32Buf(pc.a2 + off_b).data[lane];
-                s_df_k[sg][lane] = vec2(uintBitsToFloat((kr & 0xFFFFu) << 16u), uintBitsToFloat(kr & 0xFFFF0000u));
-                s_df_v[sg][lane] = vec2(uintBitsToFloat((vr & 0xFFFFu) << 16u), uintBitsToFloat(vr & 0xFFFF0000u));
+        // 1. Target context KV in this split's slice [t_beg .. t_end), 4 tokens per cooperative tile!
+        for (uint t0 = t_beg; t0 < t_end; t0 += 4u) {
+            uint n4 = min(4u, t_end - t0);
+            if (sg < n4) {
+                uint slot0 = (t0 + sg) & (DF_WIN - 1u);
+                uint64_t off0 = kv_head_bytes + uint64_t(slot0) * uint64_t(DF_HDIM) * 2ul;
+                uint kr0 = U32Buf(pc.a1 + off0).data[lane];
+                uint vr0 = U32Buf(pc.a2 + off0).data[lane];
+                s_df_k[sg][lane] = vec2(uintBitsToFloat((kr0 & 0xFFFFu) << 16u), uintBitsToFloat(kr0 & 0xFFFF0000u));
+                s_df_v[sg][lane] = vec2(uintBitsToFloat((vr0 & 0xFFFFu) << 16u), uintBitsToFloat(vr0 & 0xFFFF0000u));
+            }
+            if (sg + 2u < n4) {
+                uint slot1 = (t0 + sg + 2u) & (DF_WIN - 1u);
+                uint64_t off1 = kv_head_bytes + uint64_t(slot1) * uint64_t(DF_HDIM) * 2ul;
+                uint kr1 = U32Buf(pc.a1 + off1).data[lane];
+                uint vr1 = U32Buf(pc.a2 + off1).data[lane];
+                s_df_k[sg + 2u][lane] = vec2(uintBitsToFloat((kr1 & 0xFFFFu) << 16u), uintBitsToFloat(kr1 & 0xFFFF0000u));
+                s_df_v[sg + 2u][lane] = vec2(uintBitsToFloat((vr1 & 0xFFFFu) << 16u), uintBitsToFloat(vr1 & 0xFFFF0000u));
             }
             barrier();
 
-            for (uint sub = 0u; sub < n2; ++sub) {
+            for (uint sub = 0u; sub < n4; ++sub) {
                 vec2 kv = s_df_k[sub][lane];
                 vec2 vv = s_df_v[sub][lane];
 
@@ -276,45 +305,101 @@ void main() {
             barrier();
         }
 
-        // 2. Ephemeral draft block KV [0 .. blk_end), 2 tokens per tile!
-        F32Buf kb = F32Buf(pc.a3);
-        F32Buf vb = F32Buf(pc.a4);
-        for (uint j0 = 0u; j0 < blk_end; j0 += 2u) {
-            uint n2 = min(2u, blk_end - j0);
-            if (sg < n2) {
-                uint idx = ((j0 + sg) * DF_KV_HEADS + kvh) * DF_HDIM + lane * 2u;
-                s_df_k[sg][lane] = vec2(kb.data[idx], kb.data[idx + 1u]);
-                s_df_v[sg][lane] = vec2(vb.data[idx], vb.data[idx + 1u]);
+        // 2. Ephemeral draft block KV [0 .. blk_end), owned by split 0!
+        if (sp == 0u) {
+            F32Buf kb = F32Buf(pc.a3);
+            F32Buf vb = F32Buf(pc.a4);
+            for (uint j0 = 0u; j0 < blk_end; j0 += 4u) {
+                uint n4 = min(4u, blk_end - j0);
+                if (sg < n4) {
+                    uint idx0 = ((j0 + sg) * DF_KV_HEADS + kvh) * DF_HDIM + lane * 2u;
+                    s_df_k[sg][lane] = vec2(kb.data[idx0], kb.data[idx0 + 1u]);
+                    s_df_v[sg][lane] = vec2(vb.data[idx0], vb.data[idx0 + 1u]);
+                }
+                if (sg + 2u < n4) {
+                    uint idx1 = ((j0 + sg + 2u) * DF_KV_HEADS + kvh) * DF_HDIM + lane * 2u;
+                    s_df_k[sg + 2u][lane] = vec2(kb.data[idx1], kb.data[idx1 + 1u]);
+                    s_df_v[sg + 2u][lane] = vec2(vb.data[idx1], vb.data[idx1 + 1u]);
+                }
+                barrier();
+
+                for (uint sub = 0u; sub < n4; ++sub) {
+                    vec2 kv = s_df_k[sub][lane];
+                    vec2 vv = s_df_v[sub][lane];
+
+                    float sc0 = subgroupAdd(dot(q0, kv));
+                    float mn0 = max(m0, sc0);
+                    float a0 = exp(m0 - mn0);
+                    float p0 = exp(sc0 - mn0);
+                    l0 = fma(l0, a0, p0);
+                    o0 = fma(o0, vec2(a0), vv * p0);
+                    m0 = mn0;
+
+                    float sc1 = subgroupAdd(dot(q1, kv));
+                    float mn1 = max(m1, sc1);
+                    float a1 = exp(m1 - mn1);
+                    float p1 = exp(sc1 - mn1);
+                    l1 = fma(l1, a1, p1);
+                    o1 = fma(o1, vec2(a1), vv * p1);
+                    m1 = mn1;
+                }
+                barrier();
             }
-            barrier();
-
-            for (uint sub = 0u; sub < n2; ++sub) {
-                vec2 kv = s_df_k[sub][lane];
-                vec2 vv = s_df_v[sub][lane];
-
-                float sc0 = subgroupAdd(dot(q0, kv));
-                float mn0 = max(m0, sc0);
-                float a0 = exp(m0 - mn0);
-                float p0 = exp(sc0 - mn0);
-                l0 = fma(l0, a0, p0);
-                o0 = fma(o0, vec2(a0), vv * p0);
-                m0 = mn0;
-
-                float sc1 = subgroupAdd(dot(q1, kv));
-                float mn1 = max(m1, sc1);
-                float a1 = exp(m1 - mn1);
-                float p1 = exp(sc1 - mn1);
-                l1 = fma(l1, a1, p1);
-                o1 = fma(o1, vec2(a1), vv * p1);
-                m1 = mn1;
-            }
-            barrier();
         }
 
-        vec2 y0 = (l0 > 0.0) ? (o0 / l0) : vec2(0.0);
-        vec2 y1 = (l1 > 0.0) ? (o1 / l1) : vec2(0.0);
-        F16Vec2Buf(pc.a5).data[(b * DF_HEADS + h0) * 64u + lane] = f16vec2(float16_t(y0.x), float16_t(y0.y));
-        F16Vec2Buf(pc.a5).data[(b * DF_HEADS + h1) * 64u + lane] = f16vec2(float16_t(y1.x), float16_t(y1.y));
+        if (n_splits == 1u) {
+            vec2 y0 = (l0 > 0.0) ? (o0 / l0) : vec2(0.0);
+            vec2 y1 = (l1 > 0.0) ? (o1 / l1) : vec2(0.0);
+            F16Vec2Buf(pc.a5).data[(b * DF_HEADS + h0) * 64u + lane] = f16vec2(float16_t(y0.x), float16_t(y0.y));
+            F16Vec2Buf(pc.a5).data[(b * DF_HEADS + h1) * 64u + lane] = f16vec2(float16_t(y1.x), float16_t(y1.y));
+        } else {
+            F32Buf dst = F32Buf(pc.a5);
+            uint b0 = ((b * DF_HEADS + h0) * n_splits + sp) * DF_SPLIT_STRIDE;
+            dst.data[b0 + lane * 2u] = o0.x;
+            dst.data[b0 + lane * 2u + 1u] = o0.y;
+            if (lane == 0u) {
+                dst.data[b0 + 128u] = m0;
+                dst.data[b0 + 129u] = l0;
+            }
+            uint b1 = ((b * DF_HEADS + h1) * n_splits + sp) * DF_SPLIT_STRIDE;
+            dst.data[b1 + lane * 2u] = o1.x;
+            dst.data[b1 + lane * 2u + 1u] = o1.y;
+            if (lane == 0u) {
+                dst.data[b1 + 128u] = m1;
+                dst.data[b1 + 129u] = l1;
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 8u) {
+        // Split-K Merge for DFlash2 Sliding-Window Attention: Grid=(16, 8, 1), Local=128 (1 dim/thread).
+        // a0 = draft_split_buf [8, 16, n_splits, 132] F32, a1 = draft_attn_h [8, 2048] F16, p0 = n_splits.
+        uint h = gl_WorkGroupID.x;
+        uint b = gl_WorkGroupID.y;
+        uint n_splits = pc.p0;
+        if (h >= DF_HEADS || b >= DF_BLOCK) return;
+
+        F32Buf spb = F32Buf(pc.a0);
+        uint hb_base = (b * DF_HEADS + h) * n_splits * DF_SPLIT_STRIDE;
+        float m_tot = -1e30;
+        float l_tot = 0.0;
+        float o_tot = 0.0;
+        for (uint s = 0u; s < n_splits; ++s) {
+            uint sb = hb_base + s * DF_SPLIT_STRIDE;
+            float ls = spb.data[sb + 129u];
+            if (ls <= 0.0) continue;
+            float ms = spb.data[sb + 128u];
+            float os = spb.data[sb + tid];
+            float mn = max(m_tot, ms);
+            float a = (l_tot > 0.0) ? exp(m_tot - mn) : 0.0;
+            float p = exp(ms - mn);
+            o_tot = fma(o_tot, a, os * p);
+            l_tot = fma(l_tot, a, ls * p);
+            m_tot = mn;
+        }
+        float y = (l_tot > 0.0) ? (o_tot / l_tot) : 0.0;
+        F16Buf(pc.a1).data[(b * DF_HEADS + h) * DF_HDIM + tid] = float16_t(y);
         return;
     }
 

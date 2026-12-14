@@ -118,6 +118,7 @@ pub const DFlash2 = struct {
     draft_v_blk: u64 = 0, // [8, 256] F32
     draft_q: u64 = 0, // [8, 16, 128] F32
     draft_k_blk: u64 = 0, // [8, 2, 128] F32
+    draft_split_buf: u64 = 0, // [8, 16, 8, 132] F32 (528 KiB Split-K partials inside existing slab)
     draft_attn_h: u64 = 0, // [8, 2048] F16
     draft_sub_out: u64 = 0, // [8, 2048] F32
     draft_gate: u64 = 0, // [8, 6144] F32
@@ -272,6 +273,7 @@ pub const DFlash2 = struct {
         self.draft_v_blk = self.arena.alloc_addr(B * 256 * 4);
         self.draft_q = self.arena.alloc_addr(B * q4c.hidden_dim * 4);
         self.draft_k_blk = self.arena.alloc_addr(B * 256 * 4);
+        self.draft_split_buf = self.arena.alloc_addr(B * q4c.dflash_head_count * 8 * 132 * 4);
         self.draft_attn_h = self.arena.alloc_addr(B * q4c.hidden_dim * 2);
         self.draft_sub_out = self.arena.alloc_addr(B * q4c.hidden_dim * 4);
         self.draft_gate = self.arena.alloc_addr(B * q4c.dflash_intermediate_dim * 4);
@@ -533,19 +535,34 @@ pub const DFlash2 = struct {
             }, q4c.dflash_head_count + q4c.dflash_kv_head_count, B, 1);
             self.ctx.cmd_compute_barrier(cmd);
 
-            // GQA-4 Shared Sliding-Window Attention (cached target ctx KV + ephemeral block KV)
+            // 8-way Split-K GQA-4 Shared Sliding-Window Attention (256 WGs, 4-tok LDS tiles) + Merge!
+            const df_splits: u32 = 8;
             self.dispatch(cmd, self.pipe_ops, Q4DFlashPC{
                 .a0 = self.draft_q,
                 .a1 = self.k_cache[dl],
                 .a2 = self.v_cache[dl],
                 .a3 = self.draft_k_blk,
                 .a4 = self.draft_v_blk,
-                .a5 = self.draft_attn_h,
+                .a5 = self.draft_split_buf,
                 .a6 = d_anchor_pos,
                 .p0 = if (self.is_causal) 1 else 0,
-                .p1 = 0,
+                .p1 = df_splits,
                 .mode = 4,
-            }, q4c.dflash_kv_head_count * 2, B, 1);
+            }, q4c.dflash_kv_head_count * 2, B, df_splits);
+            self.ctx.cmd_compute_barrier(cmd);
+
+            self.dispatch(cmd, self.pipe_ops, Q4DFlashPC{
+                .a0 = self.draft_split_buf,
+                .a1 = self.draft_attn_h,
+                .a2 = 0,
+                .a3 = 0,
+                .a4 = 0,
+                .a5 = 0,
+                .a6 = 0,
+                .p0 = df_splits,
+                .p1 = 0,
+                .mode = 8,
+            }, q4c.dflash_head_count, B, 1);
             self.ctx.cmd_compute_barrier(cmd);
 
             // o_proj -> draft_sub_out [8, 2048] F32
@@ -744,6 +761,33 @@ pub const DFlash2 = struct {
 
         // Bilinear Candidate Path Selector (refs/qwen4/dflash2_candidate_selector.py greedy_path):
         //   S_t(a, b) = U_t(b) + <A(a) * H(h_t), B(b)>
+        // Batch-prefetch all mmap'd BF16 codebook rows needed for this step at high NVMe QD!
+        {
+            var cb_entries: [1 + 7 * q4c.dflash_selector_top_k]tiger.Win32MemoryRangeEntry = undefined;
+            var n_cb: usize = 0;
+            const row_bytes: usize = q4c.dflash_selector_rank * 2;
+            if (anchor_tok >= 0 and anchor_tok < q4c.vocab_size) {
+                cb_entries[n_cb] = .{
+                    .VirtualAddress = @ptrCast(self.pred_cb + @as(usize, @intCast(anchor_tok)) * q4c.dflash_selector_rank),
+                    .NumberOfBytes = row_bytes,
+                };
+                n_cb += 1;
+            }
+            for (0..7) |s| {
+                for (0..q4c.dflash_selector_top_k) |k| {
+                    const cid = self.ctrl.cand_ids[s][k];
+                    if (cid >= 0 and cid < q4c.vocab_size) {
+                        cb_entries[n_cb] = .{
+                            .VirtualAddress = @ptrCast(self.succ_cb + @as(usize, @intCast(cid)) * q4c.dflash_selector_rank),
+                            .NumberOfBytes = row_bytes,
+                        };
+                        n_cb += 1;
+                    }
+                }
+            }
+            tiger.prefetch_virtual_memory(cb_entries[0..n_cb]);
+        }
+
         var pred_id: i32 = anchor_tok;
         var ctx_vec: [q4c.dflash_selector_rank]f32 = undefined;
         var sel_scores: [q4c.dflash_selector_top_k]f32 = undefined;
