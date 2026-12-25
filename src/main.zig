@@ -800,7 +800,7 @@ pub fn main() void {
         var w: weights_mod.ModelWeights = .{};
         const mtp_info = weights_mod.probe_mtp_files(model_dir, mtp > 0, draft_vocab);
         w.expert_hi_count = @min(
-            expert_tier orelse engine_mod.Engine.plan_expert_tier(&ctx, ctx_len, mtp_info.has_mtp, mtp_info.has_mtp and !mtp_info.has_draft_vocab_file),
+            expert_tier orelse engine_mod.Engine.plan_expert_tier(&ctx, ctx_len, mtp_info.has_mtp, mtp_info.has_mtp and !mtp_info.has_draft_vocab_file, kv_format),
             constants.expert_count - 1,
         );
         tiger.assert(w.load(&ctx, model_dir, mtp > 0, draft_vocab));
@@ -933,4 +933,12 @@ fn is_swift_model_dir(path: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(path[i .. i + needle.len], needle)) return true;
     }
     return false;
+}
+
+test {
+    _ = tiger;
+    _ = tokenizer_mod;
+    _ = qwen4_server;
+    _ = qwen4_weights;
+    _ = server_mod;
 }

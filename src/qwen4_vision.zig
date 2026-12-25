@@ -538,10 +538,11 @@ pub const Qwen4Vision = struct {
     pipe_ops: kernels.PipePair = .{},
     pipe_gemm: kernels.PipePair = .{},
 
-    // 16-slot encoded image cache keyed by source-string FNV-1a hash (0 ms ViT on multi-turn follow-ups!)
+    // 16-slot LRU encoded image cache keyed by source-string FNV-1a hash (0 ms ViT on multi-turn follow-ups!)
     cache_keys: [16]u64 = @splat(0),
     cache_imgs: [16]EncodedImage = @splat(.{}),
-    cache_next: usize = 0,
+    cache_lru: [16]u64 = @splat(0),
+    cache_tick: u64 = 0,
 
     /// Fast check whether the checkpoint directory contains vision weights (`model.visual.*`).
     pub fn probe(self: *Qwen4Vision, ctx: *const vk.Context, model_dir: []const u8) bool {
@@ -691,6 +692,8 @@ pub const Qwen4Vision = struct {
     pub fn deinit(self: *Qwen4Vision) void {
         for (&self.cache_imgs) |*ci| ci.deinit();
         self.cache_keys = @splat(0);
+        self.cache_lru = @splat(0);
+        self.cache_tick = 0;
         if (self.loaded) {
             self.pipe_ops.destroy(self.ctx);
             self.pipe_gemm.destroy(self.ctx);
@@ -980,22 +983,32 @@ pub const Qwen4Vision = struct {
         return self.encode_patches_f16(patches, img.size.grid_h, img.size.grid_w, img.content_hash);
     }
 
-    /// Cached version of `encode_image_source` returning a borrowed pointer valid for the next 4 unique images.
+    /// LRU-cached `encode_image_source`: borrowed pointers remain valid while <= 16 unique images are active.
     pub fn encode_image_source_cached(self: *Qwen4Vision, src: []const u8, max_pixels_override: u32) ?*const EncodedImage {
         var key = tiger.hash_bytes_u64(src);
         key = (key ^ max_pixels_override) *% 0x100000001b3;
         if (key == 0) key = 1;
         for (self.cache_keys, 0..) |k, i| {
             if (k == key and self.cache_imgs[i].n_merged > 0) {
+                self.cache_tick += 1;
+                self.cache_lru[i] = self.cache_tick;
                 return &self.cache_imgs[i];
             }
         }
         const encoded = self.encode_image_source(src, max_pixels_override) orelse return null;
-        const slot = self.cache_next & 15;
-        self.cache_next +%= 1;
+        var slot: usize = 0;
+        var oldest: u64 = self.cache_lru[0];
+        for (self.cache_lru, 0..) |t, i| {
+            if (t < oldest) {
+                oldest = t;
+                slot = i;
+            }
+        }
+        self.cache_tick += 1;
         self.cache_imgs[slot].deinit();
         self.cache_imgs[slot] = encoded;
         self.cache_keys[slot] = key;
+        self.cache_lru[slot] = self.cache_tick;
         return &self.cache_imgs[slot];
     }
 };

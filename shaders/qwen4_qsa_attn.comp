@@ -45,9 +45,10 @@ const uint SPLIT_STRIDE = 260u; // o[256] + m + l + 2 pad floats
 const float INV_SQRT_256 = 0.0625;
 const float INV_SQRT_128 = 0.08838834764831845;
 
-// LDS budget: mode 0 uses s_iq (8 KiB); mode 1 uses s_hist (8 KiB); mode 2 uses s_k + s_v (8 KiB).
-// Total static LDS = 16 KiB (well within 64 KiB RDNA 3 CU -> full 4 WGs/CU occupancy!).
+// LDS budget: mode 0 uses s_iq (8 KiB); mode 1 uses s_hist (8 KiB) + s_sel (2 KiB); mode 2 uses s_k + s_v (8 KiB).
+// Total static LDS = 18 KiB (well within 64 KiB RDNA 3 CU -> full 4 WGs/CU occupancy!).
 shared uint s_hist[2048];
+shared uint s_sel[512];
 shared vec4 s_k[4][64];
 shared vec4 s_v[4][64];
 shared uint s_sg_u[4];
@@ -280,7 +281,7 @@ void main() {
             uint bkt = (bits >> 20u) & 2047u;
             if (bkt > pivot_bkt) {
                 uint dst = atomicAdd(s_out_cnt, 1u);
-                if (dst < IDX_BUDGET_BLKS) sel.data[sel_base + dst] = int(blk);
+                if (dst < IDX_BUDGET_BLKS) s_sel[dst] = blk;
             } else if (bkt == pivot_bkt) {
                 atomicAdd(s_hist[(bits >> 9u) & 2047u], 1u);
             }
@@ -295,7 +296,7 @@ void main() {
             uint bits = (v > 0.0) ? floatBitsToUint(v) : 0u;
             if (((bits >> 20u) & 2047u) == pivot_bkt && ((bits >> 9u) & 2047u) > pivot_sub) {
                 uint dst = atomicAdd(s_out_cnt, 1u);
-                if (dst < IDX_BUDGET_BLKS) sel.data[sel_base + dst] = int(blk);
+                if (dst < IDX_BUDGET_BLKS) s_sel[dst] = blk;
             }
         }
         barrier();
@@ -317,7 +318,7 @@ void main() {
                 if (sg > 0u) off += s_sg_u[0];
                 if (sg > 1u) off += s_sg_u[1];
                 if (sg > 2u) off += s_sg_u[2];
-                if (match != 0u && off < IDX_BUDGET_BLKS) sel.data[sel_base + off] = int(blk);
+                if (match != 0u && off < IDX_BUDGET_BLKS) s_sel[off] = blk;
                 barrier();
                 if (tid == 0u) s_out_cnt += s_sg_u[0] + s_sg_u[1] + s_sg_u[2] + s_sg_u[3];
                 barrier();
@@ -325,28 +326,23 @@ void main() {
         }
         barrier();
 
-        // Sort the 512 selected block indices ascending in LDS (reusing s_hist[0..511]):
-        // 1) Guarantees 100% deterministic FP32 FlashAttention accumulation order across runs & prefix-cache restores!
-        // 2) Accesses QSA KV cache in ascending memory order for better L2 prefetching!
-        s_hist[tid] = uint(sel.data[sel_base + tid]);
-        s_hist[tid + 256u] = uint(sel.data[sel_base + tid + 256u]);
-        barrier();
+        // Sort the 512 selected block indices ascending in LDS (pure workgroup memory, zero global hazard!):
         for (uint k = 2u; k <= 512u; k <<= 1u) {
             for (uint j = k >> 1u; j > 0u; j >>= 1u) {
                 uint pair_lo = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
                 uint pair_hi = pair_lo | j;
                 bool asc = ((pair_lo & k) == 0u);
-                uint va = s_hist[pair_lo];
-                uint vb = s_hist[pair_hi];
+                uint va = s_sel[pair_lo];
+                uint vb = s_sel[pair_hi];
                 if (asc ? (va > vb) : (va < vb)) {
-                    s_hist[pair_lo] = vb;
-                    s_hist[pair_hi] = va;
+                    s_sel[pair_lo] = vb;
+                    s_sel[pair_hi] = va;
                 }
                 barrier();
             }
         }
-        sel.data[sel_base + tid] = int(s_hist[tid]);
-        sel.data[sel_base + tid + 256u] = int(s_hist[tid + 256u]);
+        sel.data[sel_base + tid] = int(s_sel[tid]);
+        sel.data[sel_base + tid + 256u] = int(s_sel[tid + 256u]);
         return;
     }
 

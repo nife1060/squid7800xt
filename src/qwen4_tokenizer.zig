@@ -224,32 +224,46 @@ pub const Qwen4Tokenizer = struct {
         scratch: *tokenizer_mod.TokenizerScratch,
         out_ids: []i32,
     ) usize {
+        return self.try_encode_into(text, allow_special, scratch, out_ids) orelse @panic("Qwen4Tokenizer output buffer overflow");
+    }
+
+    pub fn try_encode_into(
+        self: *const Qwen4Tokenizer,
+        text: []const u8,
+        allow_special: bool,
+        scratch: *tokenizer_mod.TokenizerScratch,
+        out_ids: []i32,
+    ) ?usize {
         var out_len: usize = 0;
         if (!allow_special) {
-            self.encode_ordinary_into(text, scratch, out_ids, &out_len);
+            if (!self.encode_ordinary_into(text, scratch, out_ids, &out_len)) return null;
             return out_len;
         }
-        // Split around canonical special tokens (longest match at earliest occurrence).
+        // Split around canonical special tokens (all start with '<'; scan forward in O(N)).
         var pos: usize = 0;
         while (pos < text.len) {
+            var scan: usize = pos;
             var best_idx: usize = text.len;
             var best_len: usize = 0;
             var best_id: i32 = -1;
-            for (canonical_specials) |sp| {
-                if (std.mem.indexOf(u8, text[pos..], sp.text)) |rel| {
-                    const abs = pos + rel;
-                    if (abs < best_idx or (abs == best_idx and sp.text.len > best_len)) {
-                        best_idx = abs;
+            while (scan < text.len) {
+                const lt_rel = std.mem.indexOfScalar(u8, text[scan..], '<') orelse break;
+                const cand = scan + lt_rel;
+                for (canonical_specials) |sp| {
+                    if (sp.text.len > best_len and std.mem.startsWith(u8, text[cand..], sp.text)) {
+                        best_idx = cand;
                         best_len = sp.text.len;
                         best_id = sp.id;
                     }
                 }
+                if (best_id >= 0) break;
+                scan = cand + 1;
             }
             if (best_idx > pos) {
-                self.encode_ordinary_into(text[pos..best_idx], scratch, out_ids, &out_len);
+                if (!self.encode_ordinary_into(text[pos..best_idx], scratch, out_ids, &out_len)) return null;
             }
             if (best_id >= 0) {
-                tiger.assert(out_len < out_ids.len);
+                if (out_len >= out_ids.len) return null;
                 out_ids[out_len] = best_id;
                 out_len += 1;
                 pos = best_idx + best_len;
@@ -301,59 +315,63 @@ pub const Qwen4Tokenizer = struct {
         scratch: *tokenizer_mod.TokenizerScratch,
         out_ids: []i32,
         out_len: *usize,
-    ) void {
-        if (text.len == 0) return;
-        // Decode UTF-8 into codepoints + byte offsets in scratch.
-        var n_cp: usize = 0;
+    ) bool {
+        if (text.len == 0) return true;
+        // Chunk huge texts so codepoints never overflow scratch.codepoints.len.
+        const max_cp: usize = scratch.codepoints.len - 1;
         var byte_pos: usize = 0;
         while (byte_pos < text.len) {
-            tiger.assert(n_cp < scratch.codepoints.len);
-            scratch.byte_offsets[n_cp] = @intCast(byte_pos);
-            const seq_len = std.unicode.utf8ByteSequenceLength(text[byte_pos]) catch 1;
-            if (byte_pos + seq_len <= text.len) {
-                scratch.codepoints[n_cp] = std.unicode.utf8Decode(text[byte_pos .. byte_pos + seq_len]) catch text[byte_pos];
-                byte_pos += seq_len;
-            } else {
-                scratch.codepoints[n_cp] = text[byte_pos];
-                byte_pos += 1;
+            var n_cp: usize = 0;
+            while (byte_pos < text.len and n_cp < max_cp) {
+                scratch.byte_offsets[n_cp] = @intCast(byte_pos);
+                const seq_len = std.unicode.utf8ByteSequenceLength(text[byte_pos]) catch 1;
+                if (byte_pos + seq_len <= text.len) {
+                    scratch.codepoints[n_cp] = std.unicode.utf8Decode(text[byte_pos .. byte_pos + seq_len]) catch text[byte_pos];
+                    byte_pos += seq_len;
+                } else {
+                    scratch.codepoints[n_cp] = text[byte_pos];
+                    byte_pos += 1;
+                }
+                n_cp += 1;
             }
-            n_cp += 1;
-        }
-        scratch.byte_offsets[n_cp] = @intCast(text.len);
+            scratch.byte_offsets[n_cp] = @intCast(byte_pos);
 
-        // Pre-tokenize according to Qwen4 pat_str:
-        // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-        var i: usize = 0;
-        while (i < n_cp) {
-            const end = match_qwen4_piece(scratch.codepoints[0..n_cp], i);
-            tiger.assert(end > i);
-            const b0 = scratch.byte_offsets[i];
-            const b1 = scratch.byte_offsets[end];
-            self.encode_piece_bpe(text[b0..b1], out_ids, out_len);
-            i = end;
+            // Pre-tokenize according to Qwen4 pat_str:
+            // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+            var i: usize = 0;
+            while (i < n_cp) {
+                const end = match_qwen4_piece(scratch.codepoints[0..n_cp], i);
+                tiger.assert(end > i);
+                const b0 = scratch.byte_offsets[i];
+                const b1 = scratch.byte_offsets[end];
+                if (!self.encode_piece_bpe(text[b0..b1], out_ids, out_len)) return false;
+                i = end;
+            }
         }
+        return true;
     }
 
-    fn encode_piece_bpe(self: *const Qwen4Tokenizer, piece: []const u8, out_ids: []i32, out_len: *usize) void {
-        if (piece.len == 0) return;
+    fn encode_piece_bpe(self: *const Qwen4Tokenizer, piece: []const u8, out_ids: []i32, out_len: *usize) bool {
+        if (piece.len == 0) return true;
         // Fast path: whole piece in vocab (handles >85% of English/code pieces in 1 hash lookup!).
         const direct = self.lookup_rank(piece);
         if (direct >= 0) {
-            tiger.assert(out_len.* < out_ids.len);
+            if (out_len.* >= out_ids.len) return false;
             out_ids[out_len.*] = direct;
             out_len.* += 1;
-            return;
+            return true;
         }
         // Chunk huge pathological pieces to stay bounded in stack storage.
         var off: usize = 0;
         while (off < piece.len) {
             const sub_len = @min(piece.len - off, 1024);
-            self.bpe_merge_small(piece[off .. off + sub_len], out_ids, out_len);
+            if (!self.bpe_merge_small(piece[off .. off + sub_len], out_ids, out_len)) return false;
             off += sub_len;
         }
+        return true;
     }
 
-    fn bpe_merge_small(self: *const Qwen4Tokenizer, piece: []const u8, out_ids: []i32, out_len: *usize) void {
+    fn bpe_merge_small(self: *const Qwen4Tokenizer, piece: []const u8, out_ids: []i32, out_len: *usize) bool {
         const Part = struct { start: u16, rank: u32 };
         const inf_rank: u32 = std.math.maxInt(u32);
         var parts: [1025]Part = undefined;
@@ -407,10 +425,11 @@ pub const Qwen4Tokenizer = struct {
         while (p + 1 < count) : (p += 1) {
             const r = self.lookup_rank(piece[parts[p].start..parts[p + 1].start]);
             tiger.assert(r >= 0);
-            tiger.assert(out_len.* < out_ids.len);
+            if (out_len.* >= out_ids.len) return false;
             out_ids[out_len.*] = r;
             out_len.* += 1;
         }
+        return true;
     }
 };
 

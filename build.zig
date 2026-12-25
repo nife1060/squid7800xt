@@ -116,4 +116,9 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run squid7800xt");
     run_step.dependOn(&run_cmd.step);
+
+    const unit_tests = b.addTest(.{ .root_module = root_module });
+    const run_tests = b.addRunArtifact(unit_tests);
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&run_tests.step);
 }

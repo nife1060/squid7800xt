@@ -384,30 +384,50 @@ pub const ByteWriter = struct {
         assert(self.length <= self.buffer.len);
     }
 
-    pub fn append_json_escaped(self: *ByteWriter, text: []const u8) void {
+    pub fn try_append_fmt(self: *ByteWriter, comptime fmt: []const u8, args: anytype) bool {
         assert(self.length <= self.buffer.len);
-        self.append_byte('"');
+        const written = std.fmt.bufPrint(self.buffer[self.length..], fmt, args) catch return false;
+        self.length += written.len;
+        return true;
+    }
+
+    pub fn try_append_json_escaped(self: *ByteWriter, text: []const u8) bool {
+        assert(self.length <= self.buffer.len);
+        const saved = self.length;
+        if (!self.try_append_byte('"')) return false;
         const hex_digits = "0123456789abcdef";
         for (text) |byte| {
-            switch (byte) {
-                '"' => self.append_slice("\\\""),
-                '\\' => self.append_slice("\\\\"),
-                '\n' => self.append_slice("\\n"),
-                '\r' => self.append_slice("\\r"),
-                '\t' => self.append_slice("\\t"),
-                0x08 => self.append_slice("\\b"),
-                0x0c => self.append_slice("\\f"),
-                else => {
+            const ok = switch (byte) {
+                '"' => self.try_append_slice("\\\""),
+                '\\' => self.try_append_slice("\\\\"),
+                '\n' => self.try_append_slice("\\n"),
+                '\r' => self.try_append_slice("\\r"),
+                '\t' => self.try_append_slice("\\t"),
+                0x08 => self.try_append_slice("\\b"),
+                0x0c => self.try_append_slice("\\f"),
+                else => blk: {
                     if (byte < 0x20) {
-                        var esc: [6]u8 = .{ '\\', 'u', '0', '0', hex_digits[(byte >> 4) & 0x0f], hex_digits[byte & 0x0f] };
-                        self.append_slice(&esc);
+                        const esc: [6]u8 = .{ '\\', 'u', '0', '0', hex_digits[(byte >> 4) & 0x0f], hex_digits[byte & 0x0f] };
+                        break :blk self.try_append_slice(&esc);
                     } else {
-                        self.append_byte(byte);
+                        break :blk self.try_append_byte(byte);
                     }
                 },
+            };
+            if (!ok) {
+                self.length = saved;
+                return false;
             }
         }
-        self.append_byte('"');
+        if (!self.try_append_byte('"')) {
+            self.length = saved;
+            return false;
+        }
+        return true;
+    }
+
+    pub fn append_json_escaped(self: *ByteWriter, text: []const u8) void {
+        assert(self.try_append_json_escaped(text));
     }
 
     pub fn append_c_string_terminated(self: *ByteWriter, text: []const u8) [*:0]const u8 {
@@ -473,6 +493,30 @@ pub fn print_stderr(comptime fmt: []const u8, args: anytype) void {
     write_handle_all(GetStdHandle(STD_ERROR_HANDLE), text);
 }
 
+/// Constant-time equality for secret tokens (API keys).
+pub fn eql_const_time(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |ca, cb| diff |= ca ^ cb;
+    return diff == 0;
+}
+
+/// Shared HTTP API key check for both servers: checks Authorization (Bearer or raw) and X-API-Key independently.
+pub fn check_api_key(auth_header: ?[]const u8, x_api_key: ?[]const u8, expected: []const u8) bool {
+    if (expected.len == 0) return true;
+    if (auth_header) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 7 and std.ascii.eqlIgnoreCase(trimmed[0..7], "bearer ")) {
+            if (eql_const_time(std.mem.trim(u8, trimmed[7..], " \t\r\n"), expected)) return true;
+        }
+        if (eql_const_time(trimmed, expected)) return true;
+    }
+    if (x_api_key) |raw| {
+        if (eql_const_time(std.mem.trim(u8, raw, " \t\r\n"), expected)) return true;
+    }
+    return false;
+}
+
 /// Build a null-terminated path `<directory>/<suffix>` inside caller stack buffer.
 pub fn format_path_z(buffer: []u8, directory: []const u8, suffix: []const u8) [*:0]const u8 {
     assert(buffer.len > directory.len + suffix.len + 1);
@@ -481,4 +525,34 @@ pub fn format_path_z(buffer: []u8, directory: []const u8, suffix: []const u8) [*
     @memcpy(buffer[directory.len .. directory.len + suffix.len], suffix);
     buffer[directory.len + suffix.len] = 0;
     return @ptrCast(buffer[0 .. directory.len + suffix.len + 1].ptr);
+}
+
+test "check_api_key handles long keys, bearer casing, and separate headers" {
+    const long_key: [300]u8 = @splat('k');
+    var bearer_long: [307]u8 = undefined;
+    @memcpy(bearer_long[0..7], "bearer ");
+    @memcpy(bearer_long[7..], &long_key);
+    var bearer_cap: [307]u8 = undefined;
+    @memcpy(bearer_cap[0..7], "Bearer ");
+    @memcpy(bearer_cap[7..], &long_key);
+    var bad_bearer = bearer_cap;
+    bad_bearer[306] = 'x';
+
+    try std.testing.expect(!check_api_key(null, null, &long_key));
+    try std.testing.expect(!check_api_key("", "", &long_key));
+    try std.testing.expect(check_api_key(&bearer_long, "", &long_key));
+    try std.testing.expect(check_api_key(&bearer_cap, "wrong", &long_key));
+    try std.testing.expect(check_api_key("wrong", &long_key, &long_key));
+    try std.testing.expect(!check_api_key(&bad_bearer, null, &long_key));
+    try std.testing.expect(check_api_key(null, null, ""));
+}
+
+test "ByteWriter try_append_json_escaped rolls back on overflow" {
+    var buf: [6]u8 = undefined;
+    var bw = ByteWriter.init(&buf);
+    try std.testing.expect(bw.try_append_byte('x'));
+    try std.testing.expect(!bw.try_append_json_escaped("a\"b"));
+    try std.testing.expectEqual(@as(usize, 1), bw.length);
+    try std.testing.expect(bw.try_append_json_escaped("ok"));
+    try std.testing.expectEqualStrings("x\"ok\"", bw.slice());
 }

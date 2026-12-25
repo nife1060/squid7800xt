@@ -530,12 +530,22 @@ pub const Engine = struct {
         if (weights.dspark.loaded) {
             const cap: u32 = @min(max_ctx, 32768);
             self.ds_kv_cap[1] = cap;
-            const data_b: u64 = @as(u64, cap) * (constants.kv_dim / 2);
-            const scale_b: u64 = @as(u64, cap) * constants.kv_q4_scales_per_token * 2;
-            self.ds_k_cache[1] = self.arena.alloc_addr(data_b);
-            self.ds_v_cache[1] = self.arena.alloc_addr(data_b);
-            self.ds_k_scale[1] = self.arena.alloc_addr(scale_b);
-            self.ds_v_scale[1] = self.arena.alloc_addr(scale_b);
+            switch (kv_format) {
+                .bf16 => {
+                    const bytes: u64 = @as(u64, cap) * constants.kv_dim * 2;
+                    self.ds_k_cache[1] = self.arena.alloc_addr(bytes);
+                    self.ds_v_cache[1] = self.arena.alloc_addr(bytes);
+                },
+                .q4 => {
+                    const data_b: u64 = @as(u64, cap) * (constants.kv_dim / 2);
+                    const scale_b: u64 = @as(u64, cap) * constants.kv_q4_scales_per_token * 2;
+                    self.ds_k_cache[1] = self.arena.alloc_addr(data_b);
+                    self.ds_v_cache[1] = self.arena.alloc_addr(data_b);
+                    self.ds_k_scale[1] = self.arena.alloc_addr(scale_b);
+                    self.ds_v_scale[1] = self.arena.alloc_addr(scale_b);
+                },
+                .fp8 => unreachable,
+            }
         }
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
@@ -2182,6 +2192,10 @@ pub const Engine = struct {
                     if (!matched_live) {
                         self.restore_local_checkpoint(best_slot.?);
                     }
+                    // Invalidate any checkpoint past start_pos so a divergent branch cannot reuse stale state.
+                    for (&self.prefix_cache.checkpoints) |*ckpt| {
+                        if (ckpt.valid and ckpt.pos > start_pos) ckpt.valid = false;
+                    }
                     self.ctrl.pos = @intCast(start_pos);
                     self.current_position = @intCast(start_pos);
                     self.prompt_lookup.reset();
@@ -2349,6 +2363,12 @@ pub const Engine = struct {
                 }
                 if (stop) break;
             }
+        }
+
+        // If DSpark global layer 1 ring wrapped past ds_kv_cap[1], early prefix slots were overwritten.
+        if (self.prefix_cache.enabled and use_mtp and self.ds_kv_cap[1] > 0 and self.ctrl.pos >= @as(i32, @intCast(self.ds_kv_cap[1]))) {
+            for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
+            self.prefix_cache.gpu_live_at_pos = -1;
         }
 
         const t_dec1 = tiger.clock_monotonic_ns();
@@ -2753,16 +2773,20 @@ pub const Engine = struct {
 
     /// Bytes of VRAM the engine's runtime buffers need at `ctx_tokens` (KV caches, local state,
     /// scratch), mirroring Engine.init. Used to size the DDR5 expert tier before weights load.
-    pub fn runtime_vram_estimate(ctx_tokens: u32, has_mtp: bool) u64 {
-        const q4_tok: u64 = constants.kv_dim + 2 * constants.kv_q4_scales_per_token * 2; // K+V data + scales
+    pub fn runtime_vram_estimate(ctx_tokens: u32, has_mtp: bool, kv_format: constants.KVFormat) u64 {
+        const kv_tok: u64 = switch (kv_format) {
+            .bf16 => 2 * constants.kv_dim * 2,
+            .q4 => constants.kv_dim + 2 * constants.kv_q4_scales_per_token * 2, // K+V data + scales
+            .fp8 => unreachable,
+        };
         var total: u64 = 0;
         var n_global: u64 = 0;
         var n_local: u64 = 0;
         for (build_schedule_static()) |v| {
             if (v.is_global) n_global += 1 else n_local += 1;
         }
-        total += n_global * @as(u64, ctx_tokens) * q4_tok;
-        if (has_mtp) total += @as(u64, @min(ctx_tokens, 32768)) * q4_tok;
+        total += n_global * @as(u64, ctx_tokens) * kv_tok;
+        if (has_mtp) total += @as(u64, @min(ctx_tokens, 32768)) * kv_tok;
         const local_kv: u64 = 1040 * constants.kv_dim * 2 * 2;
         const rings: u64 = constants.sconv_ring_slots * (constants.kv_dim * 2 + constants.hidden_dim * 2) * 4;
         total += n_local * local_kv + constants.visit_count * rings;
@@ -2778,7 +2802,7 @@ pub const Engine = struct {
 
     /// Experts per bank to place in pinned host RAM so that weights + runtime fit the WDDM VRAM budget.
     /// Returns 0 when everything fits or the budget cannot be queried.
-    pub fn plan_expert_tier(ctx: *const vk.Context, ctx_tokens: u32, has_mtp: bool, full_draft_vocab: bool) u32 {
+    pub fn plan_expert_tier(ctx: *const vk.Context, ctx_tokens: u32, has_mtp: bool, full_draft_vocab: bool, kv_format: constants.KVFormat) u32 {
         const b = ctx.vram_budget() orelse return 0;
         const probed = ctx.probe_vram_allocatable();
         const avail: u64 = @min(b.budget -| b.usage, probed);
@@ -2791,7 +2815,7 @@ pub const Engine = struct {
         const full_dv_extra: u64 = if (has_mtp and full_draft_vocab) 215 * 1024 * 1024 else 0;
         const non_expert: u64 = (if (has_mtp) @as(u64, 1090 * 1024 * 1024) else @as(u64, 865 * 1024 * 1024)) + full_dv_extra;
         const margin: u64 = 96 * 1024 * 1024; // desktop VRAM jitter + arena slab rounding (overflow degrades gracefully to host RAM)
-        const need: u64 = non_expert + experts_total + runtime_vram_estimate(ctx_tokens, has_mtp) + margin;
+        const need: u64 = non_expert + experts_total + runtime_vram_estimate(ctx_tokens, has_mtp, kv_format) + margin;
         const gib = 1024.0 * 1024.0 * 1024.0;
         if (need <= avail) {
             tiger.print_stdout("[tier] VRAM budget {d:.2} GiB free | need {d:.2} GiB -> all experts in VRAM\n", .{

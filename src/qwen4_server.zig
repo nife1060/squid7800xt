@@ -276,14 +276,21 @@ const Qwen4StreamParser = struct {
         const body_end = std.mem.indexOfPos(u8, raw, body_start, "</function>") orelse raw.len;
         const body = raw[body_start..body_end];
 
+        const saved_len = self.tool_store_writer.length;
         var tc: ParsedToolCall = .{};
         fill_random_hex(&self.prng, &tc.id_hex);
         tc.name_offset = self.tool_store_writer.length;
-        if (!self.tool_store_writer.try_append_slice(fn_name)) return;
+        if (!self.tool_store_writer.try_append_slice(fn_name)) {
+            self.tool_store_writer.length = saved_len;
+            return;
+        }
         tc.name_len = fn_name.len;
 
         tc.args_offset = self.tool_store_writer.length;
-        if (!self.tool_store_writer.try_append_byte('{')) return;
+        if (!self.tool_store_writer.try_append_byte('{')) {
+            self.tool_store_writer.length = saved_len;
+            return;
+        }
 
         const param_open = "<parameter=";
         const param_close = "</parameter>";
@@ -307,21 +314,27 @@ const Qwen4StreamParser = struct {
             const p_val = body[v_start..v_end];
 
             if (p_key.len > 0) {
-                if (n_params > 0) {
-                    _ = self.tool_store_writer.try_append_byte(',');
+                if (n_params > 0 and !self.tool_store_writer.try_append_byte(',')) {
+                    self.tool_store_writer.length = saved_len;
+                    return;
                 }
-                self.tool_store_writer.append_json_escaped(p_key);
-                _ = self.tool_store_writer.try_append_byte(':');
+                if (!self.tool_store_writer.try_append_json_escaped(p_key) or !self.tool_store_writer.try_append_byte(':')) {
+                    self.tool_store_writer.length = saved_len;
+                    return;
+                }
 
                 // Schema-aware typing (matches qwen4_detector.py + encoding_qwen4.py):
                 // If schema declares "string", always emit JSON string; otherwise emit raw JSON if valid.
                 const schema_type = lookup_param_schema_type(self.tools_json, fn_name, p_key);
                 const force_string = (schema_type != null and std.mem.eql(u8, schema_type.?, "string"));
                 const trimmed_val = trim_ascii_ws(p_val);
-                if (!force_string and is_valid_json_nonstring(trimmed_val)) {
-                    _ = self.tool_store_writer.try_append_slice(trimmed_val);
-                } else {
-                    self.tool_store_writer.append_json_escaped(p_val);
+                const val_ok = if (!force_string and is_valid_json_nonstring(trimmed_val))
+                    self.tool_store_writer.try_append_slice(trimmed_val)
+                else
+                    self.tool_store_writer.try_append_json_escaped(p_val);
+                if (!val_ok) {
+                    self.tool_store_writer.length = saved_len;
+                    return;
                 }
                 n_params += 1;
             }
@@ -329,7 +342,10 @@ const Qwen4StreamParser = struct {
             pos = if (close_idx < body.len) (close_idx + param_close.len) else body.len;
         }
 
-        if (!self.tool_store_writer.try_append_byte('}')) return;
+        if (!self.tool_store_writer.try_append_byte('}')) {
+            self.tool_store_writer.length = saved_len;
+            return;
+        }
         tc.args_len = self.tool_store_writer.length - tc.args_offset;
         self.tool_calls[self.tool_call_count] = tc;
         self.tool_call_count += 1;
@@ -352,11 +368,10 @@ const Q4PromptEncoder = struct {
 
     fn emit(self: *Q4PromptEncoder, text: []const u8, allow_special: bool) void {
         if (text.len == 0 or self.overflow) return;
-        if (self.len + text.len + 16 > self.out_ids.len) {
+        const n = self.tok.try_encode_into(text, allow_special, self.scratch, self.out_ids[self.len..]) orelse {
             self.overflow = true;
             return;
-        }
-        const n = self.tok.encode_into(text, allow_special, self.scratch, self.out_ids[self.len..]);
+        };
         self.len += n;
     }
 
@@ -370,6 +385,11 @@ const Q4PromptEncoder = struct {
 
     fn emit_image_url(self: *Q4PromptEncoder, url: []const u8) void {
         if (self.overflow or self.vision_err) return;
+        // HTTP image_url only accepts base64 data: URIs (never arbitrary local/UNC file paths!).
+        if (!std.mem.startsWith(u8, url, "data:")) {
+            self.vision_err = true;
+            return;
+        }
         const vis = self.vision orelse {
             self.vision_err = true;
             return;
@@ -573,8 +593,10 @@ fn read_http_request(sock: tiger.SOCKET, req_buf: []u8, chunk_buf: []u8) ?HttpRe
             if (is_chunked) {
                 if (chunked_body_complete(req_buf[he..total])) break;
             } else {
-                if (total >= he + content_len) break;
+                if (total - he >= content_len) break;
             }
+        } else if (total >= 65536) {
+            return null;
         }
         const avail: i32 = @intCast(@min(req_buf.len - total, 65536));
         const n = tiger.recv(sock, req_buf[total..].ptr, avail, 0);
@@ -583,6 +605,7 @@ fn read_http_request(sock: tiger.SOCKET, req_buf: []u8, chunk_buf: []u8) ?HttpRe
 
         if (hdr_end == null) {
             if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |idx| {
+                if (idx >= 65536) return null;
                 hdr_end = idx + 4;
                 const hdr_block = req_buf[0..idx];
                 if (find_header_value(hdr_block, "transfer-encoding")) |te| {
@@ -590,7 +613,8 @@ fn read_http_request(sock: tiger.SOCKET, req_buf: []u8, chunk_buf: []u8) ?HttpRe
                 }
                 if (!is_chunked) {
                     if (find_header_value(hdr_block, "content-length")) |cl| {
-                        content_len = std.fmt.parseInt(usize, trim_ascii_ws(cl), 10) catch 0;
+                        content_len = std.fmt.parseInt(usize, trim_ascii_ws(cl), 10) catch return null;
+                        if (content_len > req_buf.len - hdr_end.?) return null;
                     }
                 }
                 if (!sent_continue) {
@@ -617,11 +641,12 @@ fn read_http_request(sock: tiger.SOCKET, req_buf: []u8, chunk_buf: []u8) ?HttpRe
     const headers = req_buf[line_end + 2 .. he - 2];
     var body: []const u8 = &.{};
     if (is_chunked) {
-        const dec_len = decode_chunked_body(req_buf[he..total], chunk_buf);
+        if (!chunked_body_complete(req_buf[he..total])) return null;
+        const dec_len = decode_chunked_body(req_buf[he..total], chunk_buf) orelse return null;
         body = chunk_buf[0..dec_len];
-    } else if (total > he) {
-        const body_end = @min(total, he + content_len);
-        body = req_buf[he..body_end];
+    } else if (content_len > 0) {
+        if (total - he < content_len) return null;
+        body = req_buf[he .. he + content_len];
     }
     return .{ .method = method, .path = path, .headers = headers, .body = body };
 }
@@ -638,30 +663,29 @@ fn chunked_body_complete(data: []const u8) bool {
             return (pos + 2 <= data.len and data[pos] == '\r' and data[pos + 1] == '\n') or
                 (std.mem.indexOfPos(u8, data, pos, "\r\n\r\n") != null);
         }
-        if (pos + chunk_sz + 2 > data.len) return false;
+        if (chunk_sz > data.len - pos or data.len - pos - chunk_sz < 2) return false;
         pos += chunk_sz + 2;
     }
     return false;
 }
 
-fn decode_chunked_body(src: []const u8, dst: []u8) usize {
+fn decode_chunked_body(src: []const u8, dst: []u8) ?usize {
     var pos: usize = 0;
     var out_len: usize = 0;
     while (pos < src.len) {
-        const crlf = std.mem.indexOfPos(u8, src, pos, "\r\n") orelse break;
+        const crlf = std.mem.indexOfPos(u8, src, pos, "\r\n") orelse return null;
         var sz_str = trim_ascii_ws(src[pos..crlf]);
         if (std.mem.indexOfScalar(u8, sz_str, ';')) |semi| sz_str = trim_ascii_ws(sz_str[0..semi]);
-        const chunk_sz = std.fmt.parseInt(usize, sz_str, 16) catch break;
+        const chunk_sz = std.fmt.parseInt(usize, sz_str, 16) catch return null;
         pos = crlf + 2;
-        if (chunk_sz == 0) break;
-        const avail = @min(chunk_sz, src.len - pos);
-        const cp = @min(avail, dst.len - out_len);
-        @memcpy(dst[out_len .. out_len + cp], src[pos .. pos + cp]);
-        out_len += cp;
-        pos += avail;
+        if (chunk_sz == 0) return out_len;
+        if (chunk_sz > src.len - pos or chunk_sz > dst.len - out_len) return null;
+        @memcpy(dst[out_len .. out_len + chunk_sz], src[pos .. pos + chunk_sz]);
+        out_len += chunk_sz;
+        pos += chunk_sz;
         if (pos + 2 <= src.len and src[pos] == '\r' and src[pos + 1] == '\n') pos += 2;
     }
-    return out_len;
+    return null;
 }
 
 fn find_header_value(headers: []const u8, target_lower: []const u8) ?[]const u8 {
@@ -680,18 +704,7 @@ fn find_header_value(headers: []const u8, target_lower: []const u8) ?[]const u8 
 }
 
 fn check_auth(headers: []const u8, api_key: []const u8) bool {
-    if (api_key.len == 0) return true;
-    if (find_header_value(headers, "authorization")) |auth| {
-        const trimmed = trim_ascii_ws(auth);
-        if (trimmed.len > 7 and eql_ignore_case(trimmed[0..7], "bearer ")) {
-            if (std.mem.eql(u8, trim_ascii_ws(trimmed[7..]), api_key)) return true;
-        }
-        if (std.mem.eql(u8, trimmed, api_key)) return true;
-    }
-    if (find_header_value(headers, "x-api-key")) |k| {
-        if (std.mem.eql(u8, trim_ascii_ws(k), api_key)) return true;
-    }
-    return false;
+    return tiger.check_api_key(find_header_value(headers, "authorization"), find_header_value(headers, "x-api-key"), api_key);
 }
 
 // --- Route Dispatcher ---
@@ -852,20 +865,29 @@ fn handle_tokenize(sock: tiger.SOCKET, tok: *const q4t.Qwen4Tokenizer, body: []c
         }
     }
 
-    const n = tok.encode_into(content, parse_special, &buffers.tok_scratch, buffers.prompt_tokens);
+    const n = tok.try_encode_into(content, parse_special, &buffers.tok_scratch, buffers.prompt_tokens) orelse {
+        send_error_json(sock, 400, "Input exceeds token buffer capacity", "invalid_request_error", buffers.response_buf);
+        return;
+    };
     var bw = tiger.ByteWriter.init(buffers.response_buf);
-    bw.append_slice("{\"tokens\":[");
+    var ok = bw.try_append_slice("{\"tokens\":[");
     for (buffers.prompt_tokens[0..n], 0..) |tid, i| {
-        if (i > 0) bw.append_byte(',');
+        if (!ok) break;
+        if (i > 0) ok = bw.try_append_byte(',');
+        if (!ok) break;
         if (with_pieces) {
-            bw.append_fmt("{{\"id\":{d},\"piece\":", .{tid});
-            bw.append_json_escaped(tok.decode_token_bytes(tid, false));
-            bw.append_byte('}');
+            ok = bw.try_append_fmt("{{\"id\":{d},\"piece\":", .{tid}) and
+                bw.try_append_json_escaped(tok.decode_token_bytes(tid, false)) and
+                bw.try_append_byte('}');
         } else {
-            bw.append_fmt("{d}", .{tid});
+            ok = bw.try_append_fmt("{d}", .{tid});
         }
     }
-    bw.append_slice("]}");
+    ok = ok and bw.try_append_slice("]}");
+    if (!ok) {
+        send_error_json(sock, 413, "Tokenize response exceeds buffer capacity", "invalid_request_error", buffers.response_buf);
+        return;
+    }
     send_json_response(sock, 200, bw.slice());
 }
 
@@ -874,21 +896,27 @@ fn handle_detokenize(sock: tiger.SOCKET, tok: *const q4t.Qwen4Tokenizer, body: [
     if (extract_raw_field(body, "tokens")) |arr| {
         if (arr.len >= 2 and arr[0] == '[') {
             var pos: usize = 1;
-            while (pos < arr.len) {
+            var iter: usize = 0;
+            while (pos < arr.len and iter < max_prompt_tokens) : (iter += 1) {
                 tokenizer_mod.skip_ws(arr, &pos);
                 if (pos >= arr.len or arr[pos] == ']') break;
+                const prev_pos = pos;
                 if (parse_json_i64_opt(arr, &pos)) |v| {
-                    _ = cw.try_append_slice(tok.decode_token_bytes(@intCast(v), false));
+                    if (v >= 0 and v < q4c.vocab_size) {
+                        _ = cw.try_append_slice(tok.decode_token_bytes(@intCast(v), false));
+                    }
                 }
+                if (pos == prev_pos) break;
                 tokenizer_mod.skip_ws(arr, &pos);
                 if (pos < arr.len and arr[pos] == ',') pos += 1;
             }
         }
     }
     var bw = tiger.ByteWriter.init(buffers.response_buf);
-    bw.append_slice("{\"content\":");
-    bw.append_json_escaped(cw.slice());
-    bw.append_byte('}');
+    if (!bw.try_append_slice("{\"content\":") or !bw.try_append_json_escaped(cw.slice()) or !bw.try_append_byte('}')) {
+        send_error_json(sock, 413, "Detokenize response exceeds buffer capacity", "invalid_request_error", buffers.response_buf);
+        return;
+    }
     send_json_response(sock, 200, bw.slice());
 }
 
@@ -953,7 +981,7 @@ fn handle_chat_completions(
             }
         } else if (std.mem.eql(u8, k, "max_tokens") or std.mem.eql(u8, k, "max_completion_tokens")) {
             if (parse_json_i64_opt(body, &pos)) |v| {
-                if (v > 0) max_tokens = @intCast(v);
+                if (v > 0) max_tokens = @intCast(std.math.clamp(v, 1, std.math.maxInt(i32)));
             }
         } else if (std.mem.eql(u8, k, "temperature")) {
             if (parse_json_f64_opt(body, &pos)) |v| req_temp = @floatCast(v);
@@ -965,7 +993,7 @@ fn handle_chat_completions(
         } else if (std.mem.eql(u8, k, "stream")) {
             stream = parse_json_bool(body, &pos);
         } else if (std.mem.eql(u8, k, "mtp")) {
-            if (parse_json_i64_opt(body, &pos)) |v| req_mtp = @intCast(v);
+            if (parse_json_i64_opt(body, &pos)) |v| req_mtp = @intCast(std.math.clamp(v, 0, 7));
         } else if (std.mem.eql(u8, k, "reasoning_effort")) {
             if (tokenizer_mod.parse_json_string(body, &pos, &effort_buf)) |es| {
                 effort_explicit = es;
@@ -1012,7 +1040,7 @@ fn handle_chat_completions(
     const thinking_on: bool = !std.mem.eql(u8, eff, "off");
 
     if (max_tokens < 1) max_tokens = 1;
-    if (req_temp < 0.0) req_temp = 0.0;
+    if (!std.math.isFinite(req_temp) or req_temp < 0.0) req_temp = 0.0;
     req_mtp = tiger.max_i32(0, tiger.min_i32(7, req_mtp));
 
     // Anti-injection segment-by-segment ChatML + Tools + Vision tokenization (exact match to encoding_qwen4.py!)
@@ -1107,50 +1135,55 @@ fn handle_chat_completions(
         const tps: f64 = if (stats.decode_ms > 0.0) (dec_toks * 1000.0 / stats.decode_ms) else 0.0;
 
         var bw = tiger.ByteWriter.init(buffers.response_buf);
-        bw.append_slice("{\"id\":");
-        bw.append_json_escaped(req_id);
-        bw.append_fmt(",\"object\":\"chat.completion\",\"created\":{d},\"model\":", .{created});
-        bw.append_json_escaped(req_model);
-        bw.append_slice(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        if (parser.tool_call_count > 0 and parser.content_writer.length == 0) {
-            bw.append_slice("null");
-        } else {
-            bw.append_json_escaped(parser.content_writer.slice());
-        }
-        if (parser.reasoning_writer.length > 0) {
-            bw.append_slice(",\"reasoning_content\":");
-            bw.append_json_escaped(parser.reasoning_writer.slice());
-        }
-        if (parser.tool_call_count > 0) {
-            bw.append_slice(",\"tool_calls\":[");
-            var ti: usize = 0;
-            while (ti < parser.tool_call_count) : (ti += 1) {
-                const tc = parser.tool_calls[ti];
-                if (ti > 0) bw.append_byte(',');
-                bw.append_slice("{\"id\":\"call_");
-                bw.append_slice(&tc.id_hex);
-                bw.append_slice("\",\"type\":\"function\",\"function\":{\"name\":");
-                bw.append_json_escaped(parser.tool_store_writer.buffer[tc.name_offset .. tc.name_offset + tc.name_len]);
-                bw.append_slice(",\"arguments\":");
-                bw.append_json_escaped(parser.tool_store_writer.buffer[tc.args_offset .. tc.args_offset + tc.args_len]);
-                bw.append_slice("}}");
+        var ok = bw.try_append_slice("{\"id\":") and
+            bw.try_append_json_escaped(req_id) and
+            bw.try_append_fmt(",\"object\":\"chat.completion\",\"created\":{d},\"model\":", .{created}) and
+            bw.try_append_json_escaped(req_model) and
+            bw.try_append_slice(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        if (ok) {
+            if (parser.tool_call_count > 0 and parser.content_writer.length == 0) {
+                ok = bw.try_append_slice("null");
+            } else {
+                ok = bw.try_append_json_escaped(parser.content_writer.slice());
             }
-            bw.append_byte(']');
         }
-        bw.append_slice("},\"finish_reason\":");
-        bw.append_json_escaped(finish_reason);
-        bw.append_fmt("}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prompt_n\":{d},\"prompt_ms\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"cache_n\":{d}}}}}", .{
-            stats.prompt_tokens,
-            stats.generated_tokens,
-            stats.prompt_tokens + stats.generated_tokens,
-            stats.cached_tokens,
-            stats.prompt_tokens - stats.cached_tokens,
-            stats.prefill_ms,
-            stats.generated_tokens,
-            stats.decode_ms,
-            tps,
-            stats.cached_tokens,
-        });
+        if (ok and parser.reasoning_writer.length > 0) {
+            ok = bw.try_append_slice(",\"reasoning_content\":") and bw.try_append_json_escaped(parser.reasoning_writer.slice());
+        }
+        if (ok and parser.tool_call_count > 0) {
+            ok = bw.try_append_slice(",\"tool_calls\":[");
+            var ti: usize = 0;
+            while (ok and ti < parser.tool_call_count) : (ti += 1) {
+                const tc = parser.tool_calls[ti];
+                if (ti > 0) ok = bw.try_append_byte(',');
+                ok = ok and bw.try_append_slice("{\"id\":\"call_") and
+                    bw.try_append_slice(&tc.id_hex) and
+                    bw.try_append_slice("\",\"type\":\"function\",\"function\":{\"name\":") and
+                    bw.try_append_json_escaped(parser.tool_store_writer.buffer[tc.name_offset .. tc.name_offset + tc.name_len]) and
+                    bw.try_append_slice(",\"arguments\":") and
+                    bw.try_append_json_escaped(parser.tool_store_writer.buffer[tc.args_offset .. tc.args_offset + tc.args_len]) and
+                    bw.try_append_slice("}}");
+            }
+            ok = ok and bw.try_append_byte(']');
+        }
+        ok = ok and bw.try_append_slice("},\"finish_reason\":") and
+            bw.try_append_json_escaped(finish_reason) and
+            bw.try_append_fmt("}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prompt_n\":{d},\"prompt_ms\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"cache_n\":{d}}}}}", .{
+                stats.prompt_tokens,
+                stats.generated_tokens,
+                stats.prompt_tokens + stats.generated_tokens,
+                stats.cached_tokens,
+                stats.prompt_tokens - stats.cached_tokens,
+                stats.prefill_ms,
+                stats.generated_tokens,
+                stats.decode_ms,
+                tps,
+                stats.cached_tokens,
+            });
+        if (!ok) {
+            send_error_json(sock, 500, "Response exceeded output buffer capacity (use stream=true for very large outputs)", "server_error", buffers.response_buf);
+            return;
+        }
 
         tiger.print_stdout(
             "[qwen4_http] POST /v1/chat/completions (json) prompt={d} (cached={d}) gen={d} tools={d} prefill={d:.1}ms decode={d:.1}ms ({d:.1} tok/s)\n",
@@ -1199,12 +1232,16 @@ fn handle_chat_completions(
                     }
                     const hold: usize = if (self.stops.max_len > 1) self.stops.max_len - 1 else 0;
                     if (full.len > self.emitted_content_len + hold) {
-                        const send_end = full.len - hold;
-                        if (!send_chat_sse_delta(self.sock, self.sse_buf, self.req_id, self.created, self.req_model, .content, full[self.emitted_content_len..send_end], null, null)) {
-                            self.conn_ok = false;
-                            return false;
+                        const raw_end = full.len - hold;
+                        const safe_len = valid_utf8_prefix_len(full[self.emitted_content_len..raw_end]);
+                        if (safe_len > 0) {
+                            const send_end = self.emitted_content_len + safe_len;
+                            if (!send_chat_sse_delta(self.sock, self.sse_buf, self.req_id, self.created, self.req_model, .content, full[self.emitted_content_len..send_end], null, null)) {
+                                self.conn_ok = false;
+                                return false;
+                            }
+                            self.emitted_content_len = send_end;
                         }
-                        self.emitted_content_len = send_end;
                     }
                 } else {
                     if (!send_chat_sse_delta(self.sock, self.sse_buf, self.req_id, self.created, self.req_model, .content, d.content, null, null)) {
@@ -1333,7 +1370,7 @@ fn handle_text_completions(
             if (tokenizer_mod.parse_json_string(body, &pos, &req_model_buf)) |ms| req_model = ms else tokenizer_mod.skip_json_value(body, &pos);
         } else if (std.mem.eql(u8, k, "max_tokens") or std.mem.eql(u8, k, "n_predict")) {
             if (parse_json_i64_opt(body, &pos)) |v| {
-                if (v > 0) max_tokens = @intCast(v);
+                if (v > 0) max_tokens = @intCast(std.math.clamp(v, 1, std.math.maxInt(i32)));
             }
         } else if (std.mem.eql(u8, k, "temperature")) {
             if (parse_json_f64_opt(body, &pos)) |v| req_temp = @floatCast(v);
@@ -1347,7 +1384,7 @@ fn handle_text_completions(
         } else if (std.mem.eql(u8, k, "echo")) {
             echo = parse_json_bool(body, &pos);
         } else if (std.mem.eql(u8, k, "mtp")) {
-            if (parse_json_i64_opt(body, &pos)) |v| req_mtp = @intCast(v);
+            if (parse_json_i64_opt(body, &pos)) |v| req_mtp = @intCast(std.math.clamp(v, 0, 7));
         } else if (std.mem.eql(u8, k, "stop")) {
             parse_stop_field(body, &pos, &stops);
         } else {
@@ -1362,10 +1399,13 @@ fn handle_text_completions(
         return;
     }
     if (max_tokens < 1) max_tokens = 1;
-    if (req_temp < 0.0) req_temp = 0.0;
+    if (!std.math.isFinite(req_temp) or req_temp < 0.0) req_temp = 0.0;
     req_mtp = tiger.max_i32(0, tiger.min_i32(7, req_mtp));
 
-    const prompt_len = tok.encode_into(prompt, true, &buffers.tok_scratch, buffers.prompt_tokens);
+    const prompt_len = tok.try_encode_into(prompt, true, &buffers.tok_scratch, buffers.prompt_tokens) orelse {
+        send_error_json(sock, 400, "Prompt exceeds max_context", "invalid_request_error", buffers.response_buf);
+        return;
+    };
     if (prompt_len == 0 or prompt_len + 8 >= eng.ctx_cap) {
         send_error_json(sock, 400, "Prompt exceeds max_context", "invalid_request_error", buffers.response_buf);
         return;
@@ -1415,46 +1455,53 @@ fn handle_text_completions(
         const tps: f64 = if (stats.decode_ms > 0.0) (dec_toks * 1000.0 / stats.decode_ms) else 0.0;
 
         var bw = tiger.ByteWriter.init(buffers.response_buf);
+        var ok = true;
         if (llama_native) {
-            bw.append_slice("{\"content\":");
-            bw.append_json_escaped(parser.content_writer.slice());
-            bw.append_fmt(",\"stop\":true,\"tokens_predicted\":{d},\"tokens_evaluated\":{d},\"tokens_cached\":{d},\"timings\":{{\"prompt_n\":{d},\"prompt_ms\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}", .{
-                stats.generated_tokens,
-                stats.prompt_tokens,
-                stats.cached_tokens,
-                stats.prompt_tokens - stats.cached_tokens,
-                stats.prefill_ms,
-                stats.generated_tokens,
-                stats.decode_ms,
-                tps,
-            });
+            ok = bw.try_append_slice("{\"content\":") and
+                bw.try_append_json_escaped(parser.content_writer.slice()) and
+                bw.try_append_fmt(",\"stop\":true,\"tokens_predicted\":{d},\"tokens_evaluated\":{d},\"tokens_cached\":{d},\"timings\":{{\"prompt_n\":{d},\"prompt_ms\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}", .{
+                    stats.generated_tokens,
+                    stats.prompt_tokens,
+                    stats.cached_tokens,
+                    stats.prompt_tokens - stats.cached_tokens,
+                    stats.prefill_ms,
+                    stats.generated_tokens,
+                    stats.decode_ms,
+                    tps,
+                });
         } else {
-            bw.append_slice("{\"id\":");
-            bw.append_json_escaped(req_id);
-            bw.append_fmt(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
-            bw.append_json_escaped(req_model);
-            bw.append_slice(",\"choices\":[{\"index\":0,\"text\":");
-            if (echo) {
-                var tw = tiger.ByteWriter.init(buffers.scratch_str2_buf);
-                _ = tw.try_append_slice(prompt);
-                _ = tw.try_append_slice(parser.content_writer.slice());
-                bw.append_json_escaped(tw.slice());
-            } else {
-                bw.append_json_escaped(parser.content_writer.slice());
+            ok = bw.try_append_slice("{\"id\":") and
+                bw.try_append_json_escaped(req_id) and
+                bw.try_append_fmt(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created}) and
+                bw.try_append_json_escaped(req_model) and
+                bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":");
+            if (ok) {
+                if (echo) {
+                    var tw = tiger.ByteWriter.init(buffers.scratch_str2_buf);
+                    _ = tw.try_append_slice(prompt);
+                    _ = tw.try_append_slice(parser.content_writer.slice());
+                    ok = bw.try_append_json_escaped(tw.slice());
+                } else {
+                    ok = bw.try_append_json_escaped(parser.content_writer.slice());
+                }
             }
-            bw.append_slice(",\"logprobs\":null,\"finish_reason\":");
-            bw.append_json_escaped(if (cctx.hit_stop or hit_eos) "stop" else "length");
-            bw.append_fmt("}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prompt_n\":{d},\"prompt_ms\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}", .{
-                stats.prompt_tokens,
-                stats.generated_tokens,
-                stats.prompt_tokens + stats.generated_tokens,
-                stats.cached_tokens,
-                stats.prompt_tokens - stats.cached_tokens,
-                stats.prefill_ms,
-                stats.generated_tokens,
-                stats.decode_ms,
-                tps,
-            });
+            ok = ok and bw.try_append_slice(",\"logprobs\":null,\"finish_reason\":") and
+                bw.try_append_json_escaped(if (cctx.hit_stop or hit_eos) "stop" else "length") and
+                bw.try_append_fmt("}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prompt_n\":{d},\"prompt_ms\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2}}}}}", .{
+                    stats.prompt_tokens,
+                    stats.generated_tokens,
+                    stats.prompt_tokens + stats.generated_tokens,
+                    stats.cached_tokens,
+                    stats.prompt_tokens - stats.cached_tokens,
+                    stats.prefill_ms,
+                    stats.generated_tokens,
+                    stats.decode_ms,
+                    tps,
+                });
+        }
+        if (!ok) {
+            send_error_json(sock, 500, "Response exceeded output buffer capacity", "server_error", buffers.response_buf);
+            return;
         }
         tiger.print_stdout(
             "[qwen4_http] POST {s} (json) prompt={d} (cached={d}) gen={d} prefill={d:.1}ms decode={d:.1}ms ({d:.1} tok/s)\n",
@@ -1514,12 +1561,16 @@ fn handle_text_completions(
                     }
                     const hold: usize = if (self.stops.max_len > 1) self.stops.max_len - 1 else 0;
                     if (full.len > self.emitted_len + hold) {
-                        const send_end = full.len - hold;
-                        if (!self.emit_text(full[self.emitted_len..send_end])) {
-                            self.conn_ok = false;
-                            return false;
+                        const raw_end = full.len - hold;
+                        const safe_len = valid_utf8_prefix_len(full[self.emitted_len..raw_end]);
+                        if (safe_len > 0) {
+                            const send_end = self.emitted_len + safe_len;
+                            if (!self.emit_text(full[self.emitted_len..send_end])) {
+                                self.conn_ok = false;
+                                return false;
+                            }
+                            self.emitted_len = send_end;
                         }
-                        self.emitted_len = send_end;
                     }
                 } else {
                     if (!self.emit_text(d.content)) {
@@ -1665,17 +1716,18 @@ fn send_chat_sse_tool_calls(
         const tname = parser.tool_store_writer.buffer[tc.name_offset .. tc.name_offset + tc.name_len];
         const targs = parser.tool_store_writer.buffer[tc.args_offset .. tc.args_offset + tc.args_len];
         var bw = tiger.ByteWriter.init(sse_buf);
-        bw.append_slice("data: {\"id\":");
-        bw.append_json_escaped(req_id);
-        bw.append_fmt(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
-        bw.append_json_escaped(req_model);
-        bw.append_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_", .{ti});
-        bw.append_slice(&tc.id_hex);
-        bw.append_slice("\",\"type\":\"function\",\"function\":{\"name\":");
-        bw.append_json_escaped(tname);
-        bw.append_slice(",\"arguments\":");
-        bw.append_json_escaped(targs);
-        bw.append_slice("}}]},\"finish_reason\":null}]}\n\n");
+        const ok = bw.try_append_slice("data: {\"id\":") and
+            bw.try_append_json_escaped(req_id) and
+            bw.try_append_fmt(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created}) and
+            bw.try_append_json_escaped(req_model) and
+            bw.try_append_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_", .{ti}) and
+            bw.try_append_slice(&tc.id_hex) and
+            bw.try_append_slice("\",\"type\":\"function\",\"function\":{\"name\":") and
+            bw.try_append_json_escaped(tname) and
+            bw.try_append_slice(",\"arguments\":") and
+            bw.try_append_json_escaped(targs) and
+            bw.try_append_slice("}}]},\"finish_reason\":null}]}\n\n");
+        if (!ok) return false;
         if (!send_all(sock, bw.slice())) return false;
     }
     return true;
@@ -2113,9 +2165,9 @@ fn is_valid_json_nonstring(s: []const u8) bool {
     if (s.len == 0) return false;
     if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "null")) return true;
     if (s[0] == '{' or s[0] == '[') {
-        var pos: usize = 0;
-        tokenizer_mod.skip_json_value(s, &pos);
-        return pos == s.len;
+        var stack_buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+        return std.json.Scanner.validate(fba.allocator(), s) catch false;
     }
     // Check strict JSON number: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?
     var i: usize = 0;
@@ -2270,6 +2322,7 @@ fn parse_json_i64_opt(data: []const u8, pos: *usize) ?i64 {
     if (raw.len == 0) return null;
     return std.fmt.parseInt(i64, raw, 10) catch blk: {
         const f = std.fmt.parseFloat(f64, raw) catch break :blk null;
+        if (!std.math.isFinite(f) or f < -9.0e18 or f > 9.0e18) break :blk null;
         break :blk @intFromFloat(f);
     };
 }
@@ -2303,6 +2356,39 @@ fn parse_json_bool_opt(data: []const u8, pos: *usize) ?bool {
     }
     tokenizer_mod.skip_json_value(data, pos);
     return null;
+}
+
+test "qwen4_server JSON, chunked, UTF-8, and image_url safety checks" {
+    // Strict JSON non-string check rejects shell/broken brackets and accepts valid JSON
+    try std.testing.expect(!is_valid_json_nonstring("[ -f foo ]"));
+    try std.testing.expect(!is_valid_json_nonstring("{hello"));
+    try std.testing.expect(!is_valid_json_nonstring("{]"));
+    try std.testing.expect(is_valid_json_nonstring("{\"a\":1,\"b\":[true,null]}"));
+    try std.testing.expect(is_valid_json_nonstring("[1, 2, 3]"));
+    try std.testing.expect(is_valid_json_nonstring("42"));
+
+    // parse_json_i64_opt rejects out-of-range floats and NaN/Inf
+    for ([_][]const u8{ "1e30", "NaN", "Infinity", "-1e30" }) |bad| {
+        var p: usize = 0;
+        try std.testing.expect(parse_json_i64_opt(bad, &p) == null);
+    }
+
+    // Overflowing chunk size returns false instead of wrapping
+    try std.testing.expect(!chunked_body_complete("ffffffffffffffff\r\nabc\r\n0\r\n\r\n"));
+    try std.testing.expect(chunked_body_complete("3\r\nabc\r\n0\r\n\r\n"));
+
+    // UTF-8 prefix alignment avoids splitting multi-byte codepoints
+    const s = "Hello \xE4\xBD\xA0\xE5\xA5\xBD"; // "Hello 你好"
+    try std.testing.expectEqual(@as(usize, 9), valid_utf8_prefix_len(s[0..10]));
+
+    // HTTP image_url rejects local/UNC paths
+    var ids: [32]i32 = undefined;
+    var enc: Q4PromptEncoder = .{ .tok = undefined, .scratch = undefined, .out_ids = &ids };
+    enc.emit_image_url("C:\\Windows\\win.ini");
+    try std.testing.expect(enc.vision_err);
+    enc.vision_err = false;
+    enc.emit_image_url("\\\\attacker\\share\\a.png");
+    try std.testing.expect(enc.vision_err);
 }
 
 fn parse_stop_field(data: []const u8, pos: *usize, stops: *StopList) void {

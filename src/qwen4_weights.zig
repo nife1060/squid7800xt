@@ -489,7 +489,7 @@ pub const ExpertLruCache = struct {
                     if (idx >= lru_start_idx) {
                         const prev = self.cold_hits[l][e];
                         if (prev < 65535) self.cold_hits[l][e] = prev + 1;
-                        if (prev == 1) self.pending_ready += 1;
+                        if (prev >= 1) self.pending_ready = 1;
                     }
                 }
             }
@@ -502,12 +502,14 @@ pub const ExpertLruCache = struct {
         var n_cands: usize = 0;
         const cap_total: usize = @min(max_swaps, 256);
 
+        var max_remaining: u16 = 0;
         var l: u32 = 0;
         while (l < q4c.layer_count) : (l += 1) {
             var e: u32 = 0;
             while (e < q4c.expert_count) : (e += 1) {
                 if (self.is_in_vram[l][e]) continue;
                 const h = self.cold_hits[l][e];
+                if (h > max_remaining) max_remaining = h;
                 if (h < min_cold_hits) continue;
                 if (n_cands < cap_total) {
                     out_cands[n_cands] = .{ .l = @intCast(l), .e = @intCast(e), .hits = h };
@@ -523,7 +525,8 @@ pub const ExpertLruCache = struct {
                 }
             }
         }
-        self.pending_ready = 0;
+        // Keep pending_ready set if any cold expert still has >=2 hits (waiting for min_cold_hits or cap overflow).
+        self.pending_ready = if (n_cands >= cap_total or (n_cands == 0 and max_remaining >= 2)) 1 else 0;
         if (n_cands == 0) return 0;
 
         // Sort candidates descending by hit count so hottest experts always promote first.
@@ -661,12 +664,38 @@ pub const ExpertLruCache = struct {
     }
 
     pub fn decay_cold_hits(self: *ExpertLruCache) void {
-        for (&self.cold_hits) |*row| {
-            for (row) |*v| v.* >>= 1;
+        var any_ready: u32 = 0;
+        for (&self.cold_hits, 0..) |*row, l| {
+            for (row, 0..) |*v, e| {
+                v.* >>= 1;
+                if (!self.is_in_vram[l][e] and v.* >= 2) any_ready = 1;
+            }
         }
-        self.pending_ready = 0;
+        self.pending_ready = any_ready;
     }
 };
+
+test "ExpertLruCache pending_ready does not starve promotions at min_cold_hits=3 or after decay" {
+    var lru: ExpertLruCache = .{ .vram_per_layer = 1, .host_per_layer = 255 };
+    lru.is_in_vram[0][0] = true;
+    lru.cold_hits[0][5] = 2;
+    lru.pending_ready = 1;
+
+    // select_candidates(3, ...) finds 0 candidates but must keep pending_ready = 1 (count 2 still pending)
+    var cands: [256]ExpertLruCache.PromoCand = undefined;
+    try std.testing.expectEqual(@as(usize, 0), lru.select_candidates(3, 32, &cands));
+    try std.testing.expect(lru.pending_ready > 0);
+
+    // Reaching 3 hits now succeeds when selected
+    lru.cold_hits[0][5] = 3;
+    try std.testing.expectEqual(@as(usize, 1), lru.select_candidates(3, 32, &cands));
+
+    // Decay from 4 -> 2 preserves pending_ready = 1
+    lru.cold_hits[0][7] = 4;
+    lru.decay_cold_hits();
+    try std.testing.expectEqual(@as(u16, 2), lru.cold_hits[0][7]);
+    try std.testing.expect(lru.pending_ready > 0);
+}
 
 const PackCtx = struct {
     ctx: *const vk.Context,

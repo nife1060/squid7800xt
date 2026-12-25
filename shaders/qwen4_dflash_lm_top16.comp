@@ -58,6 +58,7 @@ shared float s_sg_v[4];
 shared int s_sg_i[4];
 shared float s_best_v;
 shared int s_best_i;
+shared uint s_used_pos[TOPK];
 
 void compare_swap_32(inout float val, inout int idx, uint mask, bool dir) {
     float ov = subgroupShuffleXor(val, mask);
@@ -192,6 +193,14 @@ void main() {
         int lidx = 2147483647;
         uint lpos = 0u;
         for (uint p = tid; p < N_CANDS; p += 256u) {
+            bool used = false;
+            for (uint u = 0u; u < k; ++u) {
+                if (s_used_pos[u] == p) {
+                    used = true;
+                    break;
+                }
+            }
+            if (used) continue;
             float v = bv.data[base + p];
             int id = bi.data[base + p];
             if (v > lmax || (v == lmax && id < lidx)) {
@@ -230,7 +239,7 @@ void main() {
         if (tid == win_sg * 64u) {
             s_best_v = lmax;
             s_best_i = lidx;
-            bv.data[base + lpos] = -1e30;
+            s_used_pos[k] = lpos;
         }
         barrier();
         if (tid == 0u) {

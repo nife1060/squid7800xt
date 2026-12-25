@@ -3235,25 +3235,54 @@ pub const Qwen4Engine = struct {
                 const v_bi = SpecStats.b_idx(v_b);
                 self.cost_model.observe_verify(v_bi, verify_step_ms);
 
-                // 4. Exact greedy / Coupled Gumbel-Max prefix match
+                // 4. Exact greedy / Coupled Gumbel-Max prefix match (capped at remaining max_new_tokens!)
                 var k_match: u32 = 0;
-                while (k_match < n_draft_v) : (k_match += 1) {
+                const max_drafts_allowed: u32 = @min(n_draft_v, rem);
+                while (k_match < max_drafts_allowed) : (k_match += 1) {
                     if (self.ctrl.out_tokens[k_match] != drafts[k_match]) break;
                 }
-                const n_acc: u32 = k_match + 1; // 1..v_b committed tokens
                 const bonus_tok: i32 = self.ctrl.out_tokens[k_match];
 
                 if (!used_lookup) {
                     var s: u32 = 0;
-                    while (s < n_draft_v) : (s += 1) {
+                    while (s < max_drafts_allowed) : (s += 1) {
                         const ok = (s < k_match);
                         self.cost_model.observe_draft(probs[s], ok);
                         if (!ok) break;
                     }
                 }
 
+                // Emit accepted drafts FIRST so EOS / stop callbacks / max_new_tokens cap what we commit
+                // into GPU recurrent/KV state and prefix_cache.session_tokens (matching B=1 decode!).
+                var stop = false;
+                var commit_drafts: u32 = 0;
+                var ai: u32 = 0;
+                while (ai < k_match) : (ai += 1) {
+                    const atok = drafts[ai];
+                    if (gen < out_ids.len) out_ids[gen] = atok;
+                    gen += 1;
+                    stats.last_token_id = atok;
+                    self.lookup_idx.push(atok);
+                    if (atok == q4c.eos_token_id or atok == q4c.pad_token_id) {
+                        stop = true;
+                        break;
+                    }
+                    if (cb) |f| {
+                        if (!f(cb_ctx.?, atok)) {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    commit_drafts = ai + 1;
+                    if (gen >= max_new_tokens) {
+                        stop = true;
+                        break;
+                    }
+                }
+                const n_acc: u32 = commit_drafts + 1; // 1..v_b committed tokens
+
                 stats.spec_steps += 1;
-                stats.total_drafts += n_draft_v;
+                stats.total_drafts += max_drafts_allowed;
                 stats.total_accepted += k_match;
 
                 if (self.spec_stats.enabled) {
@@ -3344,30 +3373,6 @@ pub const Qwen4Engine = struct {
                 const total_step_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t_step0)) / 1_000_000.0;
                 self.cost_model.observe_step(n_acc, total_step_ms);
 
-                // 6. Emit the k_match accepted draft tokens
-                var stop = false;
-                var ai: u32 = 0;
-                while (ai < k_match) : (ai += 1) {
-                    const atok = drafts[ai];
-                    if (gen < out_ids.len) out_ids[gen] = atok;
-                    gen += 1;
-                    stats.last_token_id = atok;
-                    self.lookup_idx.push(atok);
-                    if (atok == q4c.eos_token_id or atok == q4c.pad_token_id) {
-                        stop = true;
-                        break;
-                    }
-                    if (cb) |f| {
-                        if (!f(cb_ctx.?, atok)) {
-                            stop = true;
-                            break;
-                        }
-                    }
-                    if (gen >= max_new_tokens) {
-                        stop = true;
-                        break;
-                    }
-                }
                 if (stop) break;
 
                 next_tok = bonus_tok;

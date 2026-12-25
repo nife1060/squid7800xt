@@ -426,11 +426,22 @@ pub const Tokenizer = struct {
         scratch: *TokenizerScratch,
         output_ids: []i32,
     ) usize {
+        return self.try_encode_into(text, parse_special, scratch, output_ids) orelse @panic("Tokenizer output buffer overflow");
+    }
+
+    pub fn try_encode_into(
+        self: *const Tokenizer,
+        text: []const u8,
+        parse_special: bool,
+        scratch: *TokenizerScratch,
+        output_ids: []i32,
+    ) ?usize {
         tiger.assert(self.byte_arena.len > 0);
-        tiger.assert(output_ids.len > 0);
+        if (text.len == 0) return 0;
+        if (output_ids.len == 0) return null;
         var out_len: usize = 0;
         if (!parse_special or self.special_count == 0) {
-            self.pretokenize_and_encode(text, scratch, output_ids, &out_len);
+            if (!self.pretokenize_and_encode(text, scratch, output_ids, &out_len)) return null;
             return out_len;
         }
 
@@ -455,9 +466,9 @@ pub const Tokenizer = struct {
             }
             if (matched_id >= 0) {
                 if (cand > seg_start) {
-                    self.pretokenize_and_encode(text[seg_start..cand], scratch, output_ids, &out_len);
+                    if (!self.pretokenize_and_encode(text[seg_start..cand], scratch, output_ids, &out_len)) return null;
                 }
-                tiger.assert(out_len < output_ids.len);
+                if (out_len >= output_ids.len) return null;
                 output_ids[out_len] = matched_id;
                 out_len += 1;
                 pos = cand + matched_len;
@@ -467,7 +478,7 @@ pub const Tokenizer = struct {
             }
         }
         if (seg_start < text.len) {
-            self.pretokenize_and_encode(text[seg_start..], scratch, output_ids, &out_len);
+            if (!self.pretokenize_and_encode(text[seg_start..], scratch, output_ids, &out_len)) return null;
         }
         return out_len;
     }
@@ -627,17 +638,25 @@ pub const Tokenizer = struct {
         scratch: *TokenizerScratch,
         output_ids: []i32,
         out_len: *usize,
-    ) void {
-        if (piece.len == 0) return;
+    ) bool {
+        if (piece.len == 0) return true;
+        if (piece.len > scratch.bpe_ids.len) {
+            var off: usize = 0;
+            while (off < piece.len) {
+                const sub = @min(piece.len - off, scratch.bpe_ids.len);
+                if (!self.encode_bpe_piece(piece[off .. off + sub], scratch, output_ids, out_len)) return false;
+                off += sub;
+            }
+            return true;
+        }
         if (piece.len == 1) {
-            tiger.assert(out_len.* < output_ids.len);
+            if (out_len.* >= output_ids.len) return false;
             output_ids[out_len.*] = self.byte_to_id[piece[0]];
             out_len.* += 1;
-            return;
+            return true;
         }
         // Fast path: check if entire piece is directly in vocab (Wait: BPE merges can differ from direct lookup
         // only if an intermediate merge didn't exist; in o200k_base we run exact merge loop for 100% parity!)
-        tiger.assert(piece.len <= scratch.bpe_ids.len);
         var ids_len: usize = piece.len;
         for (piece, 0..) |byte, idx| {
             scratch.bpe_ids[idx] = self.byte_to_id[byte];
@@ -682,9 +701,10 @@ pub const Tokenizer = struct {
             ids_len = write_idx;
         }
 
-        tiger.assert(out_len.* + ids_len <= output_ids.len);
+        if (out_len.* + ids_len > output_ids.len) return false;
         @memcpy(output_ids[out_len.* .. out_len.* + ids_len], ids[0..ids_len]);
         out_len.* += ids_len;
+        return true;
     }
 
     fn pretokenize_and_encode(
@@ -693,69 +713,71 @@ pub const Tokenizer = struct {
         scratch: *TokenizerScratch,
         output_ids: []i32,
         out_len: *usize,
-    ) void {
-        if (text.len == 0) return;
-        tiger.assert(text.len <= scratch.codepoints.len);
-
-        var cp_count: usize = 0;
+    ) bool {
+        if (text.len == 0) return true;
+        const max_cp: usize = scratch.codepoints.len - 1;
         var bp: usize = 0;
         while (bp < text.len) {
+            var cp_count: usize = 0;
+            while (bp < text.len and cp_count < max_cp) {
+                scratch.byte_offsets[cp_count] = @intCast(bp);
+                scratch.codepoints[cp_count] = next_utf8(text, &bp);
+                cp_count += 1;
+            }
             scratch.byte_offsets[cp_count] = @intCast(bp);
-            scratch.codepoints[cp_count] = next_utf8(text, &bp);
-            cp_count += 1;
-        }
-        scratch.byte_offsets[cp_count] = @intCast(text.len);
 
-        const cps = scratch.codepoints[0..cp_count];
-        const offs = scratch.byte_offsets[0 .. cp_count + 1];
-        var i: usize = 0;
-        var iter: usize = 0;
-        while (i < cp_count and iter <= cp_count) : (iter += 1) {
-            var end: usize = i;
-            const m1 = try_branch1(cps, i);
-            if (m1 > i) {
-                end = m1;
-            } else {
-                const m2 = try_branch2(cps, i);
-                if (m2 > i) {
-                    end = m2;
-                } else if (cp_is_digit(cps[i])) {
-                    end = i + 1;
-                    if (end < cp_count and cp_is_digit(cps[end])) end += 1;
-                    if (end < cp_count and cp_is_digit(cps[end])) end += 1;
+            const cps = scratch.codepoints[0..cp_count];
+            const offs = scratch.byte_offsets[0 .. cp_count + 1];
+            var i: usize = 0;
+            var iter: usize = 0;
+            while (i < cp_count and iter <= cp_count) : (iter += 1) {
+                var end: usize = i;
+                const m1 = try_branch1(cps, i);
+                if (m1 > i) {
+                    end = m1;
                 } else {
-                    var j: usize = i;
-                    if (cps[j] == ' ' and j + 1 < cp_count and !cp_is_space(cps[j + 1]) and !cp_is_letter(cps[j + 1]) and !cp_is_digit(cps[j + 1])) {
-                        j += 1;
-                    }
-                    if (!cp_is_space(cps[j]) and !cp_is_letter(cps[j]) and !cp_is_digit(cps[j])) {
-                        while (j < cp_count and !cp_is_space(cps[j]) and !cp_is_letter(cps[j]) and !cp_is_digit(cps[j])) : (j += 1) {}
-                        while (j < cp_count and (cps[j] == '\r' or cps[j] == '\n' or cps[j] == '/')) : (j += 1) {}
-                        end = j;
-                    } else if (cp_is_space(cps[i])) {
-                        var ws_end: usize = i;
-                        var last_nl: usize = std.math.maxInt(usize);
-                        while (ws_end < cp_count and cp_is_space(cps[ws_end])) : (ws_end += 1) {
-                            if (cp_is_newline(cps[ws_end])) last_nl = ws_end;
+                    const m2 = try_branch2(cps, i);
+                    if (m2 > i) {
+                        end = m2;
+                    } else if (cp_is_digit(cps[i])) {
+                        end = i + 1;
+                        if (end < cp_count and cp_is_digit(cps[end])) end += 1;
+                        if (end < cp_count and cp_is_digit(cps[end])) end += 1;
+                    } else {
+                        var j: usize = i;
+                        if (cps[j] == ' ' and j + 1 < cp_count and !cp_is_space(cps[j + 1]) and !cp_is_letter(cps[j + 1]) and !cp_is_digit(cps[j + 1])) {
+                            j += 1;
                         }
-                        if (last_nl != std.math.maxInt(usize)) {
-                            end = last_nl + 1;
-                        } else if (ws_end == cp_count) {
-                            end = ws_end;
-                        } else if (ws_end - i > 1) {
-                            end = ws_end - 1;
+                        if (!cp_is_space(cps[j]) and !cp_is_letter(cps[j]) and !cp_is_digit(cps[j])) {
+                            while (j < cp_count and !cp_is_space(cps[j]) and !cp_is_letter(cps[j]) and !cp_is_digit(cps[j])) : (j += 1) {}
+                            while (j < cp_count and (cps[j] == '\r' or cps[j] == '\n' or cps[j] == '/')) : (j += 1) {}
+                            end = j;
+                        } else if (cp_is_space(cps[i])) {
+                            var ws_end: usize = i;
+                            var last_nl: usize = std.math.maxInt(usize);
+                            while (ws_end < cp_count and cp_is_space(cps[ws_end])) : (ws_end += 1) {
+                                if (cp_is_newline(cps[ws_end])) last_nl = ws_end;
+                            }
+                            if (last_nl != std.math.maxInt(usize)) {
+                                end = last_nl + 1;
+                            } else if (ws_end == cp_count) {
+                                end = ws_end;
+                            } else if (ws_end - i > 1) {
+                                end = ws_end - 1;
+                            } else {
+                                end = i + 1;
+                            }
                         } else {
                             end = i + 1;
                         }
-                    } else {
-                        end = i + 1;
                     }
                 }
+                tiger.assert(end > i and end <= cp_count);
+                if (!self.encode_bpe_piece(text[offs[i]..offs[end]], scratch, output_ids, out_len)) return false;
+                i = end;
             }
-            tiger.assert(end > i and end <= cp_count);
-            self.encode_bpe_piece(text[offs[i]..offs[end]], scratch, output_ids, out_len);
-            i = end;
         }
+        return true;
     }
 };
 
@@ -1073,7 +1095,7 @@ pub fn skip_json_value(data: []const u8, pos: *usize) void {
         while (pos.* < data.len) {
             const c = data[pos.*];
             if (c == '\\') {
-                pos.* += 2;
+                pos.* = @min(pos.* + 2, data.len);
                 continue;
             }
             pos.* += 1;
@@ -1090,7 +1112,7 @@ pub fn skip_json_value(data: []const u8, pos: *usize) void {
                 while (pos.* < data.len) {
                     const sc = data[pos.*];
                     if (sc == '\\') {
-                        pos.* += 2;
+                        pos.* = @min(pos.* + 2, data.len);
                         continue;
                     }
                     pos.* += 1;
@@ -1115,4 +1137,16 @@ pub fn skip_json_value(data: []const u8, pos: *usize) void {
         if (c == ',' or c == '}' or c == ']' or c == ' ' or c == '\t' or c == '\n' or c == '\r') break;
         pos.* += 1;
     }
+}
+
+test "skip_json_value clamps trailing backslash at EOF" {
+    const s1 = "{\"messages\":\"abc\\";
+    var p1: usize = 12;
+    skip_json_value(s1, &p1);
+    try std.testing.expectEqual(s1.len, p1);
+
+    const s2 = "{\"a\":\"x\\";
+    var p2: usize = 0;
+    skip_json_value(s2, &p2);
+    try std.testing.expectEqual(s2.len, p2);
 }
