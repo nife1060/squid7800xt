@@ -25,7 +25,6 @@ const shaders = [_]ShaderSpec{
     .{ .name = "spv_attn_tile", .src = "shaders/attn_tile.comp", .out = "attn_tile.spv" },
     .{ .name = "spv_attn_merge_gate", .src = "shaders/attn_merge_gate.comp", .out = "attn_merge_gate.spv" },
     .{ .name = "spv_post_res", .src = "shaders/post_res.comp", .out = "post_res.spv" },
-    .{ .name = "spv_post_depth_norm", .src = "shaders/post_depth_norm.comp", .out = "post_depth_norm.spv" },
     .{ .name = "spv_route_topk", .src = "shaders/route_topk.comp", .out = "route_topk.spv" },
     .{ .name = "spv_moe_up", .src = "shaders/moe_up.comp", .out = "moe_up.spv" },
     .{ .name = "spv_moe_down", .src = "shaders/moe_down.comp", .out = "moe_down.spv" },

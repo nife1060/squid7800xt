@@ -16,7 +16,6 @@ const spv_attn_prep_store align(4) = @embedFile("spv_attn_prep_store");
 const spv_attn_tile align(4) = @embedFile("spv_attn_tile");
 const spv_attn_merge_gate align(4) = @embedFile("spv_attn_merge_gate");
 const spv_post_res align(4) = @embedFile("spv_post_res");
-const spv_post_depth_norm align(4) = @embedFile("spv_post_depth_norm");
 const spv_route_topk align(4) = @embedFile("spv_route_topk");
 const spv_moe_up align(4) = @embedFile("spv_moe_up");
 const spv_moe_down align(4) = @embedFile("spv_moe_down");
@@ -90,33 +89,6 @@ pub const ControllerPC = extern struct {
     out_h1_addr: u64,
     out_h2_addr: u64,
     B: u32,
-};
-
-pub const PostDepthNormPC = extern struct {
-    src_addr: u64,
-    sconv_w_addr: u64,
-    ring_addr: u64,
-    residual_addr: u64,
-    out_res_addr: u64,
-    blocks_addr: u64,
-    partial_in_addr: u64,
-    tap_out_addr: u64,
-    d_pos_addr: u64,
-    partial_out_addr: u64,
-    queries_addr: u64,
-    norm0_addr: u64,
-    norm1_addr: u64,
-    norm2_addr: u64,
-    out0_addr: u64,
-    out1_addr: u64,
-    out2_addr: u64,
-    out_h0_addr: u64,
-    out_h1_addr: u64,
-    out_h2_addr: u64,
-    n_blocks: u32,
-    B: u32,
-    commit_block: u32,
-    block_idx: u32,
 };
 
 pub const LinearBf16PC = extern struct {
@@ -436,7 +408,6 @@ pub const Pipelines = struct {
     attn_tile: SpecPipeSet = .{},
     attn_merge: PipePair = .{},
     post_res: PipePair = .{},
-    post_depth_norm: PipePair = .{},
     route_topk: PipePair = .{},
     moe_up: SpecPipeSet = .{},
     moe_down: SpecPipeSet = .{},
@@ -464,7 +435,6 @@ pub const Pipelines = struct {
             .attn_tile = SpecPipeSet.create(ctx, @sizeOf(AttnTilePC), spv_attn_tile, 64, &attn_bs),
             .attn_merge = PipePair.create(ctx, @sizeOf(AttnMergePC), spv_attn_merge_gate, 64),
             .post_res = PipePair.create(ctx, @sizeOf(PostResPC), spv_post_res, 64),
-            .post_depth_norm = PipePair.create(ctx, @sizeOf(PostDepthNormPC), spv_post_depth_norm, 64),
             .route_topk = PipePair.create(ctx, @sizeOf(RouteTopkPC), spv_route_topk, 64),
             .moe_up = SpecPipeSet.create(ctx, @sizeOf(MoeUpPC), spv_moe_up, 64, &verify_bs),
             .moe_down = SpecPipeSet.create(ctx, @sizeOf(MoeDownPC), spv_moe_down, 64, &verify_bs),
@@ -489,7 +459,6 @@ pub const Pipelines = struct {
         self.attn_tile.destroy(self.ctx);
         self.attn_merge.destroy(self.ctx);
         self.post_res.destroy(self.ctx);
-        self.post_depth_norm.destroy(self.ctx);
         self.route_topk.destroy(self.ctx);
         self.moe_up.destroy(self.ctx);
         self.moe_down.destroy(self.ctx);

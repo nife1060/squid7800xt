@@ -610,6 +610,7 @@ pub const Tokenizer = struct {
     }
 
     inline fn lookup_merge(self: *const Tokenizer, pair_key: u64) ?MergeHashSlot {
+        if (self.merge_table.len == 0) return null;
         const mask: u32 = merge_hash_slots - 1;
         var slot: u32 = @intCast(tiger.hash_pair_u64(pair_key) & mask);
         var probe: u32 = 0;

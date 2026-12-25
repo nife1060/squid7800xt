@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const engine_mod = @import("engine.zig");
+const http = @import("http_common.zig");
 const q4c = @import("qwen4_constants.zig");
 const q4e = @import("qwen4_engine.zig");
 const q4t = @import("qwen4_tokenizer.zig");
@@ -22,6 +23,24 @@ const q4v = @import("qwen4_vision.zig");
 const server_mod = @import("server.zig");
 const tiger = @import("tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
+
+const StopList = http.StopList;
+const send_all = http.send_all;
+const send_json_response = http.send_json_response;
+const send_error_json = http.send_error_json;
+const send_sse_headers = http.send_sse_headers;
+const send_chat_sse_delta = http.send_chat_sse_delta;
+const valid_utf8_prefix_len = http.valid_utf8_prefix_len;
+const fill_random_hex = http.fill_random_hex;
+const trim_ascii_ws = http.trim_ascii_ws;
+const parse_json_i64_opt = http.parse_json_i64_opt;
+const parse_json_f64_opt = http.parse_json_f64_opt;
+const parse_json_bool = http.parse_json_bool;
+const parse_json_bool_opt = http.parse_json_bool_opt;
+const parse_stop_field = http.parse_stop_field;
+const extract_raw_field = http.extract_raw_field;
+const extract_string_field = http.extract_string_field;
+const extract_bool_field = http.extract_bool_field;
 
 const req_buf_bytes: usize = 32 * 1024 * 1024;
 const chunk_buf_bytes: usize = 32 * 1024 * 1024;
@@ -36,8 +55,6 @@ const scratch_str2_buf_bytes: usize = 512 * 1024;
 const sse_buf_bytes: usize = 1 * 1024 * 1024;
 const max_prompt_tokens: usize = 131_072;
 const max_tool_calls: usize = 32;
-const max_stop_sequences: usize = 16;
-const stop_sequence_max_bytes: usize = 128;
 
 const ParsedToolCall = struct {
     id_hex: [16]u8 = @splat('0'),
@@ -45,33 +62,6 @@ const ParsedToolCall = struct {
     name_len: usize = 0,
     args_offset: usize = 0,
     args_len: usize = 0,
-};
-
-const StopList = struct {
-    buf: [max_stop_sequences][stop_sequence_max_bytes]u8 = undefined,
-    lens: [max_stop_sequences]usize = @splat(0),
-    count: usize = 0,
-    max_len: usize = 0,
-
-    fn add(self: *StopList, seq: []const u8) void {
-        if (seq.len == 0 or seq.len > stop_sequence_max_bytes or self.count >= max_stop_sequences) return;
-        @memcpy(self.buf[self.count][0..seq.len], seq);
-        self.lens[self.count] = seq.len;
-        if (seq.len > self.max_len) self.max_len = seq.len;
-        self.count += 1;
-    }
-
-    fn find_first(self: *const StopList, haystack: []const u8) ?usize {
-        var best: ?usize = null;
-        var i: usize = 0;
-        while (i < self.count) : (i += 1) {
-            const needle = self.buf[i][0..self.lens[i]];
-            if (std.mem.indexOf(u8, haystack, needle)) |idx| {
-                if (best == null or idx < best.?) best = idx;
-            }
-        }
-        return best;
-    }
 };
 
 const ServerBuffers = struct {
@@ -435,37 +425,14 @@ pub fn run(eng: *q4e.Qwen4Engine, tok: *const q4t.Qwen4Tokenizer, config: server
     tiger.assert(tiger.WSAStartup(0x0202, &wsa) == 0);
     defer _ = tiger.WSACleanup();
 
-    var listen_socks: [2]tiger.SOCKET = .{ tiger.INVALID_SOCKET, tiger.INVALID_SOCKET };
-    var listen_count: usize = 0;
-
-    const want_both_loopback = std.mem.eql(u8, config.host, "localhost") or std.mem.eql(u8, config.host, "127.0.0.1");
-    const want_wildcard = std.mem.eql(u8, config.host, "0.0.0.0") or std.mem.eql(u8, config.host, "::") or std.mem.eql(u8, config.host, "*");
-    const is_ipv6_literal = std.mem.indexOfScalar(u8, config.host, ':') != null;
-
-    if (!is_ipv6_literal or want_wildcard) {
-        const s4 = create_listen_v4(if (want_wildcard) "0.0.0.0" else config.host, config.port);
-        if (s4 != tiger.INVALID_SOCKET) {
-            listen_socks[listen_count] = s4;
-            listen_count += 1;
-        }
-    }
-    if (want_both_loopback or want_wildcard or is_ipv6_literal) {
-        const s6 = create_listen_v6(want_wildcard, config.port);
-        if (s6 != tiger.INVALID_SOCKET) {
-            listen_socks[listen_count] = s6;
-            listen_count += 1;
-        }
-    }
-
-    if (listen_count == 0) {
+    var listeners = http.ListenerSet.bind(config.host, config.port);
+    if (listeners.count == 0) {
         tiger.print_stderr("[qwen4_srv] Failed to bind any listening socket on {s}:{d}\n", .{
             config.host, config.port,
         });
         return;
     }
-    defer {
-        for (listen_socks[0..listen_count]) |s| _ = tiger.closesocket(s);
-    }
+    defer listeners.close();
 
     var buffers = ServerBuffers.init();
     defer buffers.deinit();
@@ -483,10 +450,11 @@ pub fn run(eng: *q4e.Qwen4Engine, tok: *const q4t.Qwen4Tokenizer, config: server
             config.default_mtp,
             q4t.Qwen4Tokenizer.normalize_effort(config.default_effort),
             if (eng.prefix_cache.enabled) "on" else "off",
-            listen_count,
+            listeners.count,
         },
     );
-    if (want_both_loopback and listen_count == 2) {
+    const want_both_loopback = std.mem.eql(u8, config.host, "localhost") or std.mem.eql(u8, config.host, "127.0.0.1");
+    if (want_both_loopback and listeners.count == 2) {
         tiger.print_stdout("[qwen4_srv] Bound dual-stack: http://127.0.0.1:{d}/v1 AND http://[::1]:{d}/v1\n", .{ config.port, config.port });
     }
     if (config.api_key.len > 0) {
@@ -494,217 +462,11 @@ pub fn run(eng: *q4e.Qwen4Engine, tok: *const q4t.Qwen4Tokenizer, config: server
     }
 
     while (true) {
-        var client: tiger.SOCKET = tiger.INVALID_SOCKET;
-        if (listen_count == 1) {
-            client = tiger.accept(listen_socks[0], null, null);
-        } else {
-            var pfds: [2]tiger.WSAPOLLFD = .{
-                .{ .fd = listen_socks[0], .events = tiger.POLLRDNORM, .revents = 0 },
-                .{ .fd = listen_socks[1], .events = tiger.POLLRDNORM, .revents = 0 },
-            };
-            const ready = tiger.WSAPoll(&pfds, 2, -1);
-            if (ready > 0) {
-                if ((pfds[0].revents & tiger.POLLRDNORM) != 0) {
-                    client = tiger.accept(listen_socks[0], null, null);
-                } else if ((pfds[1].revents & tiger.POLLRDNORM) != 0) {
-                    client = tiger.accept(listen_socks[1], null, null);
-                }
-            }
-        }
+        const client = listeners.accept_next();
         if (client == tiger.INVALID_SOCKET) continue;
-        var nodelay: i32 = 1;
-        _ = tiger.setsockopt(client, tiger.IPPROTO_TCP, tiger.TCP_NODELAY, @ptrCast(&nodelay), @sizeOf(i32));
         handle_client(client, eng, tok, config, &buffers, &prng_state);
         _ = tiger.closesocket(client);
     }
-}
-
-fn create_listen_v4(host: []const u8, port: u16) tiger.SOCKET {
-    const s = tiger.socket(tiger.AF_INET, tiger.SOCK_STREAM, tiger.IPPROTO_TCP);
-    if (s == tiger.INVALID_SOCKET) return tiger.INVALID_SOCKET;
-    var reuse: i32 = 1;
-    _ = tiger.setsockopt(s, tiger.SOL_SOCKET, tiger.SO_REUSEADDR, @ptrCast(&reuse), @sizeOf(i32));
-    var addr: tiger.SockaddrIn = std.mem.zeroes(tiger.SockaddrIn);
-    addr.sin_family = tiger.AF_INET;
-    addr.sin_port = tiger.htons(port);
-    addr.sin_addr = parse_ipv4(host);
-    if (tiger.bind(s, @ptrCast(&addr), @sizeOf(tiger.SockaddrIn)) != 0 or tiger.listen(s, 16) != 0) {
-        _ = tiger.closesocket(s);
-        return tiger.INVALID_SOCKET;
-    }
-    return s;
-}
-
-fn create_listen_v6(wildcard: bool, port: u16) tiger.SOCKET {
-    const s = tiger.socket(tiger.AF_INET6, tiger.SOCK_STREAM, tiger.IPPROTO_TCP);
-    if (s == tiger.INVALID_SOCKET) return tiger.INVALID_SOCKET;
-    var reuse: i32 = 1;
-    _ = tiger.setsockopt(s, tiger.SOL_SOCKET, tiger.SO_REUSEADDR, @ptrCast(&reuse), @sizeOf(i32));
-    var v6only: i32 = 1;
-    _ = tiger.setsockopt(s, tiger.IPPROTO_IPV6, tiger.IPV6_V6ONLY, @ptrCast(&v6only), @sizeOf(i32));
-    var addr: tiger.SockaddrIn6 = std.mem.zeroes(tiger.SockaddrIn6);
-    addr.sin6_family = tiger.AF_INET6;
-    addr.sin6_port = tiger.htons(port);
-    if (!wildcard) addr.sin6_addr[15] = 1; // ::1
-    if (tiger.bind(s, @ptrCast(&addr), @sizeOf(tiger.SockaddrIn6)) != 0 or tiger.listen(s, 16) != 0) {
-        _ = tiger.closesocket(s);
-        return tiger.INVALID_SOCKET;
-    }
-    return s;
-}
-
-fn parse_ipv4(host: []const u8) u32 {
-    if (std.mem.eql(u8, host, "0.0.0.0")) return 0;
-    if (std.mem.eql(u8, host, "localhost")) return 0x0100007F;
-    var octets: [4]u8 = .{ 127, 0, 0, 1 };
-    var idx: usize = 0;
-    var val: u32 = 0;
-    for (host) |c| {
-        if (c == '.') {
-            if (idx < 4) octets[idx] = @intCast(val & 0xff);
-            idx += 1;
-            val = 0;
-        } else if (c >= '0' and c <= '9') {
-            val = val * 10 + (c - '0');
-        }
-    }
-    if (idx < 4) octets[idx] = @intCast(val & 0xff);
-    return @as(u32, octets[0]) | (@as(u32, octets[1]) << 8) | (@as(u32, octets[2]) << 16) | (@as(u32, octets[3]) << 24);
-}
-
-// --- HTTP/1.1 Request Parsing (Content-Length + Chunked + Expect: 100-continue) ---
-
-const HttpRequest = struct {
-    method: []const u8,
-    path: []const u8,
-    headers: []const u8,
-    body: []const u8,
-};
-
-fn read_http_request(sock: tiger.SOCKET, req_buf: []u8, chunk_buf: []u8) ?HttpRequest {
-    var total: usize = 0;
-    var hdr_end: ?usize = null;
-    var content_len: usize = 0;
-    var is_chunked: bool = false;
-    var sent_continue: bool = false;
-
-    while (total < req_buf.len) {
-        if (hdr_end) |he| {
-            if (is_chunked) {
-                if (chunked_body_complete(req_buf[he..total])) break;
-            } else {
-                if (total - he >= content_len) break;
-            }
-        } else if (total >= 65536) {
-            return null;
-        }
-        const avail: i32 = @intCast(@min(req_buf.len - total, 65536));
-        const n = tiger.recv(sock, req_buf[total..].ptr, avail, 0);
-        if (n <= 0) break;
-        total += @intCast(n);
-
-        if (hdr_end == null) {
-            if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |idx| {
-                if (idx >= 65536) return null;
-                hdr_end = idx + 4;
-                const hdr_block = req_buf[0..idx];
-                if (find_header_value(hdr_block, "transfer-encoding")) |te| {
-                    if (contains_ignore_case(te, "chunked")) is_chunked = true;
-                }
-                if (!is_chunked) {
-                    if (find_header_value(hdr_block, "content-length")) |cl| {
-                        content_len = std.fmt.parseInt(usize, trim_ascii_ws(cl), 10) catch return null;
-                        if (content_len > req_buf.len - hdr_end.?) return null;
-                    }
-                }
-                if (!sent_continue) {
-                    if (find_header_value(hdr_block, "expect")) |ex| {
-                        if (contains_ignore_case(ex, "100-continue")) {
-                            _ = send_all(sock, "HTTP/1.1 100 Continue\r\n\r\n");
-                            sent_continue = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    const he = hdr_end orelse return null;
-    const line_end = std.mem.indexOf(u8, req_buf[0..he], "\r\n") orelse return null;
-    const req_line = req_buf[0..line_end];
-    const sp1 = std.mem.indexOfScalar(u8, req_line, ' ') orelse return null;
-    const method = req_line[0..sp1];
-    const rest = req_line[sp1 + 1 ..];
-    const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
-    var path = rest[0..sp2];
-    if (std.mem.indexOfScalar(u8, path, '?')) |q| path = path[0..q];
-
-    const headers = req_buf[line_end + 2 .. he - 2];
-    var body: []const u8 = &.{};
-    if (is_chunked) {
-        if (!chunked_body_complete(req_buf[he..total])) return null;
-        const dec_len = decode_chunked_body(req_buf[he..total], chunk_buf) orelse return null;
-        body = chunk_buf[0..dec_len];
-    } else if (content_len > 0) {
-        if (total - he < content_len) return null;
-        body = req_buf[he .. he + content_len];
-    }
-    return .{ .method = method, .path = path, .headers = headers, .body = body };
-}
-
-fn chunked_body_complete(data: []const u8) bool {
-    var pos: usize = 0;
-    while (pos < data.len) {
-        const crlf = std.mem.indexOfPos(u8, data, pos, "\r\n") orelse return false;
-        var sz_str = trim_ascii_ws(data[pos..crlf]);
-        if (std.mem.indexOfScalar(u8, sz_str, ';')) |semi| sz_str = trim_ascii_ws(sz_str[0..semi]);
-        const chunk_sz = std.fmt.parseInt(usize, sz_str, 16) catch return false;
-        pos = crlf + 2;
-        if (chunk_sz == 0) {
-            return (pos + 2 <= data.len and data[pos] == '\r' and data[pos + 1] == '\n') or
-                (std.mem.indexOfPos(u8, data, pos, "\r\n\r\n") != null);
-        }
-        if (chunk_sz > data.len - pos or data.len - pos - chunk_sz < 2) return false;
-        pos += chunk_sz + 2;
-    }
-    return false;
-}
-
-fn decode_chunked_body(src: []const u8, dst: []u8) ?usize {
-    var pos: usize = 0;
-    var out_len: usize = 0;
-    while (pos < src.len) {
-        const crlf = std.mem.indexOfPos(u8, src, pos, "\r\n") orelse return null;
-        var sz_str = trim_ascii_ws(src[pos..crlf]);
-        if (std.mem.indexOfScalar(u8, sz_str, ';')) |semi| sz_str = trim_ascii_ws(sz_str[0..semi]);
-        const chunk_sz = std.fmt.parseInt(usize, sz_str, 16) catch return null;
-        pos = crlf + 2;
-        if (chunk_sz == 0) return out_len;
-        if (chunk_sz > src.len - pos or chunk_sz > dst.len - out_len) return null;
-        @memcpy(dst[out_len .. out_len + chunk_sz], src[pos .. pos + chunk_sz]);
-        out_len += chunk_sz;
-        pos += chunk_sz;
-        if (pos + 2 <= src.len and src[pos] == '\r' and src[pos + 1] == '\n') pos += 2;
-    }
-    return null;
-}
-
-fn find_header_value(headers: []const u8, target_lower: []const u8) ?[]const u8 {
-    var pos: usize = 0;
-    while (pos < headers.len) {
-        const line_end = std.mem.indexOfPos(u8, headers, pos, "\r\n") orelse headers.len;
-        const line = headers[pos..line_end];
-        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
-            if (eql_ignore_case(trim_ascii_ws(line[0..colon]), target_lower)) {
-                return trim_ascii_ws(line[colon + 1 ..]);
-            }
-        }
-        pos = if (line_end + 2 <= headers.len) line_end + 2 else headers.len;
-    }
-    return null;
-}
-
-fn check_auth(headers: []const u8, api_key: []const u8) bool {
-    return tiger.check_api_key(find_header_value(headers, "authorization"), find_header_value(headers, "x-api-key"), api_key);
 }
 
 // --- Route Dispatcher ---
@@ -717,14 +479,10 @@ fn handle_client(
     buffers: *ServerBuffers,
     prng_state: *u64,
 ) void {
-    const req = read_http_request(sock, buffers.req_buf, buffers.chunk_buf) orelse return;
+    const req = http.read_http_request(sock, buffers.req_buf, buffers.chunk_buf) orelse return;
 
     if (std.mem.eql(u8, req.method, "OPTIONS")) {
-        _ = send_all(sock, "HTTP/1.1 204 No Content\r\n" ++
-            "Access-Control-Allow-Origin: *\r\n" ++
-            "Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, HTTP-Referer, X-Title\r\n" ++
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
-            "Content-Length: 0\r\nConnection: close\r\n\r\n");
+        http.send_cors_preflight(sock);
         return;
     }
 
@@ -741,7 +499,7 @@ fn handle_client(
         return;
     }
 
-    if (!check_auth(req.headers, config.api_key)) {
+    if (!tiger.check_api_key(req.auth_header, req.x_api_key, config.api_key)) {
         send_error_json(sock, 401, "Invalid API key", "authentication_error", buffers.response_buf);
         return;
     }
@@ -1639,69 +1397,6 @@ fn handle_text_completions(
     );
 }
 
-// --- SSE Delta & Tool-Call Emitters ---
-
-const DeltaKind = enum { role, content, reasoning, empty };
-
-fn send_chat_sse_delta(
-    sock: tiger.SOCKET,
-    sse_buf: []u8,
-    req_id: []const u8,
-    created: i64,
-    req_model: []const u8,
-    kind: DeltaKind,
-    text: []const u8,
-    finish_reason: ?[]const u8,
-    usage: ?engine_mod.GenerateStats,
-) bool {
-    var bw = tiger.ByteWriter.init(sse_buf);
-    bw.append_slice("data: {\"id\":");
-    bw.append_json_escaped(req_id);
-    bw.append_fmt(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
-    bw.append_json_escaped(req_model);
-    bw.append_slice(",\"choices\":[{\"index\":0,\"delta\":{");
-    switch (kind) {
-        .role => {
-            bw.append_slice("\"role\":");
-            bw.append_json_escaped(text);
-        },
-        .content => {
-            bw.append_slice("\"content\":");
-            bw.append_json_escaped(text);
-        },
-        .reasoning => {
-            bw.append_slice("\"reasoning_content\":");
-            bw.append_json_escaped(text);
-        },
-        .empty => {},
-    }
-    bw.append_slice("},\"finish_reason\":");
-    if (finish_reason) |fr| {
-        bw.append_json_escaped(fr);
-    } else {
-        bw.append_slice("null");
-    }
-    bw.append_slice("}]");
-    if (usage) |st| {
-        const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
-        const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
-        bw.append_fmt(",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prompt_n\":{d},\"prompt_ms\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"cache_n\":{d}}}", .{
-            st.prompt_tokens,
-            st.generated_tokens,
-            st.prompt_tokens + st.generated_tokens,
-            st.cached_tokens,
-            st.prompt_tokens - st.cached_tokens,
-            st.prefill_ms,
-            st.generated_tokens,
-            st.decode_ms,
-            tps,
-            st.cached_tokens,
-        });
-    }
-    bw.append_slice("}\n\n");
-    return send_all(sock, bw.slice());
-}
-
 fn send_chat_sse_tool_calls(
     sock: tiger.SOCKET,
     sse_buf: []u8,
@@ -1715,20 +1410,7 @@ fn send_chat_sse_tool_calls(
         const tc = parser.tool_calls[ti];
         const tname = parser.tool_store_writer.buffer[tc.name_offset .. tc.name_offset + tc.name_len];
         const targs = parser.tool_store_writer.buffer[tc.args_offset .. tc.args_offset + tc.args_len];
-        var bw = tiger.ByteWriter.init(sse_buf);
-        const ok = bw.try_append_slice("data: {\"id\":") and
-            bw.try_append_json_escaped(req_id) and
-            bw.try_append_fmt(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created}) and
-            bw.try_append_json_escaped(req_model) and
-            bw.try_append_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_", .{ti}) and
-            bw.try_append_slice(&tc.id_hex) and
-            bw.try_append_slice("\",\"type\":\"function\",\"function\":{\"name\":") and
-            bw.try_append_json_escaped(tname) and
-            bw.try_append_slice(",\"arguments\":") and
-            bw.try_append_json_escaped(targs) and
-            bw.try_append_slice("}}]},\"finish_reason\":null}]}\n\n");
-        if (!ok) return false;
-        if (!send_all(sock, bw.slice())) return false;
+        if (!http.send_chat_sse_tool_call_item(sock, sse_buf, req_id, created, req_model, ti, &tc.id_hex, tname, targs)) return false;
     }
     return true;
 }
@@ -2197,112 +1879,6 @@ fn is_valid_json_nonstring(s: []const u8) bool {
     return i == s.len;
 }
 
-// --- Low-Level Socket, UTF-8 & Iterative JSON Helpers ---
-
-fn send_all(sock: tiger.SOCKET, data: []const u8) bool {
-    var sent: usize = 0;
-    while (sent < data.len) {
-        const chunk: i32 = @intCast(@min(data.len - sent, 65536));
-        const n = tiger.send(sock, data[sent..].ptr, chunk, 0);
-        if (n <= 0) return false;
-        sent += @intCast(n);
-    }
-    return true;
-}
-
-fn send_json_response(sock: tiger.SOCKET, status_code: u16, body: []const u8) void {
-    const status_text: []const u8 = switch (status_code) {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        else => "OK",
-    };
-    var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} {s}\r\n" ++
-        "Content-Type: application/json; charset=utf-8\r\n" ++
-        "Access-Control-Allow-Origin: *\r\n" ++
-        "Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, HTTP-Referer, X-Title\r\n" ++
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
-        "Content-Length: {d}\r\nConnection: close\r\n\r\n", .{ status_code, status_text, body.len }) catch return;
-    _ = send_all(sock, hdr);
-    _ = send_all(sock, body);
-}
-
-fn send_error_json(sock: tiger.SOCKET, status_code: u16, message: []const u8, err_type: []const u8, buf: []u8) void {
-    var bw = tiger.ByteWriter.init(buf);
-    bw.append_slice("{\"error\":{\"message\":");
-    bw.append_json_escaped(message);
-    bw.append_slice(",\"type\":");
-    bw.append_json_escaped(err_type);
-    bw.append_slice("}}");
-    send_json_response(sock, status_code, bw.slice());
-}
-
-fn send_sse_headers(sock: tiger.SOCKET) bool {
-    return send_all(sock, "HTTP/1.1 200 OK\r\n" ++
-        "Content-Type: text/event-stream; charset=utf-8\r\n" ++
-        "Cache-Control: no-cache\r\n" ++
-        "Access-Control-Allow-Origin: *\r\n" ++
-        "Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, HTTP-Referer, X-Title\r\n" ++
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
-        "Connection: close\r\n\r\n");
-}
-
-fn valid_utf8_prefix_len(s: []const u8) usize {
-    const n = s.len;
-    if (n == 0) return 0;
-    const check = @min(n, 3);
-    var back: usize = 1;
-    while (back <= check) : (back += 1) {
-        const c = s[n - back];
-        if ((c & 0x80) == 0) return n;
-        if ((c & 0xC0) == 0xC0) {
-            const expected: usize = if ((c & 0xE0) == 0xC0) 2 else if ((c & 0xF0) == 0xE0) 3 else if ((c & 0xF8) == 0xF0) 4 else 1;
-            return if (back < expected) (n - back) else n;
-        }
-    }
-    return n;
-}
-
-fn fill_random_hex(state: *u64, out: []u8) void {
-    const hex = "0123456789abcdef";
-    for (out) |*dst| {
-        state.* ^= state.* >> 12;
-        state.* ^= state.* << 25;
-        state.* ^= state.* >> 27;
-        const v = state.* *% 0x2545F4914F6CDD1D;
-        dst.* = hex[@intCast((v >> 60) & 0x0f)];
-    }
-}
-
-fn trim_ascii_ws(s: []const u8) []const u8 {
-    var a: usize = 0;
-    var b: usize = s.len;
-    while (a < b and (s[a] == ' ' or s[a] == '\t' or s[a] == '\r' or s[a] == '\n')) : (a += 1) {}
-    while (b > a and (s[b - 1] == ' ' or s[b - 1] == '\t' or s[b - 1] == '\r' or s[b - 1] == '\n')) : (b -= 1) {}
-    return s[a..b];
-}
-
-fn eql_ignore_case(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |ca, cb| {
-        const la = if (ca >= 'A' and ca <= 'Z') ca + 32 else ca;
-        const lb = if (cb >= 'A' and cb <= 'Z') cb + 32 else cb;
-        if (la != lb) return false;
-    }
-    return true;
-}
-
-fn contains_ignore_case(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (eql_ignore_case(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
 fn has_non_empty_json_array(arr: []const u8) bool {
     if (arr.len < 2 or arr[0] != '[') return false;
     var pos: usize = 1;
@@ -2310,56 +1886,7 @@ fn has_non_empty_json_array(arr: []const u8) bool {
     return pos < arr.len and arr[pos] != ']';
 }
 
-fn parse_json_i64_opt(data: []const u8, pos: *usize) ?i64 {
-    tokenizer_mod.skip_ws(data, pos);
-    if (pos.* + 4 <= data.len and std.mem.eql(u8, data[pos.* .. pos.* + 4], "null")) {
-        pos.* += 4;
-        return null;
-    }
-    const start = pos.*;
-    tokenizer_mod.skip_json_value(data, pos);
-    const raw = trim_ascii_ws(data[start..pos.*]);
-    if (raw.len == 0) return null;
-    return std.fmt.parseInt(i64, raw, 10) catch blk: {
-        const f = std.fmt.parseFloat(f64, raw) catch break :blk null;
-        if (!std.math.isFinite(f) or f < -9.0e18 or f > 9.0e18) break :blk null;
-        break :blk @intFromFloat(f);
-    };
-}
-
-fn parse_json_f64_opt(data: []const u8, pos: *usize) ?f64 {
-    tokenizer_mod.skip_ws(data, pos);
-    if (pos.* + 4 <= data.len and std.mem.eql(u8, data[pos.* .. pos.* + 4], "null")) {
-        pos.* += 4;
-        return null;
-    }
-    const start = pos.*;
-    tokenizer_mod.skip_json_value(data, pos);
-    const raw = trim_ascii_ws(data[start..pos.*]);
-    if (raw.len == 0) return null;
-    return std.fmt.parseFloat(f64, raw) catch null;
-}
-
-fn parse_json_bool(data: []const u8, pos: *usize) bool {
-    return parse_json_bool_opt(data, pos) orelse false;
-}
-
-fn parse_json_bool_opt(data: []const u8, pos: *usize) ?bool {
-    tokenizer_mod.skip_ws(data, pos);
-    if (pos.* + 4 <= data.len and std.mem.eql(u8, data[pos.* .. pos.* + 4], "true")) {
-        pos.* += 4;
-        return true;
-    }
-    if (pos.* + 5 <= data.len and std.mem.eql(u8, data[pos.* .. pos.* + 5], "false")) {
-        pos.* += 5;
-        return false;
-    }
-    tokenizer_mod.skip_json_value(data, pos);
-    return null;
-}
-
-test "qwen4_server JSON, chunked, UTF-8, and image_url safety checks" {
-    // Strict JSON non-string check rejects shell/broken brackets and accepts valid JSON
+test "qwen4_server JSON nonstring and image_url safety checks" {
     try std.testing.expect(!is_valid_json_nonstring("[ -f foo ]"));
     try std.testing.expect(!is_valid_json_nonstring("{hello"));
     try std.testing.expect(!is_valid_json_nonstring("{]"));
@@ -2367,21 +1894,6 @@ test "qwen4_server JSON, chunked, UTF-8, and image_url safety checks" {
     try std.testing.expect(is_valid_json_nonstring("[1, 2, 3]"));
     try std.testing.expect(is_valid_json_nonstring("42"));
 
-    // parse_json_i64_opt rejects out-of-range floats and NaN/Inf
-    for ([_][]const u8{ "1e30", "NaN", "Infinity", "-1e30" }) |bad| {
-        var p: usize = 0;
-        try std.testing.expect(parse_json_i64_opt(bad, &p) == null);
-    }
-
-    // Overflowing chunk size returns false instead of wrapping
-    try std.testing.expect(!chunked_body_complete("ffffffffffffffff\r\nabc\r\n0\r\n\r\n"));
-    try std.testing.expect(chunked_body_complete("3\r\nabc\r\n0\r\n\r\n"));
-
-    // UTF-8 prefix alignment avoids splitting multi-byte codepoints
-    const s = "Hello \xE4\xBD\xA0\xE5\xA5\xBD"; // "Hello 你好"
-    try std.testing.expectEqual(@as(usize, 9), valid_utf8_prefix_len(s[0..10]));
-
-    // HTTP image_url rejects local/UNC paths
     var ids: [32]i32 = undefined;
     var enc: Q4PromptEncoder = .{ .tok = undefined, .scratch = undefined, .out_ids = &ids };
     enc.emit_image_url("C:\\Windows\\win.ini");
@@ -2389,70 +1901,6 @@ test "qwen4_server JSON, chunked, UTF-8, and image_url safety checks" {
     enc.vision_err = false;
     enc.emit_image_url("\\\\attacker\\share\\a.png");
     try std.testing.expect(enc.vision_err);
-}
-
-fn parse_stop_field(data: []const u8, pos: *usize, stops: *StopList) void {
-    tokenizer_mod.skip_ws(data, pos);
-    var tmp: [stop_sequence_max_bytes]u8 = undefined;
-    if (pos.* < data.len and data[pos.*] == '"') {
-        if (tokenizer_mod.parse_json_string(data, pos, &tmp)) |s| stops.add(s);
-    } else if (pos.* < data.len and data[pos.*] == '[') {
-        pos.* += 1;
-        var iter: u32 = 0;
-        while (pos.* < data.len and iter < 32) : (iter += 1) {
-            tokenizer_mod.skip_ws(data, pos);
-            if (pos.* < data.len and data[pos.*] == ']') {
-                pos.* += 1;
-                break;
-            }
-            if (data[pos.*] == '"') {
-                if (tokenizer_mod.parse_json_string(data, pos, &tmp)) |s| stops.add(s);
-            } else {
-                tokenizer_mod.skip_json_value(data, pos);
-            }
-            tokenizer_mod.skip_ws(data, pos);
-            if (pos.* < data.len and data[pos.*] == ',') pos.* += 1;
-        }
-    } else {
-        tokenizer_mod.skip_json_value(data, pos);
-    }
-}
-
-fn extract_raw_field(obj: []const u8, target_key: []const u8) ?[]const u8 {
-    var pos: usize = 0;
-    tokenizer_mod.skip_ws(obj, &pos);
-    if (pos >= obj.len or obj[pos] != '{') return null;
-    pos += 1;
-    var kbuf: [128]u8 = undefined;
-    var iter: u32 = 0;
-    while (pos < obj.len and iter < 64) : (iter += 1) {
-        tokenizer_mod.skip_ws(obj, &pos);
-        if (pos >= obj.len or obj[pos] == '}') break;
-        const k = tokenizer_mod.parse_json_string(obj, &pos, &kbuf) orelse break;
-        tokenizer_mod.skip_ws(obj, &pos);
-        if (pos < obj.len and obj[pos] == ':') pos += 1;
-        tokenizer_mod.skip_ws(obj, &pos);
-        const vs = pos;
-        tokenizer_mod.skip_json_value(obj, &pos);
-        if (std.mem.eql(u8, k, target_key)) return obj[vs..pos];
-        tokenizer_mod.skip_ws(obj, &pos);
-        if (pos < obj.len and obj[pos] == ',') pos += 1;
-    }
-    return null;
-}
-
-fn extract_string_field(obj: []const u8, target_key: []const u8, out_buf: []u8) ?[]const u8 {
-    const raw = extract_raw_field(obj, target_key) orelse return null;
-    if (raw.len < 2 or raw[0] != '"') return null;
-    var p: usize = 0;
-    return tokenizer_mod.parse_json_string(raw, &p, out_buf);
-}
-
-fn extract_bool_field(obj: []const u8, target_key: []const u8) ?bool {
-    const raw = trim_ascii_ws(extract_raw_field(obj, target_key) orelse return null);
-    if (std.mem.eql(u8, raw, "true")) return true;
-    if (std.mem.eql(u8, raw, "false")) return false;
-    return null;
 }
 
 fn extract_text_or_parts_field(obj: []const u8, target_key: []const u8, out_buf: []u8) ?[]const u8 {

@@ -163,35 +163,6 @@ fn b64_val(c: u8) i8 {
     return -1;
 }
 
-pub fn decode_base64_alloc(b64: []const u8) ?[]u8 {
-    const cap = (b64.len / 4) * 3 + 4;
-    const out = tiger.alloc_host_zeroed(u8, cap);
-    var out_len: usize = 0;
-    var acc: u32 = 0;
-    var bits: u5 = 0;
-    for (b64) |c| {
-        if (c == '=' or c == ' ' or c == '\r' or c == '\n' or c == '\t') continue;
-        const v = b64_val(c);
-        if (v < 0) continue;
-        acc = (acc << 6) | @as(u32, @intCast(v));
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            if (out_len < out.len) {
-                out[out_len] = @truncate(acc >> bits);
-                out_len += 1;
-            }
-        }
-    }
-    if (out_len == 0) {
-        tiger.free_host_slice(u8, out);
-        return null;
-    }
-    // Caller must free with free_decoded_bytes(slice, cap) or we track exact slice?
-    // Return exact sub-slice and free via tiger.free_host_slice using cap -> better: return OwnedBytes!
-    return out[0..out_len];
-}
-
 pub const OwnedBytes = struct {
     buf: []u8 = &.{},
     len: usize = 0,

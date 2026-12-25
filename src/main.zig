@@ -938,6 +938,7 @@ fn is_swift_model_dir(path: []const u8) bool {
 test {
     _ = tiger;
     _ = tokenizer_mod;
+    _ = @import("http_common.zig");
     _ = qwen4_server;
     _ = qwen4_weights;
     _ = server_mod;

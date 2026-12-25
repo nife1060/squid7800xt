@@ -178,31 +178,6 @@ pub fn build_visit_schedule() [visit_count]VisitInfo {
     return schedule;
 }
 
-pub fn linear_weight_vram_bytes(rows: u32, cols: u32, kind: WeightKind) u64 {
-    tiger.assert(rows > 0);
-    tiger.assert(cols > 0);
-    tiger.assert(cols % 16 == 0);
-    return switch (kind) {
-        .bf16 => tiger.align_up_u64(@as(u64, rows) * @as(u64, cols) * 2, vram_alignment_bytes),
-        .fp8 => tiger.align_up_u64(@as(u64, rows) * @as(u64, cols), vram_alignment_bytes) +
-            tiger.align_up_u64(@as(u64, rows) * 4, vram_alignment_bytes),
-        .nvfp4 => tiger.align_up_u64(@as(u64, rows) * @as(u64, cols / 2), vram_alignment_bytes) +
-            tiger.align_up_u64(@as(u64, rows) * @as(u64, cols / 16), vram_alignment_bytes),
-    };
-}
-
-pub fn kv_cache_pair_vram_bytes(capacity_tokens: u32, kv_format: KVFormat) u64 {
-    tiger.assert(capacity_tokens > 0);
-    const cap: u64 = capacity_tokens;
-    return switch (kv_format) {
-        .bf16 => 2 * tiger.align_up_u64(cap * kv_dim * 2, vram_alignment_bytes),
-        .fp8 => 2 * tiger.align_up_u64(cap * kv_dim, vram_alignment_bytes) +
-            2 * tiger.align_up_u64(cap * kv_head_count * 2, vram_alignment_bytes),
-        .q4 => 2 * tiger.align_up_u64(cap * (kv_dim / 2), vram_alignment_bytes) +
-            2 * tiger.align_up_u64(cap * kv_q4_scales_per_token * 2, vram_alignment_bytes),
-    };
-}
-
 comptime {
     if (query_dim != 3072) @compileError("query_dim must be 3072");
     if (kv_dim != 1024) @compileError("kv_dim must be 1024");

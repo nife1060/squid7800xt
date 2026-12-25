@@ -135,10 +135,7 @@ pub const DFlash2 = struct {
     pipe_ops: kernels.PipePair = .{},
     pipe_lm_top16: kernels.PipePair = .{},
 
-    // Pre-recorded command buffers
-    cmd_ctx_b1: vk.VkCommandBuffer = null,
-    cmd_ctx_b8: vk.VkCommandBuffer = null,
-    cmd_ctx_b64: vk.VkCommandBuffer = null,
+    // Pre-recorded command buffer
     cmd_draft: vk.VkCommandBuffer = null,
 
     // Configurable knobs (empirically verified against RadixArk/Qwen4-35B-A3B-Dflash2:
@@ -319,24 +316,11 @@ pub const DFlash2 = struct {
         self: *DFlash2,
         linear: *const kernels.SpecPipeSet,
         linear_bf16: kernels.PipePair,
-        linear_wmma: kernels.PipePair,
         target_embed_addr: u64,
         target_lm_head: *const LinearWeight,
-        aux_h_addr: u64,
-        d_ctx_pos_addr: u64,
-        d_ctx_count_addr: u64,
     ) void {
         tiger.assert(self.loaded);
-        if (self.cmd_ctx_b1 == null) self.cmd_ctx_b1 = self.ctx.alloc_command_buffer();
-        if (self.cmd_ctx_b8 == null) self.cmd_ctx_b8 = self.ctx.alloc_command_buffer();
         if (self.cmd_draft == null) self.cmd_draft = self.ctx.alloc_command_buffer();
-
-        self.record_ctx_append(self.cmd_ctx_b1, 1, linear, linear_wmma, aux_h_addr, d_ctx_pos_addr, 0);
-        self.record_ctx_append(self.cmd_ctx_b8, 8, linear, linear_wmma, aux_h_addr, d_ctx_pos_addr, d_ctx_count_addr);
-        if (linear_wmma.pipe != vk.VK_NULL_HANDLE) {
-            if (self.cmd_ctx_b64 == null) self.cmd_ctx_b64 = self.ctx.alloc_command_buffer();
-            self.record_ctx_append(self.cmd_ctx_b64, 64, linear, linear_wmma, aux_h_addr, d_ctx_pos_addr, 0);
-        }
         self.record_draft_b8(self.cmd_draft, linear, linear_bf16, target_embed_addr, target_lm_head);
     }
 
@@ -367,23 +351,6 @@ pub const DFlash2 = struct {
             .add_residual = 0,
         };
         self.dispatch(cmd, linear.pair(B), pc, (lw.rows + 15) / 16, 1, 1);
-    }
-
-    fn record_ctx_append(
-        self: *const DFlash2,
-        cmd: vk.VkCommandBuffer,
-        B: u32,
-        linear: *const kernels.SpecPipeSet,
-        linear_wmma: kernels.PipePair,
-        aux_h_addr: u64,
-        d_pos_addr: u64,
-        d_count_addr: u64,
-    ) void {
-        const bi: vk.VkCommandBufferBeginInfo = .{};
-        tiger.assert_vk(self.ctx.vkResetCommandBuffer(cmd, 0));
-        tiger.assert_vk(self.ctx.vkBeginCommandBuffer(cmd, &bi));
-        self.emit_ctx_append(cmd, B, linear, linear_wmma, aux_h_addr, d_pos_addr, d_count_addr);
-        tiger.assert_vk(self.ctx.vkEndCommandBuffer(cmd));
     }
 
     /// Emits target-context projection (fc -> hidden_norm -> 5x k_proj/v_proj -> KV ring store) into `cmd`.
