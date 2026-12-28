@@ -1,0 +1,334 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Muse Glimmer 1.5 Elementwise, Norm, Abliteration, SwiGLU, QK-Norm/RoPE & Tiered NVFP4 KV Store.
+//   mode 0: NVFP4 Embedding Lookup (from pinned DDR5) -> writes BOTH raw F32 (optional a5) AND
+//           weightless-RMSNormed F32 (a3, eps=1e-5). Grid=(B, 1, 1), Local=256.
+//   mode 1: RMSNorm (F32 -> F16, eps=1e-5, pre-folded weight). Grid=(B, 1, 1), Local=256.
+//   mode 2: Post-Norm (post_norm_eps=1e-8) + Residual Add + OPTIONAL --abliterate control-vector
+//           projection (h -= scale * dot * v, or one-sided clamped) + OPTIONAL DFlash-2 aux F16 tap!
+//           Grid=(B, 1, 1), Local=256.
+//   mode 3: Fused SwiGLU on concatenated mlp_gu [B, 39936] -> act_h [B, 19968] F16.
+//           Grid=((19968 + 255) / 256, B, 1), Local=256.
+//   mode 4: QK-Norm (eps=1e-5) + qk_scale (3.87/sqrt(128) on Q) + NeoX RoPE (SWA only) + KV Store:
+//           - SWA layers (p1==0): stores K, V as BF16 into ring [2, 2048, 128]
+//           - Global NoPE layers (p1==1): quantizes post-qk_norm K and raw V to QAT-native NVFP4
+//             (block-16 E2M1 + E4M3, global_scale=1.0) into tiered 16K-chunk page table!
+//           Grid=(34, B, 1), Local=128 (0..31 = Q heads, 32..33 = KV heads).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a0;
+    uint64_t a1;
+    uint64_t a2;
+    uint64_t a3;
+    uint64_t a4;
+    uint64_t a5;
+    uint64_t a6;
+    uint p0;       // B / tap_slot / pos_offset
+    uint p1;       // is_global / ablate_clamped / aux_stride
+    float f0;      // global_scale (mode 0) / ablate_scale (mode 2)
+    uint mode;
+} pc;
+
+const uint M_HIDDEN = 6656u;
+const uint M_INTER = 19968u;
+const uint M_HEADS = 32u;
+const uint M_KV_HEADS = 2u;
+const uint M_HDIM = 128u;
+const uint M_QKVG_DIM = 8704u;
+const uint M_OFF_K = 4096u;
+const uint M_OFF_V = 4352u;
+const uint M_SWA_WIN = 2048u;
+const uint M_SWA_CAP = 2112u; // 2048 + 64 guard slots so B=16 verify rollback never clobbers live window!
+const uint M_CHUNK_SHIFT = 14u; // 16384 tokens per global KV chunk
+const uint M_CHUNK_MASK = 16383u;
+const uint M_CHUNK_DATA_BYTES = 2097152u;  // 2 * 16384 * 64
+const uint M_CHUNK_SCALE_BYTES = 262144u;  // 2 * 16384 * 8
+const float M_RMS_EPS = 1e-5;
+const float M_POST_NORM_EPS = 1e-8;
+const float M_ROPE_THETA = 500000.0;
+const float M_FUSED_ATTN_SCALE = 0.3420629053632224; // 3.87 / sqrt(128)
+
+shared float s_sg[4];
+shared float s_vec[128];
+shared float s_vvec[128];
+shared float s_blk_max[8]; // 8 blocks of 16 dims for NVFP4 KV quantization
+
+void apply_neox_rope_128(uint tid, float pos_f) {
+    if (tid < 64u) {
+        float inv_freq = pow(M_ROPE_THETA, -float(2u * tid) / float(M_HDIM));
+        float ang = pos_f * inv_freq;
+        float c = cos(ang);
+        float s = sin(ang);
+        float x0 = s_vec[tid];
+        float x1 = s_vec[tid + 64u];
+        s_vec[tid]       = x0 * c - x1 * s;
+        s_vec[tid + 64u] = x1 * c + x0 * s;
+    }
+}
+
+void quantize_nvfp4_128_and_store(uint tid, float val, uint64_t data_addr, uint64_t scale_addr) {
+    // 8 blocks of 16 elements along head_dim=128.
+    // QAT spec: global_scale = 1.0, fp8_e4m3fn scale clamped to [2^-9, 448.0], fp4_e2m1 RTNE.
+    uint blk = tid >> 4u;  // 0..7
+    uint lane = tid & 15u; // 0..15
+
+    float av = abs(val);
+    // Max over 16 consecutive lanes via subgroupShuffleXor
+    av = max(av, subgroupShuffleXor(av, 8u));
+    av = max(av, subgroupShuffleXor(av, 4u));
+    av = max(av, subgroupShuffleXor(av, 2u));
+    av = max(av, subgroupShuffleXor(av, 1u));
+
+    float sc_raw = clamp(av * (1.0 / 6.0), 1.0 / 512.0, 448.0);
+    uint e4m3 = encode_e4m3(sc_raw);
+    float sc = decode_e4m3(e4m3);
+    float inv_sc = (sc > 0.0) ? (1.0 / sc) : 0.0;
+    uint nib = quantize_e2m1(val * inv_sc);
+
+    // Pack pairs of consecutive lanes (even=lo nibble, odd=hi nibble)
+    uint partner = subgroupShuffleXor(nib, 1u);
+    if ((lane & 1u) == 0u) {
+        uint byte_val = (nib & 0xFu) | ((partner & 0xFu) << 4u);
+        U8Buf(data_addr).data[tid >> 1u] = uint8_t(byte_val);
+    }
+    if (lane == 0u) {
+        U8Buf(scale_addr).data[blk] = uint8_t(e4m3);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint sg = tid >> 6u;               // 0..3
+
+    if (pc.mode == 0u) {
+        // NVFP4 Embedding Lookup (a0=w_addr [V, 3328] U8, a1=s_addr [V, 416] U8, a2=tokens_addr [B] I32,
+        // a3=out_normed_f32 [B, 6656], a4=optional out_raw_f32 [B, 6656], f0=global_scale, p0=B).
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.p0) return;
+        int tok = I32Buf(pc.a2).data[b];
+        if (tok < 0) tok = 0;
+
+        uint64_t row = uint64_t(tok);
+        U8Buf w_buf = U8Buf(pc.a0 + row * uint64_t(M_HIDDEN >> 1u));
+        U8Buf s_buf = U8Buf(pc.a1 + row * uint64_t(M_HIDDEN >> 4u));
+        F32Buf dst_n = F32Buf(pc.a3 + uint64_t(b) * uint64_t(M_HIDDEN) * 4ul);
+
+        // Pass 1: dequantize, store raw (temporarily in dst_n and optionally dst_raw), accumulate sum-of-squares.
+        float sq = 0.0;
+        for (uint d = tid; d < M_HIDDEN; d += 256u) {
+            uint byte_v = uint(w_buf.data[d >> 1u]);
+            uint nib = ((d & 1u) == 0u) ? (byte_v & 0xFu) : ((byte_v >> 4u) & 0xFu);
+            float sc = decode_e4m3(uint(s_buf.data[d >> 4u])) * pc.f0;
+            float v = float(E2M1_LUT[nib]) * sc;
+            dst_n.data[d] = v;
+            if (pc.a4 != 0ul) {
+                F32Buf(pc.a4 + uint64_t(b) * uint64_t(M_HIDDEN) * 4ul).data[d] = v;
+            }
+            sq = fma(v, v, sq);
+        }
+        float psum = subgroupAdd(sq);
+        if ((tid & 63u) == 0u) s_sg[sg] = psum;
+        barrier();
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv = inversesqrt(total_sq * (1.0 / float(M_HIDDEN)) + M_RMS_EPS);
+
+        for (uint d = tid; d < M_HIDDEN; d += 256u) {
+            dst_n.data[d] *= inv;
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // RMSNorm F32 -> F16 (a0=x [B, 6656] F32, a1=w [6656] F32 pre-folded, a2=out_h [B, 6656] F16,
+        // a3=optional out_f [B, 6656] F32, p0=B).
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.p0) return;
+
+        F32Buf src = F32Buf(pc.a0 + uint64_t(b) * uint64_t(M_HIDDEN) * 4ul);
+        F32Buf nw = F32Buf(pc.a1);
+        F16Buf oh = F16Buf(pc.a2 + uint64_t(b) * uint64_t(M_HIDDEN) * 2ul);
+
+        float sq = 0.0;
+        for (uint d = tid; d < M_HIDDEN; d += 256u) {
+            float v = src.data[d];
+            sq = fma(v, v, sq);
+        }
+        float psum = subgroupAdd(sq);
+        if ((tid & 63u) == 0u) s_sg[sg] = psum;
+        barrier();
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv = inversesqrt(total_sq * (1.0 / float(M_HIDDEN)) + M_RMS_EPS);
+
+        for (uint d = tid; d < M_HIDDEN; d += 256u) {
+            float y = src.data[d] * inv * nw.data[d];
+            oh.data[d] = float16_t(y);
+            if (pc.a3 != 0ul) {
+                F32Buf(pc.a3 + uint64_t(b) * uint64_t(M_HIDDEN) * 4ul).data[d] = y;
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Post-Norm (post_norm_eps=1e-8) + Residual Add + optional --abliterate cvec projection + optional DFlash2 tap!
+        // a0 = sub_out [B, 6656] F32
+        // a1 = post_norm_w [6656] F32 (pre-folded 1.0 + w)
+        // a2 = residual [B, 6656] F32 (updated in-place!)
+        // a3 = optional next_in_norm_w [6656] F32 (if != 0, ALSO computes next RMSNorm -> a4 F16 in one pass? Keep separate if ablate active)
+        // a4 = optional ablate_dir [6656] F32 (unit vector v; applied after residual add when != 0 and f0 != 0)
+        // a5 = optional aux_h_dst [B, 5 * 6656] F16 (taps post-residual hidden state for DFlash2!)
+        // p0 = B
+        // p1 = (tap_slot & 7u) | (ablate_clamped ? 8u : 0u)
+        // f0 = ablate_scale
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.p0) return;
+
+        uint64_t row_off4 = uint64_t(b) * uint64_t(M_HIDDEN) * 4ul;
+        F32Buf sub = F32Buf(pc.a0 + row_off4);
+        F32Buf nw  = F32Buf(pc.a1);
+        F32Buf res = F32Buf(pc.a2 + row_off4);
+
+        float sq = 0.0;
+        for (uint d = tid; d < M_HIDDEN; d += 256u) {
+            float v = sub.data[d];
+            sq = fma(v, v, sq);
+        }
+        float psum = subgroupAdd(sq);
+        if ((tid & 63u) == 0u) s_sg[sg] = psum;
+        barrier();
+        float inv = inversesqrt(((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) * (1.0 / float(M_HIDDEN)) + M_POST_NORM_EPS);
+
+        bool do_ablate = (pc.a4 != 0ul) && (pc.f0 != 0.0);
+        if (!do_ablate) {
+            for (uint d = tid; d < M_HIDDEN; d += 256u) {
+                float h = fma(sub.data[d] * inv, nw.data[d], res.data[d]);
+                res.data[d] = h;
+                if (pc.a5 != 0ul) {
+                    uint tap_slot = pc.p1 & 7u;
+                    uint64_t aux_off = (uint64_t(b) * 5ul + uint64_t(tap_slot)) * uint64_t(M_HIDDEN) * 2ul;
+                    F16Buf(pc.a5 + aux_off).data[d] = float16_t(h);
+                }
+            }
+            return;
+        }
+
+        // Residual add + fused dot(h, v) for --abliterate runtime refusal-direction projection!
+        F32Buf vdir = F32Buf(pc.a4);
+        float dot_acc = 0.0;
+        for (uint d = tid; d < M_HIDDEN; d += 256u) {
+            float h = fma(sub.data[d] * inv, nw.data[d], res.data[d]);
+            res.data[d] = h;
+            dot_acc = fma(h, vdir.data[d], dot_acc);
+        }
+        float dsum = subgroupAdd(dot_acc);
+        if ((tid & 63u) == 0u) s_sg[sg] = dsum;
+        barrier();
+        float proj = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        if ((pc.p1 & 8u) != 0u) {
+            proj = max(proj, 0.0); // optional clamped/one-sided mode (0 KLD on harmless prompts!)
+        }
+        float coeff = -pc.f0 * proj;
+
+        for (uint d = tid; d < M_HIDDEN; d += 256u) {
+            float h = fma(coeff, vdir.data[d], res.data[d]);
+            res.data[d] = h;
+            if (pc.a5 != 0ul) {
+                uint tap_slot = pc.p1 & 7u;
+                uint64_t aux_off = (uint64_t(b) * 5ul + uint64_t(tap_slot)) * uint64_t(M_HIDDEN) * 2ul;
+                F16Buf(pc.a5 + aux_off).data[d] = float16_t(h);
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // Fused SwiGLU on concatenated mlp_gu [B, 39936] -> act_h [B, 19968] F16.
+        // a0 = mlp_gu [B, 39936] F32, a1 = act_h [B, 19968] F16, p0 = B.
+        uint i = gl_WorkGroupID.x * 256u + tid;
+        uint b = gl_WorkGroupID.y;
+        if (i >= M_INTER || b >= pc.p0) return;
+
+        uint gu_base = b * (2u * M_INTER);
+        F32Buf gu = F32Buf(pc.a0);
+        float g = gu.data[gu_base + i];
+        float u = gu.data[gu_base + M_INTER + i];
+        float y = (g / (1.0 + exp(-g))) * u;
+        F16Buf(pc.a1).data[b * M_INTER + i] = float16_t(y);
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        // QK-Norm (eps=1e-5) + qk_scale (3.87/sqrt(128)) + NeoX RoPE (SWA only) + KV Store!
+        // Grid: (34, B, 1), Local: 256 (only first 128 threads active — 1 thread per head_dim elem!).
+        // a0 = qkvg [B, 8704] F32
+        // a1 = q_out [B, 32, 128] F32
+        // a2 = k_dst: for SWA -> k_ring_addr [2, 2048, 128] U16; for Global -> chunk_table_addr [max_chunks] U64
+        // a3 = v_dst: for SWA -> v_ring_addr [2, 2048, 128] U16; for Global -> unused (in chunk_table)
+        // a4 = d_pos_addr [1] I32
+        // p0 = B
+        // p1 = is_global (0 = SWA BF16 + RoPE, 1 = Global NoPE tiered NVFP4)
+        if (tid >= 128u) return;
+        uint h = gl_WorkGroupID.x; // 0..31 = Q heads, 32..33 = KV heads
+        uint b = gl_WorkGroupID.y;
+        if (b >= pc.p0) return;
+
+        uint pos = uint(I32Buf(pc.a4).data[0]) + b;
+        bool is_global = (pc.p1 != 0u);
+        uint row_off = b * M_QKVG_DIM;
+        F32Buf qkvg = F32Buf(pc.a0);
+
+        if (h < M_HEADS) {
+            float qv = qkvg.data[row_off + h * M_HDIM + tid];
+            float sq = subgroupAdd(qv * qv);
+            if ((tid & 63u) == 0u) s_sg[sg] = sq;
+            barrier();
+            float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(M_HDIM)) + M_RMS_EPS);
+            s_vec[tid] = qv * inv * M_FUSED_ATTN_SCALE;
+            barrier();
+            if (!is_global) {
+                apply_neox_rope_128(tid, float(pos));
+                barrier();
+            }
+            F32Buf(pc.a1).data[(b * M_HEADS + h) * M_HDIM + tid] = s_vec[tid];
+        } else {
+            uint kvh = h - M_HEADS;
+            if (kvh >= M_KV_HEADS) return;
+            float kv = qkvg.data[row_off + M_OFF_K + kvh * M_HDIM + tid];
+            float vv = qkvg.data[row_off + M_OFF_V + kvh * M_HDIM + tid];
+
+            float sq = subgroupAdd(kv * kv);
+            if ((tid & 63u) == 0u) s_sg[sg] = sq;
+            barrier();
+            float inv = inversesqrt((s_sg[0] + s_sg[1]) * (1.0 / float(M_HDIM)) + M_RMS_EPS);
+            s_vec[tid] = kv * inv;
+            barrier();
+            if (!is_global) {
+                apply_neox_rope_128(tid, float(pos));
+                barrier();
+                // SWA BF16 ring buffer [2, 2112, 128]
+                uint slot = pos % M_SWA_CAP;
+                uint64_t off = (uint64_t(kvh) * uint64_t(M_SWA_CAP) + uint64_t(slot)) * uint64_t(M_HDIM) * 2ul;
+                U16Buf(pc.a2 + off).data[tid] = f32_to_bf16(s_vec[tid]);
+                U16Buf(pc.a3 + off).data[tid] = f32_to_bf16(vv);
+            } else {
+                // Global NoPE QAT-native NVFP4 tiered 16K-chunk store!
+                uint chunk_idx = pos >> M_CHUNK_SHIFT;
+                uint slot = pos & M_CHUNK_MASK;
+                uint64_t chunk_base = U64Buf(pc.a2).data[chunk_idx];
+                uint64_t head_slot = uint64_t(kvh) * 16384ul + uint64_t(slot);
+                uint64_t k_data_addr  = chunk_base + head_slot * 64ul;
+                uint64_t k_scale_addr = chunk_base + uint64_t(M_CHUNK_DATA_BYTES) + head_slot * 8ul;
+                uint64_t v_base       = chunk_base + uint64_t(M_CHUNK_DATA_BYTES + M_CHUNK_SCALE_BYTES);
+                uint64_t v_data_addr  = v_base + head_slot * 64ul;
+                uint64_t v_scale_addr = v_base + uint64_t(M_CHUNK_DATA_BYTES) + head_slot * 8ul;
+                quantize_nvfp4_128_and_store(tid, s_vec[tid], k_data_addr, k_scale_addr);
+                quantize_nvfp4_128_and_store(tid, vv,         v_data_addr, v_scale_addr);
+            }
+        }
+        return;
+    }
+}

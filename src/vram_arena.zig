@@ -12,6 +12,7 @@ pub const default_slab_bytes: u64 = 1024 * 1024 * 1024; // 1.0 GiB slabs (fits 2
 
 pub const Allocation = struct {
     addr: vk.VkDeviceAddress = 0,
+    buffer: vk.VkBuffer = vk.VK_NULL_HANDLE,
     slab_idx: u32 = 0,
     offset: u64 = 0,
     size: u64 = 0,
@@ -27,6 +28,11 @@ pub const VRAMArena = struct {
     slab_size_max: u64 = default_slab_bytes,
     mem_type_idx: u32 = 0,
     fallback_mem_type_idx: u32 = std.math.maxInt(u32),
+    /// When fallback_mem_type_idx is enabled, keep this much free VRAM headroom (default 160 MiB)
+    /// so Windows AMD WDDM never runs out of GPUVM page-table space for pinned-DDR5 allocations.
+    vram_headroom_bytes: u64 = 160 * 1024 * 1024,
+    /// Optional process-wide VRAM usage ceiling (from probe_vram_allocatable - headroom).
+    max_vram_usage_bytes: u64 = 0,
     map_host: bool = false,
     total_allocated_bytes: u64 = 0,
     total_reserved_bytes: u64 = 0,
@@ -65,8 +71,29 @@ pub const VRAMArena = struct {
         const ctx = self.ctx.?;
         const idx = self.slab_count;
 
-        // Keep tail slabs tight near 13 GiB so we never waste 300+ MiB of VRAM slack!
-        const pref: u64 = if (self.total_reserved_bytes >= 12 * 1024 * 1024 * 1024)
+        var vram_avail: u64 = std.math.maxInt(u64);
+        if (self.fallback_mem_type_idx != std.math.maxInt(u32)) {
+            if (ctx.vram_budget()) |vb| {
+                const bud_avail: u64 = if (vb.budget > vb.usage + self.vram_headroom_bytes)
+                    vb.budget - vb.usage - self.vram_headroom_bytes
+                else
+                    0;
+                vram_avail = @min(vram_avail, bud_avail);
+                if (self.max_vram_usage_bytes > 0) {
+                    const cap_avail: u64 = if (self.max_vram_usage_bytes > vb.usage)
+                        self.max_vram_usage_bytes - vb.usage
+                    else
+                        0;
+                    vram_avail = @min(vram_avail, cap_avail);
+                }
+                if (min_bytes > vram_avail) return false;
+            }
+        }
+
+        // Keep tail slabs tight past 12 GiB so we pack 13.89 GiB of weights with <32 MiB slack!
+        const pref: u64 = if (self.total_reserved_bytes >= 13 * 1024 * 1024 * 1024)
+            @max(min_bytes, 128 * 1024 * 1024)
+        else if (self.total_reserved_bytes >= 12 * 1024 * 1024 * 1024)
             @max(min_bytes, 256 * 1024 * 1024)
         else
             @max(self.slab_size_max, min_bytes);
@@ -74,16 +101,22 @@ pub const VRAMArena = struct {
             @max(min_bytes, 16 * 1024 * 1024)
         else
             min_bytes;
+        const clamped_avail: u64 = if (vram_avail < std.math.maxInt(u64))
+            @max(min_bytes, (vram_avail / (4 * 1024 * 1024)) * (4 * 1024 * 1024))
+        else
+            pref;
         const candidates = [_]u64{
             pref,
             @max(512 * 1024 * 1024, min_vram_slab),
             @max(256 * 1024 * 1024, min_vram_slab),
             @max(128 * 1024 * 1024, min_vram_slab),
             @max(64 * 1024 * 1024, min_vram_slab),
+            clamped_avail,
             min_vram_slab,
+            min_bytes,
         };
         for (candidates) |sz| {
-            if (sz > 1792 * 1024 * 1024) continue;
+            if (sz > 1792 * 1024 * 1024 or sz > vram_avail or sz < min_bytes) continue;
             if (ctx.try_create_buffer(sz, self.mem_type_idx, self.map_host)) |buf| {
                 self.slabs[idx] = buf;
                 self.slab_used[idx] = 0;
@@ -112,7 +145,8 @@ pub const VRAMArena = struct {
             for (mts) |fmt| {
                 if (fmt == std.math.maxInt(u32)) continue;
                 for (fb_cands) |fsz| {
-                    if (ctx.try_create_buffer(fsz, fmt, false)) |buf| {
+                    var rc: i32 = 0;
+                    if (ctx.try_create_buffer_rc(fsz, fmt, false, &rc)) |buf| {
                         self.slabs[idx] = buf;
                         self.slab_used[idx] = 0;
                         self.slab_is_fallback[idx] = true;
@@ -123,10 +157,13 @@ pub const VRAMArena = struct {
                 }
             }
         }
-        tiger.print_stderr("[arena] OOM allocating slab (min={d:.1} MiB, already reserved={d:.2} GiB, used={d:.2} GiB)\n", .{
+        ctx.print_memory_budgets("arena_oom");
+        tiger.print_stderr("[arena] OOM allocating slab (min={d:.1} MiB, already reserved={d:.2} GiB, used={d:.2} GiB, fb={d:.2} GiB, slabs={d})\n", .{
             @as(f64, @floatFromInt(min_bytes)) / (1024.0 * 1024.0),
             @as(f64, @floatFromInt(self.total_reserved_bytes)) / (1024.0 * 1024.0 * 1024.0),
             @as(f64, @floatFromInt(self.total_allocated_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(self.total_fallback_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            self.slab_count,
         });
         @panic("VRAMArena OOM");
     }
@@ -153,6 +190,7 @@ pub const VRAMArena = struct {
                 const slab = &d.slabs[di];
                 return .{
                     .addr = slab.address + off,
+                    .buffer = slab.buffer,
                     .slab_idx = std.math.maxInt(u32), // not one of OUR slabs
                     .offset = off,
                     .size = aligned,
@@ -184,6 +222,7 @@ pub const VRAMArena = struct {
         const slab = &self.slabs[si];
         return .{
             .addr = slab.address + off,
+            .buffer = slab.buffer,
             .slab_idx = si,
             .offset = off,
             .size = aligned,
@@ -239,11 +278,22 @@ pub const VRAMArena = struct {
                 .dstOffset = dst.offset + sent,
                 .size = chunk,
             }};
-            ctx.vkCmdCopyBuffer(ctx.imm_cmd, stage.buffer, self.slabs[dst.slab_idx].buffer, 1, &region);
+            ctx.vkCmdCopyBuffer(ctx.imm_cmd, stage.buffer, dst.buffer, 1, &region);
             tiger.assert_vk(ctx.vkEndCommandBuffer(ctx.imm_cmd));
             ctx.submit_and_wait(ctx.imm_cmd);
             sent += chunk;
         }
+    }
+
+    pub fn is_fallback_addr(self: *const VRAMArena, addr: u64) bool {
+        var i: u32 = 0;
+        while (i < self.slab_count) : (i += 1) {
+            const base = self.slabs[i].address;
+            if (addr >= base and addr < base + self.slabs[i].size) {
+                return self.slab_is_fallback[i];
+            }
+        }
+        return false;
     }
 
     pub fn deinit(self: *VRAMArena) void {

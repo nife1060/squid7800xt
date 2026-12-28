@@ -1,0 +1,193 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+
+// Ultra-High-Occupancy 16x32x64 Software-Pipelined RDNA 3 WMMA NVFP4 B=16 GEMM for Narrow-N VRAM Matrices!
+// Designed for Muse qkvg (N=8704 -> 272 WGs), o_proj (N=6656 -> 208 WGs), and mlp_down (N=6656, K=19968 -> 208 WGs),
+// doubling CU saturation on the 60-CU RX 7800 XT while keeping strictly sequential K accumulation (100% bit-exact!).
+// Total LDS: smA (2304 B) + smB (4608 B) + smC (2048 B) + LUTs (1536 B) = 10,496 B (6 WGs/CU = 12 Wave32s/CU!).
+// Grid: ((N + 31) / 32, (B + 15) / 16, 1), Local: 64 threads (2 Wave32s).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t data[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf { float data[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 data[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t s_addr;
+    uint64_t x_h_addr; // [B, K] FP16
+    uint64_t y_addr;   // [B, N] F32
+    uint N;
+    uint K;
+    float global_scale;
+    uint B;
+    uint add_residual;
+} pc;
+
+const float16_t E2M1_LUT[16] = float16_t[16](
+    float16_t( 0.0), float16_t( 0.5), float16_t( 1.0), float16_t( 1.5),
+    float16_t( 2.0), float16_t( 3.0), float16_t( 4.0), float16_t( 6.0),
+    float16_t(-0.0), float16_t(-0.5), float16_t(-1.0), float16_t(-1.5),
+    float16_t(-2.0), float16_t(-3.0), float16_t(-4.0), float16_t(-6.0)
+);
+
+float decode_e4m3(uint b) {
+    uint sign = (b >> 7u) & 1u;
+    uint exp  = (b >> 3u) & 0xFu;
+    uint man  = b & 7u;
+    float val;
+    if (exp == 0u) {
+        val = float(man) * (1.0 / 512.0);
+    } else if (exp == 15u && man == 7u) {
+        val = 0.0;
+    } else {
+        val = (1.0 + float(man) * 0.125) * exp2(float(int(exp) - 7));
+    }
+    return (sign != 0u) ? -val : val;
+}
+
+shared uvec4 smA[16 * 9];   // 16 rows x 64 FP16 cols (2,304 B)
+shared uvec4 smB[32 * 9];   // 32 rows x 64 FP16 cols (4,608 B)
+shared float smC[2 * 256];  // 2 waves x 16x16 F32 staging (2,048 B)
+shared f16vec2 s_e2m1x2[256];
+shared float16_t s_e4m3_h[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..63
+    uint wave_id = tid >> 5u;          // 0..1
+    uint lane = tid & 31u;
+
+    for (uint i = tid; i < 256u; i += 64u) {
+        s_e2m1x2[i] = f16vec2(E2M1_LUT[i & 0xFu], E2M1_LUT[(i >> 4u) & 0xFu]);
+        s_e4m3_h[i] = float16_t(decode_e4m3(i));
+    }
+    barrier();
+
+    uint n0 = gl_WorkGroupID.x * 32u;
+    uint m0 = gl_WorkGroupID.y * 16u;
+    uint n_blocks32 = pc.K >> 5u;
+    uint k_u4 = pc.K >> 3u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+    acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // 32 rows x 2 threads/row = 64 threads exact!
+    uint w_row = tid >> 1u; // 0..31
+    uint c2    = tid & 1u;  // 0..1
+    uint g_n   = n0 + w_row;
+    bool n_ok  = (g_n < pc.N);
+
+    uint64_t row_w_bytes = uint64_t(n_blocks32) * 16ul;
+    uint64_t row_s_bytes = uint64_t(n_blocks32) * 2ul;
+    Uvec4Buf w_buf = Uvec4Buf(pc.w_addr + uint64_t(g_n) * row_w_bytes);
+    U16Buf   s_buf = U16Buf(pc.s_addr + uint64_t(g_n) * row_s_bytes);
+
+    uint bbase = w_row * 9u + c2 * 4u;
+    uint b_wave_base = (wave_id * 16u) * 9u;
+
+    // 16 rows x 8 uvec4 = 128 uvec4 -> 2 per thread (r0 = tid>>3 [0..7], r1 = r0+8 [8..15], c = tid&7)
+    uint a_r0 = tid >> 3u;
+    uint a_r1 = a_r0 + 8u;
+    uint a_c  = tid & 7u;
+    bool a0_ok = (m0 + a_r0) < pc.B;
+    bool a1_ok = (m0 + a_r1) < pc.B;
+    uint64_t a0_addr = pc.x_h_addr + uint64_t(m0 + a_r0) * uint64_t(k_u4) * 16ul;
+    uint64_t a1_addr = pc.x_h_addr + uint64_t(m0 + a_r1) * uint64_t(k_u4) * 16ul;
+
+    uvec4 a0_reg = (a0_ok && a_c < k_u4) ? Uvec4Buf(a0_addr + uint64_t(a_c) * 16ul).data[0] : uvec4(0u);
+    uvec4 a1_reg = (a1_ok && a_c < k_u4) ? Uvec4Buf(a1_addr + uint64_t(a_c) * 16ul).data[0] : uvec4(0u);
+    uvec4 w_reg  = (n_ok && c2 < n_blocks32) ? w_buf.data[c2] : uvec4(0u);
+    uint  s_reg  = (n_ok && c2 < n_blocks32) ? uint(s_buf.data[c2]) : 0u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 64u) {
+        smA[a_r0 * 9u + a_c] = a0_reg;
+        smA[a_r1 * 9u + a_c] = a1_reg;
+
+        if (n_ok && ((k0 >> 5u) + c2) < n_blocks32) {
+            float16_t sc0 = s_e4m3_h[s_reg & 0xFFu];
+            float16_t sc1 = s_e4m3_h[(s_reg >> 8u) & 0xFFu];
+            smB[bbase + 0u] = uvec4(
+                packFloat2x16(s_e2m1x2[w_reg.x & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.x >> 8u) & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.x >> 16u) & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.x >> 24u) & 0xFFu] * sc0)
+            );
+            smB[bbase + 1u] = uvec4(
+                packFloat2x16(s_e2m1x2[w_reg.y & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.y >> 8u) & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.y >> 16u) & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.y >> 24u) & 0xFFu] * sc0)
+            );
+            smB[bbase + 2u] = uvec4(
+                packFloat2x16(s_e2m1x2[w_reg.z & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.z >> 8u) & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.z >> 16u) & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.z >> 24u) & 0xFFu] * sc1)
+            );
+            smB[bbase + 3u] = uvec4(
+                packFloat2x16(s_e2m1x2[w_reg.w & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.w >> 8u) & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.w >> 16u) & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.w >> 24u) & 0xFFu] * sc1)
+            );
+        } else {
+            smB[bbase + 0u] = uvec4(0u);
+            smB[bbase + 1u] = uvec4(0u);
+            smB[bbase + 2u] = uvec4(0u);
+            smB[bbase + 3u] = uvec4(0u);
+        }
+        barrier();
+
+        uint next_k0 = k0 + 64u;
+        if (next_k0 < pc.K) {
+            uint next_gc = (next_k0 >> 3u) + a_c;
+            a0_reg = (a0_ok && next_gc < k_u4) ? Uvec4Buf(a0_addr + uint64_t(next_gc) * 16ul).data[0] : uvec4(0u);
+            a1_reg = (a1_ok && next_gc < k_u4) ? Uvec4Buf(a1_addr + uint64_t(next_gc) * 16ul).data[0] : uvec4(0u);
+            uint next_blk = (next_k0 >> 5u) + c2;
+            if (n_ok && next_blk < n_blocks32) {
+                w_reg = w_buf.data[next_blk];
+                s_reg = uint(s_buf.data[next_blk]);
+            }
+        }
+
+        [[unroll]] for (uint ks = 0u; ks < 8u; ks += 2u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+            coopMatLoad(matA, smA, ks, 9u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matB, smB, b_wave_base + ks, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+            acc = coopMatMulAdd(matA, matB, acc);
+        }
+        barrier();
+    }
+
+    F32Buf y_buf = F32Buf(pc.y_addr);
+    uint c_off = wave_id * 256u;
+    coopMatStore(acc, smC, c_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+
+    uint col_base = n0 + wave_id * 16u;
+    for (uint e = lane; e < 256u; e += 32u) {
+        uint r = e >> 4u;
+        uint c = e & 15u;
+        uint g_m = m0 + r;
+        uint g_n_out = col_base + c;
+        if (g_m < pc.B && g_n_out < pc.N) {
+            float val = smC[c_off + e] * pc.global_scale;
+            uint yidx = g_m * pc.N + g_n_out;
+            if (pc.add_residual != 0u) y_buf.data[yidx] += val;
+            else y_buf.data[yidx] = val;
+        }
+    }
+}

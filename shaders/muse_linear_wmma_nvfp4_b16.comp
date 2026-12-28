@@ -1,0 +1,192 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+
+// High-Occupancy Coalesced K_TILE=64 RDNA 3 WMMA (16x16x16 FP16->FP32, Wave32) NVFP4 B=16 GEMM!
+// Output tile per WG: 16 (M) x 64 (N) across 4 Wave32 subgroups (each owns one 16x16 N-slice, NO Split-K2
+// so accumulation order is strictly sequential along K -> 100% deterministic bit-exact parity!).
+// Each thread loads ONE 128-bit uvec4 (32 FP4 weights = 2 blocks) + 16-bit paired FP8 scale per K_TILE=64
+// (64 rows x 2 threads/row = 128 threads exact -> 32 B/row per step, 64 B/128 B L1/L2 hit across 2-4 steps!).
+// Total LDS: smA (2304 B) + smB (9216 B) + smC (4096 B) + LUTs (1536 B) = 17,152 B (3 WGs/CU = 12 Wave32s/CU!).
+// Grid: ((N + 63) / 64, (B + 15) / 16, 1), Local: 128 threads (4 Wave32s).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t data[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf { float data[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 data[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t s_addr;
+    uint64_t x_h_addr; // [B, K] FP16 (K multiple of 32)
+    uint64_t y_addr;   // [B, N] F32
+    uint N;            // output rows
+    uint K;            // input cols (multiple of 32)
+    float global_scale;
+    uint B;            // actual active rows (1..B_max, bounds checked on store)
+    uint add_residual;
+} pc;
+
+const float16_t E2M1_LUT[16] = float16_t[16](
+    float16_t( 0.0), float16_t( 0.5), float16_t( 1.0), float16_t( 1.5),
+    float16_t( 2.0), float16_t( 3.0), float16_t( 4.0), float16_t( 6.0),
+    float16_t(-0.0), float16_t(-0.5), float16_t(-1.0), float16_t(-1.5),
+    float16_t(-2.0), float16_t(-3.0), float16_t(-4.0), float16_t(-6.0)
+);
+
+float decode_e4m3(uint b) {
+    uint sign = (b >> 7u) & 1u;
+    uint exp  = (b >> 3u) & 0xFu;
+    uint man  = b & 7u;
+    float val;
+    if (exp == 0u) {
+        val = float(man) * (1.0 / 512.0);
+    } else if (exp == 15u && man == 7u) {
+        val = 0.0;
+    } else {
+        val = (1.0 + float(man) * 0.125) * exp2(float(int(exp) - 7));
+    }
+    return (sign != 0u) ? -val : val;
+}
+
+shared uvec4 smA[16 * 9];   // 16 rows x 64 FP16 cols (8 uvec4 + 1 pad = 9 uvec4 stride, 2,304 B)
+shared uvec4 smB[64 * 9];   // 64 rows x 64 FP16 cols (8 uvec4 + 1 pad = 9 uvec4 stride, 9,216 B)
+shared float smC[4 * 256];  // 4 waves x 16x16 F32 staging (4,096 B)
+shared f16vec2 s_e2m1x2[256];
+shared float16_t s_e4m3_h[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5u; // 0..3
+    uint lane = tid & 31u;
+
+    for (uint i = tid; i < 256u; i += 128u) {
+        s_e2m1x2[i] = f16vec2(E2M1_LUT[i & 0xFu], E2M1_LUT[(i >> 4u) & 0xFu]);
+        s_e4m3_h[i] = float16_t(decode_e4m3(i));
+    }
+    barrier();
+
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint m0 = gl_WorkGroupID.y * 16u;
+    uint n_blocks32 = pc.K >> 5u;
+    uint k_u4 = pc.K >> 3u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+    acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // 64 rows x 2 consecutive threads/row = 128 threads exact! Each thread loads 1 uvec4 (32 weights = 16 B)
+    uint w_row = tid >> 1u; // 0..63
+    uint c2    = tid & 1u;  // 0..1 (which 32-elem chunk inside K_TILE=64)
+    uint g_n   = n0 + w_row;
+    bool n_ok  = (g_n < pc.N);
+
+    uint64_t row_w_bytes = uint64_t(n_blocks32) * 16ul;
+    uint64_t row_s_bytes = uint64_t(n_blocks32) * 2ul;
+    Uvec4Buf w_buf = Uvec4Buf(pc.w_addr + uint64_t(g_n) * row_w_bytes);
+    U16Buf   s_buf = U16Buf(pc.s_addr + uint64_t(g_n) * row_s_bytes);
+
+    uint bbase = w_row * 9u + c2 * 4u;
+    uint b_wave_base = (wave_id * 16u) * 9u;
+    uint a_r = tid >> 3u; // 0..15 (16 rows x 8 uvec4 = 128 threads exact -> 1 uvec4/thread!)
+    uint a_c = tid & 7u;  // 0..7
+    uint g_m_a = m0 + a_r;
+    bool a_row_ok = (g_m_a < pc.B);
+    uint64_t a_row_addr = pc.x_h_addr + uint64_t(g_m_a) * uint64_t(k_u4) * 16ul;
+
+    // Software-pipelined prefetch: load k0=0 into registers before loop, then overlap next VRAM/PCIe fetch with WMMA!
+    uvec4 a_reg = (a_row_ok && a_c < k_u4) ? Uvec4Buf(a_row_addr + uint64_t(a_c) * 16ul).data[0] : uvec4(0u);
+    uvec4 w_reg = (n_ok && c2 < n_blocks32) ? w_buf.data[c2] : uvec4(0u);
+    uint  s_reg = (n_ok && c2 < n_blocks32) ? uint(s_buf.data[c2]) : 0u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 64u) {
+        // 1. Store prefetched A into smA and unpack prefetched W into smB!
+        smA[a_r * 9u + a_c] = a_reg;
+
+        if (n_ok && ((k0 >> 5u) + c2) < n_blocks32) {
+            float16_t sc0 = s_e4m3_h[s_reg & 0xFFu];
+            float16_t sc1 = s_e4m3_h[(s_reg >> 8u) & 0xFFu];
+            smB[bbase + 0u] = uvec4(
+                packFloat2x16(s_e2m1x2[w_reg.x & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.x >> 8u) & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.x >> 16u) & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.x >> 24u) & 0xFFu] * sc0)
+            );
+            smB[bbase + 1u] = uvec4(
+                packFloat2x16(s_e2m1x2[w_reg.y & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.y >> 8u) & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.y >> 16u) & 0xFFu] * sc0),
+                packFloat2x16(s_e2m1x2[(w_reg.y >> 24u) & 0xFFu] * sc0)
+            );
+            smB[bbase + 2u] = uvec4(
+                packFloat2x16(s_e2m1x2[w_reg.z & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.z >> 8u) & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.z >> 16u) & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.z >> 24u) & 0xFFu] * sc1)
+            );
+            smB[bbase + 3u] = uvec4(
+                packFloat2x16(s_e2m1x2[w_reg.w & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.w >> 8u) & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.w >> 16u) & 0xFFu] * sc1),
+                packFloat2x16(s_e2m1x2[(w_reg.w >> 24u) & 0xFFu] * sc1)
+            );
+        } else {
+            smB[bbase + 0u] = uvec4(0u);
+            smB[bbase + 1u] = uvec4(0u);
+            smB[bbase + 2u] = uvec4(0u);
+            smB[bbase + 3u] = uvec4(0u);
+        }
+        barrier();
+
+        // 2. Issue NEXT K-tile global loads BEFORE WMMA so VRAM/PCIe latency overlaps with 4x WMMA!
+        uint next_k0 = k0 + 64u;
+        if (next_k0 < pc.K) {
+            uint next_gc = (next_k0 >> 3u) + a_c;
+            a_reg = (a_row_ok && next_gc < k_u4) ? Uvec4Buf(a_row_addr + uint64_t(next_gc) * 16ul).data[0] : uvec4(0u);
+            uint next_blk = (next_k0 >> 5u) + c2;
+            if (n_ok && next_blk < n_blocks32) {
+                w_reg = w_buf.data[next_blk];
+                s_reg = uint(s_buf.data[next_blk]);
+            }
+        }
+
+        // 3. 4x back-to-back K-steps of 16x16x16 WMMA per Wave32!
+        [[unroll]] for (uint ks = 0u; ks < 8u; ks += 2u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+            coopMatLoad(matA, smA, ks, 9u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matB, smB, b_wave_base + ks, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+            acc = coopMatMulAdd(matA, matB, acc);
+        }
+        barrier();
+    }
+
+    F32Buf y_buf = F32Buf(pc.y_addr);
+    uint c_off = wave_id * 256u;
+    coopMatStore(acc, smC, c_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+
+    uint col_base = n0 + wave_id * 16u;
+    for (uint e = lane; e < 256u; e += 32u) {
+        uint r = e >> 4u;
+        uint c = e & 15u;
+        uint g_m = m0 + r;
+        uint g_n_out = col_base + c;
+        if (g_m < pc.B && g_n_out < pc.N) {
+            float val = smC[c_off + e] * pc.global_scale;
+            uint yidx = g_m * pc.N + g_n_out;
+            if (pc.add_residual != 0u) y_buf.data[yidx] += val;
+            else y_buf.data[yidx] = val;
+        }
+    }
+}

@@ -2,6 +2,12 @@ const std = @import("std");
 const constants = @import("constants.zig");
 const engine_mod = @import("engine.zig");
 const model_arch = @import("model_arch.zig");
+const muse_constants = @import("muse_constants.zig");
+const muse_dflash = @import("muse_dflash.zig");
+const muse_engine = @import("muse_engine.zig");
+const muse_server = @import("muse_server.zig");
+const muse_tokenizer = @import("muse_tokenizer.zig");
+const muse_weights = @import("muse_weights.zig");
 const qwen4_constants = @import("qwen4_constants.zig");
 const qwen4_dflash = @import("qwen4_dflash.zig");
 const qwen4_engine = @import("qwen4_engine.zig");
@@ -143,6 +149,15 @@ fn qwen4_stream_print_cb(ctx_raw: *anyopaque, token_id: i32) bool {
     return true;
 }
 
+fn muse_stream_print_cb(ctx_raw: *anyopaque, token_id: i32) bool {
+    const tok: *const muse_tokenizer.MuseTokenizer = @ptrCast(@alignCast(ctx_raw));
+    const bytes = tok.decode_token_bytes(token_id, false);
+    if (bytes.len > 0) {
+        tiger.write_handle_all(tiger.GetStdHandle(tiger.STD_OUTPUT_HANDLE), bytes);
+    }
+    return true;
+}
+
 pub fn main() void {
     var args: CliArgs = .{};
     args.parse();
@@ -161,6 +176,30 @@ pub fn main() void {
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
         tiger.print_stdout("[inspect] dir={s} arch={s}\n", .{ model_dir, arch.name() });
+        if (arch == .muse_glimmer) {
+            tiger.print_stdout("[muse_glimmer] layers={d} hidden={d} inter={d} heads={d}/{d} swa={d}\n", .{
+                muse_constants.layer_count,
+                muse_constants.hidden_dim,
+                muse_constants.intermediate_dim,
+                muse_constants.head_count,
+                muse_constants.kv_head_count,
+                muse_constants.sliding_window,
+            });
+            var mtok: muse_tokenizer.MuseTokenizer = .{};
+            if (mtok.load(model_dir)) {
+                defer mtok.deinit();
+                var scr = tokenizer_mod.TokenizerScratch.init();
+                defer scr.deinit();
+                var pbuf: [4096]u8 = undefined;
+                var w = tiger.ByteWriter.init(&pbuf);
+                muse_tokenizer.MuseTokenizer.render_single_user_prompt(&w, "Write a Python LRU cache with tests.", "low");
+                var ids: [512]i32 = undefined;
+                const n = mtok.encode_into(w.slice(), true, &scr, &ids);
+                tiger.print_stdout("[muse_tok] encoded {d} tokens:", .{n});
+                for (ids[0..@min(n, 24)]) |id| tiger.print_stdout(" {d}", .{id});
+                tiger.print_stdout("\n", .{});
+            }
+        }
         if (arch == .qwen4_moe) {
             tiger.print_stdout("[qwen4] layers={d} hidden={d} experts={d} slot_bytes={d}\n", .{
                 qwen4_constants.layer_count,
@@ -350,6 +389,21 @@ pub fn main() void {
     if (std.mem.eql(u8, subcmd, "load")) {
         const model_dir = args.get(2) orelse "models/inkling-2-mini";
         const arch = model_arch.detect(model_dir);
+        if (arch == .muse_glimmer) {
+            var mtok: muse_tokenizer.MuseTokenizer = .{};
+            tiger.assert(mtok.load(model_dir));
+            defer mtok.deinit();
+
+            var ctx: vk.Context = .{};
+            ctx.init();
+            defer ctx.deinit();
+
+            var mw: muse_weights.MuseModelWeights = .{};
+            tiger.assert(mw.load(&ctx, model_dir));
+            defer mw.deinit();
+            tiger.print_stdout("[load] Muse-Glimmer-1.5-30B-NVFP4 SUCCESS!\n", .{});
+            return;
+        }
         if (arch == .qwen4_moe) {
             var qtok: qwen4_tokenizer.Qwen4Tokenizer = .{};
             tiger.assert(qtok.load(model_dir));
@@ -388,16 +442,20 @@ pub fn main() void {
         const arch = model_arch.detect(model_dir);
         var prompt_text: []const u8 = "Write a Python LRU cache with tests.";
         var max_tokens: u32 = 256;
-        var ctx_len: u32 = if (arch == .qwen4_moe) 8192 else 65536;
+        var ctx_len: u32 = if (arch == .muse_glimmer) 262144 else if (arch == .qwen4_moe) 8192 else 65536;
         var runs: u32 = 3;
-        var mtp: u32 = 7;
+        var mtp: u32 = if (arch == .muse_glimmer) muse_constants.dflash_draft_tokens else 7;
         var draft_vocab: u32 = 49152;
         var spec_threshold: f32 = if (arch == .qwen4_moe) -1.0 else 0.80;
         var temperature: f32 = 0.0;
         var seed: u32 = 42;
         var debug_mtp: bool = false;
-        var effort: []const u8 = "none";
+        var effort: []const u8 = if (arch == .muse_glimmer) "xhigh" else "none";
         var effort_explicit: bool = false;
+        var abliterate_enabled: bool = false;
+        var abliterate_path: []const u8 = "models/muse-glimmer-1.5-refusal/Muse-Glimmer-1.5-30B-refusal-direction.gguf";
+        var abliterate_scale: f32 = 1.0;
+        var abliterate_clamped: bool = false;
         var host: []const u8 = "127.0.0.1";
         var port: u16 = 8000;
         var api_key: []const u8 = "";
@@ -419,6 +477,9 @@ pub fn main() void {
         var no_vision: bool = false;
         var image_paths: [8][]const u8 = undefined;
         var image_path_count: usize = 0;
+        var prompt_file_path: []const u8 = "";
+        var prompt_file_buf: []u8 = &.{};
+        defer if (prompt_file_buf.len > 0) tiger.free_host_slice(u8, prompt_file_buf);
 
         var ai: usize = 3;
         while (ai < args.count) : (ai += 1) {
@@ -426,6 +487,9 @@ pub fn main() void {
             if (std.mem.eql(u8, flag, "--prompt") and ai + 1 < args.count) {
                 ai += 1;
                 prompt_text = args.slices[ai];
+            } else if (std.mem.eql(u8, flag, "--prompt-file") and ai + 1 < args.count) {
+                ai += 1;
+                prompt_file_path = args.slices[ai];
             } else if (std.mem.eql(u8, flag, "--max-tokens") and ai + 1 < args.count) {
                 ai += 1;
                 max_tokens = std.fmt.parseInt(u32, args.slices[ai], 10) catch 256;
@@ -505,6 +569,33 @@ pub fn main() void {
                 preload_vision = true;
             } else if (std.mem.eql(u8, flag, "--no-vision")) {
                 no_vision = true;
+            } else if (std.mem.eql(u8, flag, "--abliterate")) {
+                abliterate_enabled = true;
+                if (ai + 1 < args.count and !std.mem.startsWith(u8, args.slices[ai + 1], "--")) {
+                    ai += 1;
+                    const val = args.slices[ai];
+                    if (std.fmt.parseFloat(f32, val)) |sc| {
+                        abliterate_scale = sc;
+                    } else |_| {
+                        if (std.mem.lastIndexOfScalar(u8, val, ':')) |colon| {
+                            if (colon > 2) {
+                                if (std.fmt.parseFloat(f32, val[colon + 1 ..])) |sc| {
+                                    abliterate_path = val[0..colon];
+                                    abliterate_scale = sc;
+                                } else |_| {
+                                    abliterate_path = val;
+                                }
+                            } else {
+                                abliterate_path = val;
+                            }
+                        } else {
+                            abliterate_path = val;
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, flag, "--abliterate-clamped")) {
+                abliterate_enabled = true;
+                abliterate_clamped = true;
             } else if (std.mem.eql(u8, flag, "--image") and ai + 1 < args.count) {
                 ai += 1;
                 if (image_path_count < image_paths.len) {
@@ -512,6 +603,161 @@ pub fn main() void {
                     image_path_count += 1;
                 }
             }
+        }
+
+        if (arch == .muse_glimmer) {
+            var mtok: muse_tokenizer.MuseTokenizer = .{};
+            tiger.assert(mtok.load(model_dir));
+            defer mtok.deinit();
+
+            var ctx: vk.Context = .{};
+            ctx.init();
+            defer ctx.deinit();
+
+            var draft_path_buf: [512]u8 = undefined;
+            const resolved_draft = if (mtp > 0 or std.mem.eql(u8, subcmd, "dflashcheck") or std.mem.eql(u8, subcmd, "profile"))
+                muse_dflash.MuseDFlash2.resolve_draft_path(model_dir, draft_model_dir, &draft_path_buf)
+            else
+                null;
+
+            var mw: muse_weights.MuseModelWeights = .{ .reserve_dflash_rt = (resolved_draft != null) };
+            tiger.assert(mw.load(&ctx, model_dir));
+            defer mw.deinit();
+
+            if (abliterate_enabled) {
+                if (!mw.load_ablation_gguf(abliterate_path, abliterate_scale, abliterate_clamped)) {
+                    tiger.print_stderr("[muse] Failed to load --abliterate control vector from {s}\n", .{abliterate_path});
+                    std.process.exit(1);
+                }
+            }
+
+            var mdf: muse_dflash.MuseDFlash2 = .{};
+            var mdf_ptr: ?*muse_dflash.MuseDFlash2 = null;
+            if (resolved_draft) |ddir| {
+                if (mdf.load(&ctx, ddir, &mw.arena)) {
+                    mdf_ptr = &mdf;
+                }
+            }
+            defer mdf.deinit();
+
+            var meng: muse_engine.MuseEngine = .{};
+            meng.init(&ctx, &mw, mdf_ptr, ctx_len);
+            meng.sample_params = .{ .temperature = temperature, .seed = seed };
+            defer meng.deinit();
+
+            if (std.mem.eql(u8, subcmd, "serve")) {
+                muse_server.run(&meng, &mtok, .{
+                    .host = host,
+                    .port = port,
+                    .model_name = model_name,
+                    .api_key = api_key,
+                    .default_effort = effort,
+                    .default_mtp = mtp,
+                    .default_temperature = temperature,
+                    .context_tokens_max = ctx_len,
+                });
+                return;
+            }
+            if (std.mem.eql(u8, subcmd, "longctx")) {
+                meng.bench_longctx();
+                return;
+            }
+
+            var scratch = tokenizer_mod.TokenizerScratch.init();
+            defer scratch.deinit();
+            if (prompt_file_path.len > 0) {
+                var pz_buf: [1024]u8 = undefined;
+                const pz = tiger.format_path_z(&pz_buf, prompt_file_path, "");
+                const fh = tiger.CreateFileA(pz, tiger.GENERIC_READ, tiger.FILE_SHARE_READ, null, tiger.OPEN_EXISTING, tiger.FILE_ATTRIBUTE_NORMAL, null);
+                if (fh == null or fh == tiger.INVALID_HANDLE_VALUE) {
+                    tiger.print_stderr("[muse] Failed to open --prompt-file: {s}\n", .{prompt_file_path});
+                    std.process.exit(1);
+                }
+                defer _ = tiger.CloseHandle(fh);
+                var sz64: i64 = 0;
+                tiger.assert(tiger.GetFileSizeEx(fh, &sz64) != 0 and sz64 > 0);
+                prompt_file_buf = tiger.alloc_host_zeroed(u8, @intCast(sz64));
+                tiger.assert(tiger.read_file_exact(fh, prompt_file_buf));
+                prompt_text = prompt_file_buf;
+            }
+            const prompt_ids = tiger.alloc_host_zeroed(i32, @max(ctx_len, 32768));
+            defer tiger.free_host_slice(i32, prompt_ids);
+
+            const tmpl_cap: usize = @max(prompt_text.len * 2 + 16384, 65536);
+            const tmpl_buf = tiger.alloc_host_zeroed(u8, tmpl_cap);
+            defer tiger.free_host_slice(u8, tmpl_buf);
+            var writer = tiger.ByteWriter.init(tmpl_buf);
+            muse_tokenizer.MuseTokenizer.render_single_user_prompt(&writer, prompt_text, effort);
+            const n_prompt = mtok.encode_into(writer.slice(), true, &scratch, prompt_ids);
+            tiger.assert(n_prompt > 0);
+            tiger.print_stdout("[muse prompt] len={d} effort={s} abliterate={s} ids:", .{
+                n_prompt, effort, if (mw.ablation.loaded) "on" else "off",
+            });
+            for (prompt_ids[0..@min(n_prompt, 24)]) |id| tiger.print_stdout(" {d}", .{id});
+            tiger.print_stdout("\n", .{});
+
+            if (std.mem.eql(u8, subcmd, "dflashcheck")) {
+                meng.verify_dflash_parity(prompt_ids[0..n_prompt], @min(max_tokens, 128));
+                return;
+            }
+            if (std.mem.eql(u8, subcmd, "profile")) {
+                meng.profile_stages(prompt_ids[0..n_prompt]);
+                return;
+            }
+
+            const out_buf = tiger.alloc_host_zeroed(i32, @max(max_tokens, 64));
+            defer tiger.free_host_slice(i32, out_buf);
+
+            if (std.mem.eql(u8, subcmd, "generate")) {
+                tiger.print_stdout("\n--- Output ---\n", .{});
+                const st = meng.generate(prompt_ids[0..n_prompt], max_tokens, mtp, out_buf, muse_stream_print_cb, @ptrCast(&mtok));
+                const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
+                const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
+                const acc_pct: f64 = if (st.total_drafts > 0) (100.0 * @as(f64, @floatFromInt(st.total_accepted)) / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
+                const al: f64 = if (st.spec_steps > 0) (dec_toks / @as(f64, @floatFromInt(st.spec_steps))) else 1.0;
+                tiger.print_stdout(
+                    "\n--- Stats ---\n[muse gen] prompt={d} gen={d} prefill={d:.2}ms ({d:.1} tok/s) decode={d:.2}ms speed={d:.2} tok/s | dflash2 AL={d:.2} acc={d:.1}% lookup={d}/{d}\n",
+                    .{
+                        st.prompt_tokens,
+                        st.generated_tokens,
+                        st.prefill_ms,
+                        @as(f64, @floatFromInt(st.prompt_tokens)) * 1000.0 / @max(st.prefill_ms, 0.01),
+                        st.decode_ms,
+                        tps,
+                        al,
+                        acc_pct,
+                        st.lookup_steps,
+                        st.spec_steps,
+                    },
+                );
+                return;
+            }
+
+            // bench: 1 warmup + N runs median
+            _ = meng.generate(prompt_ids[0..n_prompt], @min(64, max_tokens), mtp, out_buf, null, null);
+            var speeds: [64]f64 = undefined;
+            const n_runs: usize = @min(@max(runs, 1), 64);
+            var r: usize = 0;
+            while (r < n_runs) : (r += 1) {
+                const st = meng.generate(prompt_ids[0..n_prompt], max_tokens, mtp, out_buf, null, null);
+                const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
+                const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
+                const acc_pct: f64 = if (st.total_drafts > 0) (100.0 * @as(f64, @floatFromInt(st.total_accepted)) / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
+                const al: f64 = if (st.spec_steps > 0) (dec_toks / @as(f64, @floatFromInt(st.spec_steps))) else 1.0;
+                speeds[r] = tps;
+                tiger.print_stdout("  run {d}: gen={d} prefill={d:.2}ms decode={d:.2}ms -> {d:.2} tok/s | AL={d:.2} acc={d:.1}% lookup={d}/{d}\n", .{
+                    r + 1, st.generated_tokens, st.prefill_ms, st.decode_ms, tps, al, acc_pct, st.lookup_steps, st.spec_steps,
+                });
+            }
+            var ii: usize = 1;
+            while (ii < n_runs) : (ii += 1) {
+                const k = speeds[ii];
+                var jj = ii;
+                while (jj > 0 and speeds[jj - 1] > k) : (jj -= 1) speeds[jj] = speeds[jj - 1];
+                speeds[jj] = k;
+            }
+            tiger.print_stdout("[muse bench] MEDIAN decode (mtp={d}): {d:.2} tok/s\n", .{ mtp, speeds[n_runs / 2] });
+            return;
         }
 
         if (arch == .qwen4_moe) {

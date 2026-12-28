@@ -57,6 +57,13 @@ const shaders = [_]ShaderSpec{
     .{ .name = "spv_qwen4_spec_commit", .src = "shaders/qwen4_spec_commit.comp", .out = "qwen4_spec_commit.spv" },
     .{ .name = "spv_qwen4_vision", .src = "shaders/qwen4_vision.comp", .out = "qwen4_vision.spv" },
     .{ .name = "spv_qwen4_vision_gemm", .src = "shaders/qwen4_vision_gemm.comp", .out = "qwen4_vision_gemm.spv" },
+    .{ .name = "spv_muse_linear_wmma_nvfp4_b16", .src = "shaders/muse_linear_wmma_nvfp4_b16.comp", .out = "muse_linear_wmma_nvfp4_b16.spv" },
+    .{ .name = "spv_muse_linear_wmma_nvfp4_b16_n32", .src = "shaders/muse_linear_wmma_nvfp4_b16_n32.comp", .out = "muse_linear_wmma_nvfp4_b16_n32.spv" },
+    .{ .name = "spv_muse_linear_wmma_nvfp4_b16_k128", .src = "shaders/muse_linear_wmma_nvfp4_b16_k128.comp", .out = "muse_linear_wmma_nvfp4_b16_k128.spv" },
+    .{ .name = "spv_muse_ops", .src = "shaders/muse_ops.comp", .out = "muse_ops.spv" },
+    .{ .name = "spv_muse_attn", .src = "shaders/muse_attn.comp", .out = "muse_attn.spv" },
+    .{ .name = "spv_muse_lm_head_nvfp4", .src = "shaders/muse_lm_head_nvfp4.comp", .out = "muse_lm_head_nvfp4.spv" },
+    .{ .name = "spv_muse_dflash", .src = "shaders/muse_dflash.comp", .out = "muse_dflash.spv" },
 };
 
 pub fn build(b: *std.Build) void {

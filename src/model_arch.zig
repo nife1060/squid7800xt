@@ -8,11 +8,13 @@ const tiger = @import("tiger.zig");
 pub const ModelArch = enum(u8) {
     inkling2 = 0,
     qwen4_moe = 1,
+    muse_glimmer = 2,
 
     pub fn name(self: ModelArch) []const u8 {
         return switch (self) {
             .inkling2 => "inkling2",
             .qwen4_moe => "qwen4_moe",
+            .muse_glimmer => "muse_glimmer",
         };
     }
 
@@ -20,6 +22,7 @@ pub const ModelArch = enum(u8) {
         return switch (self) {
             .inkling2 => "inkling-2-mini",
             .qwen4_moe => "qwen4-35b-a3b",
+            .muse_glimmer => "muse-glimmer-1.5-30b",
         };
     }
 };
@@ -60,6 +63,12 @@ pub fn detect(model_dir: []const u8) ModelArch {
     const text = buf[0..total];
 
     // Check top-level model_type / architectures markers.
+    if (std.mem.indexOf(u8, text, "\"muse_glimmer\"") != null or
+        std.mem.indexOf(u8, text, "\"muse_glimmer_text\"") != null or
+        std.mem.indexOf(u8, text, "\"MuseGlimmerForConditionalGeneration\"") != null)
+    {
+        return .muse_glimmer;
+    }
     if (std.mem.indexOf(u8, text, "\"qwen4_moe\"") != null or
         std.mem.indexOf(u8, text, "\"qwen4_moe_text\"") != null or
         std.mem.indexOf(u8, text, "\"Qwen4MoeForConditionalGeneration\"") != null)

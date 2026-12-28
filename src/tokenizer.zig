@@ -8,9 +8,9 @@ const tiger = @import("tiger.zig");
 
 pub const vocab_id_capacity: u32 = 204_800;
 pub const vocab_hash_slots: u32 = 524_288; // 2^19 -> ~38% load factor for 200k vocab
-pub const merge_hash_slots: u32 = 1_048_576; // 2^20 -> ~19% load factor for ~200k merges
+pub const merge_hash_slots: u32 = 1_048_576; // 2^20 -> ~42% load factor for ~440k merges
 pub const byte_arena_capacity: u32 = 8 * 1024 * 1024; // 8 MiB flat contiguous token string storage
-pub const special_tokens_max: u32 = 256;
+pub const special_tokens_max: u32 = 2048;
 pub const encode_piece_max_bytes: u32 = 65_536;
 pub const scratch_codepoints_max: u32 = 2 * 1024 * 1024;
 
@@ -230,13 +230,16 @@ pub const Tokenizer = struct {
                                 .is_special = 1,
                             };
                             if (uid > self.max_token_id) self.max_token_id = uid;
-                            tiger.assert(self.special_count < special_tokens_max);
-                            self.special_tokens[self.special_count] = .{
-                                .offset = off,
-                                .length = @intCast(content_len),
-                                .token_id = aid,
-                            };
-                            self.special_count += 1;
+                            const tok_txt = unescape_buf_b[0..content_len];
+                            if (!std.mem.startsWith(u8, tok_txt, "<|reserved_special_token_")) {
+                                tiger.assert(self.special_count < special_tokens_max);
+                                self.special_tokens[self.special_count] = .{
+                                    .offset = off,
+                                    .length = @intCast(content_len),
+                                    .token_id = aid,
+                                };
+                                self.special_count += 1;
+                            }
                         }
                     } else {
                         skip_json_value(data, &pos);

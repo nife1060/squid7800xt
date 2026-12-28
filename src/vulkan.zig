@@ -926,7 +926,8 @@ pub const Context = struct {
             .allocationSize = req.size,
             .memoryTypeIndex = mem_type_idx,
         };
-        if (self.vkAllocateMemory(self.device, &mai, null, &buf.memory) != VK_SUCCESS) {
+        const alloc_rc = self.vkAllocateMemory(self.device, &mai, null, &buf.memory);
+        if (alloc_rc != VK_SUCCESS) {
             self.vkDestroyBuffer(self.device, buf.buffer, null);
             return null;
         }
@@ -952,6 +953,70 @@ pub const Context = struct {
             mem_type_idx,
         });
         @panic("Vulkan OOM");
+    }
+
+    pub fn print_memory_budgets(self: *const Context, tag: []const u8) void {
+        const f = self.vkGetPhysicalDeviceMemoryProperties2 orelse return;
+        var bud: VkPhysicalDeviceMemoryBudgetPropertiesEXT = .{};
+        var props: VkPhysicalDeviceMemoryProperties2 = .{ .pNext = &bud };
+        f(self.phys_dev, &props);
+        var h: u32 = 0;
+        while (h < self.mem_props.memoryHeapCount) : (h += 1) {
+            tiger.print_stderr("[{s}] heap[{d}] flags=0x{x} size={d:.2} GiB budget={d:.2} GiB usage={d:.2} GiB\n", .{
+                tag,
+                h,
+                self.mem_props.memoryHeaps[h].flags,
+                @as(f64, @floatFromInt(self.mem_props.memoryHeaps[h].size)) / (1024.0 * 1024.0 * 1024.0),
+                @as(f64, @floatFromInt(bud.heapBudget[h])) / (1024.0 * 1024.0 * 1024.0),
+                @as(f64, @floatFromInt(bud.heapUsage[h])) / (1024.0 * 1024.0 * 1024.0),
+            });
+        }
+    }
+
+    pub fn try_create_buffer_rc(self: *const Context, size_bytes: u64, mem_type_idx: u32, map_host: bool, out_rc: *i32) ?GpuBuffer {
+        tiger.assert(size_bytes > 0);
+        var buf: GpuBuffer = .{
+            .size = size_bytes,
+            .memory_type_index = mem_type_idx,
+        };
+        const bci: VkBufferCreateInfo = .{
+            .size = size_bytes,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        };
+        const brc = self.vkCreateBuffer(self.device, &bci, null, &buf.buffer);
+        if (brc != VK_SUCCESS) {
+            out_rc.* = brc;
+            return null;
+        }
+        var req: VkMemoryRequirements = .{};
+        self.vkGetBufferMemoryRequirements(self.device, buf.buffer, &req);
+        const alloc_flags: VkMemoryAllocateFlagsInfo = .{
+            .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+        };
+        const mai: VkMemoryAllocateInfo = .{
+            .pNext = &alloc_flags,
+            .allocationSize = req.size,
+            .memoryTypeIndex = mem_type_idx,
+        };
+        const arc = self.vkAllocateMemory(self.device, &mai, null, &buf.memory);
+        if (arc != VK_SUCCESS) {
+            out_rc.* = arc;
+            self.vkDestroyBuffer(self.device, buf.buffer, null);
+            return null;
+        }
+        out_rc.* = VK_SUCCESS;
+        tiger.assert_vk(self.vkBindBufferMemory(self.device, buf.buffer, buf.memory, 0));
+        const bda_info: VkBufferDeviceAddressInfo = .{ .buffer = buf.buffer };
+        buf.address = self.vkGetBufferDeviceAddress(self.device, &bda_info);
+        if (map_host) {
+            var ptr: ?*anyopaque = null;
+            tiger.assert_vk(self.vkMapMemory(self.device, buf.memory, 0, VK_WHOLE_SIZE, 0, &ptr));
+            buf.mapped = @ptrCast(ptr.?);
+        }
+        return buf;
     }
 
     pub const VramBudget = struct { budget: u64, usage: u64 };

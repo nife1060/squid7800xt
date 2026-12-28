@@ -2,7 +2,8 @@
 
 Single-binary, zero-Python **Zig + Vulkan 1.4 Compute (`SPIR-V 1.6`)** inference engine built and hand-tuned for the **AMD Radeon RX 7800 XT (16 GiB GDDR6, RDNA 3 `gfx1101`)** on Windows 11.
 
-Supports two model families auto-detected from `config.json`:
+Supports three model families auto-detected from `config.json`:
+- **[`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)** (30B dense, 52L hybrid SWA-2048 BF16 + 13L Global NoPE **QAT-native NVFP4 16K-chunk tiered KV up to 256K+**, **[`Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)** DFlash-2 `block_size=16` drafter, and zero-weight-edit runtime `--abliterate` GGUF refusal-direction steering)
 - **[`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (+ DSpark 3-layer MTP speculative decoding)
 - **Qwen4-35B-A3B** — both **[`AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6`](https://huggingface.co/AdrienBrault/Swift-Qwen4-35B-A3B-NVFP4A16-4o6)** (`compressed-tensors` 4-over-6 NVFP4) and **[`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (ModelOpt NVFP4), with register-direct per-row **INT8** dense weights (`v3`, full 417-conv KLD **`0.07965`**, **`93.21%`** top-1; smoke KLD **`0.068–0.069`**, **`94.1%`** top-1) and **[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** block-diffusion speculative decoding
 
@@ -62,6 +63,17 @@ Inspired by [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) an
 | Model load (`qwen4.squid` v3 vs. safetensors) | **8.44 – 8.78 s** (`2.3+ GiB/s`) vs. `51.46 s` | **~6× faster** with frequency-sorted `expert_order.bin` pre-seeding |
 | Vision (`Qwen4MoeVisionModel` 27L BF16 + M-RoPE) | **`56.8 ms` (256×256) / `220 ms` (640×320)** | `0 MiB` permanent VRAM (pinned DDR5); `cosine=0.9999990`, `max_err=0.0012` vs. FP32 ref; `114–127 tok/s` visual QA with DFlash2 |
 
+### Muse Glimmer 1.5 30B NVFP4 + DFlash-2 (256K Context + Optional `--abliterate`)
+
+| Benchmark | Result (`squid7800xt`, Native ModelOpt NVFP4 + QAT NVFP4 Global KV) | Notes |
+| :--- | :---: | :--- |
+| Cold model load (5 shards, `16.2 GiB`) | **6.69 – 7.98 s** (`13.94 GiB` VRAM, **`0.000 GiB` spill**) | `embed_tokens` (`0.705 GiB`) zero-copy in pinned DDR5; DFlash-2 loads in `~0.85–1.1 s` |
+| Decode without MTP (`B=1`, `--mtp 0`) | **25.76 tok/s** (`pos=150`) · **24.8 tok/s** (`pos=1K`) | All 52 dense layers + LM head (`13.892 GiB`) + RT/SWA KV (`108 MiB`) 100% in VRAM |
+| Speculative decode (`B=16` WMMA, `--mtp 15`) | **30.90 tok/s** (512-tok Python RB-Tree, `AL=4.73`) · **38.17 tok/s** (SSE) | **128/128 bit-exact** `dflashcheck` greedy parity; specialized 3-kernel software-pipelined WMMA trio (`16×32×64`, `16×64×64`, `16×64×128`) |
+| Prefill (`B=64` WMMA) | **397.7 tok/s** raw (`257–274 tok/s` end-to-end) | `42,199`-token prompt prefilled cleanly across 3×16K NVFP4 chunks |
+| 256K Long Context (`--ctx 262144`, tiered 16K NVFP4 KV) | **15.4 tok/s** (`64K`) · **11.4 tok/s** (`128K`) · **7.6 tok/s** (`260K`) | **100% verbatim NIAH passkey retrieval** (`OBSIDIAN-7492-FALCON`) at **42,199 tokens** (20× past SWA-2048) |
+| Zero-weight-edit `--abliterate` (GGUF control vector) | **51 unit refusal directions** (`1.32 MiB` VRAM, **0 weights modified**) | Supports `--abliterate [scale|path[:scale]]` + `--abliterate-clamped` (one-sided 0-KLD projection); live OpenAI SSE `reasoning_content` split verified |
+
 Full roofline analysis, active roadmap, and A/B experiment logs (including reverted regressions) are in [THEORY.md](THEORY.md), [ROADMAP.md](ROADMAP.md), and [ledger.jsonl](ledger.jsonl).
 
 ---
@@ -106,6 +118,10 @@ Subsequent `serve` / `generate` / `bench` runs automatically detect and load `qw
 ### 2. Start the OpenAI / `llama.cpp` API Server
 
 ```powershell
+# Muse Glimmer 1.5 30B NVFP4 + DFlash-2 (256K ctx + optional zero-weight-edit --abliterate)
+.\zig-out\bin\squid7800xt.exe serve models/muse-glimmer-1.5-nvfp4 --host 127.0.0.1 --port 8000 --ctx 262144 --mtp 15 --effort xhigh
+.\zig-out\bin\squid7800xt.exe serve models/muse-glimmer-1.5-nvfp4 --host 127.0.0.1 --port 8000 --ctx 262144 --mtp 15 --effort high --abliterate
+
 # Inkling-2-Mini (auto-detected)
 .\zig-out\bin\squid7800xt.exe serve models/inkling-2-mini --host 127.0.0.1 --port 8000 --ctx 65536 --mtp 7
 
@@ -126,6 +142,8 @@ Common flags:
 - `--effort off|low|high|xhigh` (Qwen4; `none`/`medium` also accepted) or `--effort none|low|medium|high` (Inkling) — default thinking effort
 - `--no-prefix-cache` — disable the host-RAM prefix cache (12-slot LRU pool on Qwen4, 3-slot on Inkling)
 - `--no-cache` / `--save-cache` — bypass or generate the Qwen4 `.squid` weight cache
+- `--abliterate [scale|path[:scale]]` / `--abliterate-clamped` — (Muse Glimmer 1.5) zero-weight-edit runtime refusal-direction orthogonalization using a GGUF control vector (defaults to `models/muse-glimmer-1.5-refusal/Muse-Glimmer-1.5-30B-refusal-direction.gguf`, `scale=1.0`); stock model untouched when omitted
+- `--prompt-file <path>` — read long prompts (up to 256K tokens) from a UTF-8 file for CLI `generate` / `bench`
 - `--vision` / `--no-vision` — preload Qwen4 Vision weights (`852 MiB` pinned DDR5, `0 MiB` VRAM) at startup or disable vision (default: auto-detected & lazy-loaded on first image)
 - `--image <path>` — attach one or more local images (PNG/JPEG/WebP/BMP) to `squid7800xt generate` (Qwen4)
 
@@ -192,7 +210,14 @@ src/
   qwen4_tokenizer.zig  # Zero-malloc Qwen4 tiktoken BPE tokenizer (248,320 vocab)
   qwen4_vision.zig     # Zero-dependency Win32 WIC image loader + 27L BF16 ViT + 16-slot encoded image cache
   qwen4_server.zig     # Zero-malloc Winsock2 OpenAI + llama.cpp server + Qwen4 XML tools & multimodal vision
-shaders/               # 51 GLSL 4.60 / SPIR-V 1.6 compute shaders + 2 shared headers (common.glsl, nvfp4_scale_search.glsl)
+  # Muse Glimmer 1.5 30B NVFP4 + DFlash-2 backend
+  muse_constants.zig   # Comptime-verified Muse Glimmer 1.5 (52L SWA/Global) & DFlash-2 (block_size=16) geometry
+  muse_weights.zig     # Native ModelOpt NVFP4 loader, fused QKVG & MLP Gate+Up, pinned-DDR5 embeddings, GGUF --abliterate loader
+  muse_dflash.zig      # DFlash-2 5-layer block-diffusion drafter + raw-logit bilinear candidate path selector + Coupled Gumbel-Max
+  muse_engine.zig      # Tiered 16K-chunk QAT NVFP4 Global KV (256K+), 3-kernel pipelined B=16 WMMA trio, zero-spill 8-Wave64 FlashAttention
+  muse_tokenizer.zig   # Zero-malloc o200k_base BPE tokenizer & Muse Glimmer 1.5 chat template (low/medium/high/xhigh)
+  muse_server.zig      # Zero-malloc Winsock2 OpenAI HTTP/SSE server with to=self reasoning_content split
+shaders/               # 58 GLSL 4.60 / SPIR-V 1.6 compute shaders + 2 shared headers (common.glsl, nvfp4_scale_search.glsl)
 THEORY.md              # RX 7800 XT roofline & memory-budget model
 ROADMAP.md             # Current baseline, completed tracks, and prioritized next steps
 ledger.jsonl           # Machine-readable experiment results (Exps 0-28)

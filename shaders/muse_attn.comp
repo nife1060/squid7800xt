@@ -1,0 +1,261 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+
+// Muse Glimmer 1.5 Zero-Spill Batch-Shared 8-Wave64 Split-K GQA-16 FlashAttention + Fused Sigmoid Gate!
+//   - Stage 0 (pc.stage == 0):
+//     Grid: (2 KV heads, 2 * ((B + 7) / 8), n_splits), Local: 512 threads (8 Wave64s).
+//     Each WG owns 1 KV head x 8 Q heads (1 Q head per Wave64!) x up to 8 batch tokens x 1 time split.
+//     All 8 Wave64s cooperatively load 8 contiguous KV tokens (512 B NVFP4 burst!) into LDS.
+//     CRITICAL: Uses compile-time unrolled 8-element VGPR arrays (and pure scalar fast path for B==1)
+//     so RDNA 3 keeps 100% of Q/O/m/l state in VGPRs (ZERO private scratch VRAM spill!).
+//   - Stage 1 (pc.stage == 1): Merge Split-K partials + FUSED `* sigmoid(gate_proj)` -> F16 [B, 4096]!
+//     Grid: (32 Q heads, B tokens, 1), Local: 512 threads (first 128 active).
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;         // [B, 32, 128] F32 (already pre-scaled by 3.87/sqrt(128)!)
+    uint64_t k_or_tbl_addr;  // SWA: k_ring [2, 2112, 128] U16; Global: chunk_table [max_chunks] U64
+    uint64_t v_ring_addr;    // SWA: v_ring [2, 2112, 128] U16; Global: unused
+    uint64_t split_buf_addr; // [B, 32, n_splits, 132] F32 (o[128], m, l, pad, pad)
+    uint64_t qkvg_addr;      // stage 1: [B, 8704] F32 (reads gate at offset 4608 + h*128)
+    uint64_t out_h_addr;     // stage 1: [B, 4096] F16 (attn_out * sigmoid(gate))
+    uint64_t d_pos_addr;     // [1] I32 (base pos of token b=0)
+    uint B;
+    uint n_splits;           // 1..32
+    uint is_global;          // 0 = SWA-2048 BF16, 1 = Global Tiered NVFP4
+    uint stage;              // 0 = split attention, 1 = merge + sigmoid gate
+} pc;
+
+const uint M_HEADS = 32u;
+const uint M_KV_HEADS = 2u;
+const uint M_HDIM = 128u;
+const uint M_GQA = 16u;
+const uint M_SWA_WIN = 2048u;
+const uint M_SWA_CAP = 2112u;
+const uint M_QKVG_DIM = 8704u;
+const uint M_OFF_GATE = 4608u;
+const uint M_SPLIT_STRIDE = 132u;
+const uint M_CHUNK_SHIFT = 14u;
+const uint M_CHUNK_MASK = 16383u;
+const uint M_CHUNK_DATA_BYTES = 2097152u;
+const uint M_CHUNK_SCALE_BYTES = 262144u;
+
+shared vec2 s_k[8][64];
+shared vec2 s_v[8][64];
+shared float s_e4m3_lut[256];
+
+void load_kv_token_to_lds(uint slot_in_tile, uint t, uint kvh, uint lane) {
+    if (pc.is_global == 0u) {
+        uint ring_slot = t % M_SWA_CAP;
+        uint64_t off = (uint64_t(kvh) * uint64_t(M_SWA_CAP) + uint64_t(ring_slot)) * uint64_t(M_HDIM) * 2ul;
+        uint kr = U32Buf(pc.k_or_tbl_addr + off).data[lane];
+        uint vr = U32Buf(pc.v_ring_addr + off).data[lane];
+        s_k[slot_in_tile][lane] = vec2(uintBitsToFloat((kr & 0xFFFFu) << 16u), uintBitsToFloat(kr & 0xFFFF0000u));
+        s_v[slot_in_tile][lane] = vec2(uintBitsToFloat((vr & 0xFFFFu) << 16u), uintBitsToFloat(vr & 0xFFFF0000u));
+    } else {
+        uint chunk_idx = t >> M_CHUNK_SHIFT;
+        uint cslot = t & M_CHUNK_MASK;
+        uint64_t cbase = U64Buf(pc.k_or_tbl_addr).data[chunk_idx];
+        uint64_t hslot = uint64_t(kvh) * 16384ul + uint64_t(cslot);
+
+        uint blk = lane >> 3u;
+        uint k_byte = uint(U8Buf(cbase + hslot * 64ul).data[lane]);
+        float k_sc  = s_e4m3_lut[uint(U8Buf(cbase + uint64_t(M_CHUNK_DATA_BYTES) + hslot * 8ul).data[blk])];
+        s_k[slot_in_tile][lane] = vec2(float(E2M1_LUT[k_byte & 0xFu]), float(E2M1_LUT[(k_byte >> 4u) & 0xFu])) * k_sc;
+
+        uint64_t vbase = cbase + uint64_t(M_CHUNK_DATA_BYTES + M_CHUNK_SCALE_BYTES);
+        uint v_byte = uint(U8Buf(vbase + hslot * 64ul).data[lane]);
+        float v_sc  = s_e4m3_lut[uint(U8Buf(vbase + uint64_t(M_CHUNK_DATA_BYTES) + hslot * 8ul).data[blk])];
+        s_v[slot_in_tile][lane] = vec2(float(E2M1_LUT[v_byte & 0xFu]), float(E2M1_LUT[(v_byte >> 4u) & 0xFu])) * v_sc;
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..511
+
+    if (pc.stage == 1u) {
+        if (tid >= 128u) return;
+        uint h = gl_WorkGroupID.x;
+        uint b = gl_WorkGroupID.y;
+        if (h >= M_HEADS || b >= pc.B) return;
+
+        F32Buf sbuf = F32Buf(pc.split_buf_addr);
+        uint base_hb = (b * M_HEADS + h) * pc.n_splits;
+
+        float m_all = -1e30;
+        for (uint sp = 0u; sp < pc.n_splits; ++sp) {
+            m_all = max(m_all, sbuf.data[(base_hb + sp) * M_SPLIT_STRIDE + 128u]);
+        }
+
+        float l_all = 0.0;
+        float o_all = 0.0;
+        for (uint sp = 0u; sp < pc.n_splits; ++sp) {
+            uint off = (base_hb + sp) * M_SPLIT_STRIDE;
+            float l_sp = sbuf.data[off + 129u];
+            if (l_sp > 0.0) {
+                float w = exp(sbuf.data[off + 128u] - m_all);
+                l_all = fma(l_sp, w, l_all);
+                o_all = fma(sbuf.data[off + tid], w, o_all);
+            }
+        }
+
+        float attn_v = (l_all > 0.0) ? (o_all / l_all) : 0.0;
+        float g_raw = F32Buf(pc.qkvg_addr).data[b * M_QKVG_DIM + M_OFF_GATE + h * M_HDIM + tid];
+        float gated = attn_v * fast_sigmoid(g_raw);
+        F16Buf(pc.out_h_addr).data[b * (M_HEADS * M_HDIM) + h * M_HDIM + tid] = float16_t(gated);
+        return;
+    }
+
+    // ---- Stage 0: Zero-Spill Batch-Shared 8-Wave64 Split-K GQA-16 FlashAttention ----
+    // Grid: (2 KV heads, 2 * ((B + 7) / 8), n_splits)
+    uint kvh    = gl_WorkGroupID.x;      // 0 or 1
+    uint q_half = gl_WorkGroupID.y & 1u; // 0 -> Q heads 0..7, 1 -> Q heads 8..15
+    uint b_base = (gl_WorkGroupID.y >> 1u) * 8u;
+    uint sp     = gl_WorkGroupID.z;
+    if (kvh >= M_KV_HEADS || b_base >= pc.B || sp >= pc.n_splits) return;
+
+    uint b_len = min(8u, pc.B - b_base);
+    uint sg    = tid >> 6u;  // 0..7 (1 Q head per Wave64!)
+    uint lane  = tid & 63u;  // 0..63
+    uint qh    = kvh * M_GQA + q_half * 8u + sg;
+
+    if (pc.is_global != 0u) {
+        if (tid < 256u) s_e4m3_lut[tid] = decode_e4m3(tid);
+        barrier();
+    }
+
+    uint base_pos = uint(I32Buf(pc.d_pos_addr).data[0]);
+    uint first_q_pos = base_pos + b_base;
+    uint last_q_pos  = first_q_pos + b_len - 1u;
+    uint t_lo = (pc.is_global != 0u) ? 0u : ((first_q_pos + 1u > M_SWA_WIN) ? (first_q_pos + 1u - M_SWA_WIN) : 0u);
+    uint t_hi = last_q_pos + 1u;
+    uint visible = (t_hi > t_lo) ? (t_hi - t_lo) : 0u;
+
+    uint chunk = (visible + pc.n_splits - 1u) / pc.n_splits;
+    uint t_beg = t_lo + min(sp * chunk, visible);
+    uint t_end = t_lo + min((sp + 1u) * chunk, visible);
+
+    F32Buf sbuf = F32Buf(pc.split_buf_addr);
+    if (t_beg >= t_end) {
+        if (lane == 0u) {
+            for (uint bi = 0u; bi < b_len; ++bi) {
+                uint off = (((b_base + bi) * M_HEADS + qh) * pc.n_splits + sp) * M_SPLIT_STRIDE;
+                sbuf.data[off + 128u] = -1e30;
+                sbuf.data[off + 129u] = 0.0;
+            }
+        }
+        return;
+    }
+
+    F32Buf qbuf = F32Buf(pc.q_addr);
+
+    // ---- Ultra-lean pure-scalar fast path for B == 1 (only 6 VGPRs!) ----
+    if (pc.B == 1u) {
+        uint qoff = qh * M_HDIM + lane * 2u;
+        vec2 q0 = vec2(qbuf.data[qoff], qbuf.data[qoff + 1u]);
+        float m0 = -1e30;
+        float l0 = 0.0;
+        vec2 o0 = vec2(0.0);
+
+        for (uint t0 = t_beg; t0 < t_end; t0 += 8u) {
+            uint n8 = min(8u, t_end - t0);
+            if (sg < n8) load_kv_token_to_lds(sg, t0 + sg, kvh, lane);
+            barrier();
+            for (uint sub = 0u; sub < n8; ++sub) {
+                float sc = subgroupAdd(dot(q0, s_k[sub][lane]));
+                float mn = max(m0, sc);
+                float a = exp(m0 - mn);
+                float p = exp(sc - mn);
+                l0 = fma(l0, a, p);
+                o0 = fma(o0, vec2(a), s_v[sub][lane] * p);
+                m0 = mn;
+            }
+            barrier();
+        }
+        uint off = (qh * pc.n_splits + sp) * M_SPLIT_STRIDE;
+        sbuf.data[off + lane * 2u]      = o0.x;
+        sbuf.data[off + lane * 2u + 1u] = o0.y;
+        if (lane == 0u) {
+            sbuf.data[off + 128u] = m0;
+            sbuf.data[off + 129u] = l0;
+        }
+        return;
+    }
+
+    // ---- Zero-Spill Compile-Time Unrolled 8-Token Batch Path (48 VGPRs exact!) ----
+    vec2 qv[8];
+    float mv[8];
+    float lv[8];
+    vec2 ov[8];
+    [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+        if (bi < b_len) {
+            uint qoff = ((b_base + bi) * M_HEADS + qh) * M_HDIM + lane * 2u;
+            qv[bi] = vec2(qbuf.data[qoff], qbuf.data[qoff + 1u]);
+        } else {
+            qv[bi] = vec2(0.0);
+        }
+        mv[bi] = -1e30;
+        lv[bi] = 0.0;
+        ov[bi] = vec2(0.0);
+    }
+
+    uint swa_all_lo = (pc.is_global != 0u) ? 0u : ((last_q_pos + 1u > M_SWA_WIN) ? (last_q_pos + 1u - M_SWA_WIN) : 0u);
+
+    for (uint t0 = t_beg; t0 < t_end; t0 += 8u) {
+        uint n8 = min(8u, t_end - t0);
+        if (sg < n8) load_kv_token_to_lds(sg, t0 + sg, kvh, lane);
+        barrier();
+
+        bool all_valid_tile = (t0 >= swa_all_lo) && ((t0 + n8 - 1u) <= first_q_pos);
+        if (all_valid_tile) {
+            for (uint sub = 0u; sub < n8; ++sub) {
+                vec2 kv = s_k[sub][lane];
+                vec2 vv = s_v[sub][lane];
+                [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+                    float sc = subgroupAdd(dot(qv[bi], kv));
+                    float mn = max(mv[bi], sc);
+                    float a = exp(mv[bi] - mn);
+                    float p = exp(sc - mn);
+                    lv[bi] = fma(lv[bi], a, p);
+                    ov[bi] = fma(ov[bi], vec2(a), vv * p);
+                    mv[bi] = mn;
+                }
+            }
+        } else {
+            for (uint sub = 0u; sub < n8; ++sub) {
+                uint t_cur = t0 + sub;
+                vec2 kv = s_k[sub][lane];
+                vec2 vv = s_v[sub][lane];
+                [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+                    uint qpos_b = first_q_pos + bi;
+                    uint t_lo_b = (pc.is_global != 0u) ? 0u : ((qpos_b + 1u > M_SWA_WIN) ? (qpos_b + 1u - M_SWA_WIN) : 0u);
+                    if (bi < b_len && t_cur >= t_lo_b && t_cur <= qpos_b) {
+                        float sc = subgroupAdd(dot(qv[bi], kv));
+                        float mn = max(mv[bi], sc);
+                        float a = exp(mv[bi] - mn);
+                        float p = exp(sc - mn);
+                        lv[bi] = fma(lv[bi], a, p);
+                        ov[bi] = fma(ov[bi], vec2(a), vv * p);
+                        mv[bi] = mn;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+        if (bi < b_len) {
+            uint off = (((b_base + bi) * M_HEADS + qh) * pc.n_splits + sp) * M_SPLIT_STRIDE;
+            sbuf.data[off + lane * 2u]      = ov[bi].x;
+            sbuf.data[off + lane * 2u + 1u] = ov[bi].y;
+            if (lane == 0u) {
+                sbuf.data[off + 128u] = mv[bi];
+                sbuf.data[off + 129u] = lv[bi];
+            }
+        }
+    }
+}
