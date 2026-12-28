@@ -265,7 +265,7 @@ pub const MuseModelWeights = struct {
                 @as(f64, @floatFromInt(probe_vram)) / (1024.0 * 1024.0 * 1024.0),
             });
         }
-        const headroom: u64 = 128 * 1024 * 1024; // Safe WDDM GPUVM headroom (leaves >=128 MiB VRAM for page tables)
+        const headroom: u64 = 160 * 1024 * 1024; // Safe WDDM GPUVM headroom (leaves >=160 MiB VRAM for page tables)
         // Target RT (80.4 MiB SWA BF16 KV + 22 MiB aliased activations = 103 MiB -> 108 MiB slab)
         // + optional DFlash hot activations + sel_hproj (28 MiB; DFlash KV & weights stay in DDR5!)
         const rt_reserve: u64 = if (self.reserve_dflash_rt) (136 * 1024 * 1024) else (108 * 1024 * 1024);

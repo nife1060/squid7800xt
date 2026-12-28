@@ -643,6 +643,7 @@ pub fn main() void {
             var meng: muse_engine.MuseEngine = .{};
             meng.init(&ctx, &mw, mdf_ptr, ctx_len);
             meng.sample_params = .{ .temperature = temperature, .seed = seed };
+            meng.prefix_cache_enabled = !no_prefix_cache;
             defer meng.deinit();
 
             if (std.mem.eql(u8, subcmd, "serve")) {

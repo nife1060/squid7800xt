@@ -180,12 +180,14 @@ void main() {
         // a2 = residual [B, 6656] F32 (updated in-place!)
         // a3 = optional next_in_norm_w [6656] F32 (if != 0, ALSO computes next RMSNorm -> a4 F16 in one pass? Keep separate if ablate active)
         // a4 = optional ablate_dir [6656] F32 (unit vector v; applied after residual add when != 0 and f0 != 0)
-        // a5 = optional aux_h_dst [B, 5 * 6656] F16 (taps post-residual hidden state for DFlash2!)
+        // a5 = optional aux_h_dst [B_max, 5 * 6656] F16 (taps post-residual hidden state for DFlash2!)
+        // a6 = optional d_aux_row_addr [1] I32 (adds dynamic row offset to b when writing aux_h in B=1!)
         // p0 = B
         // p1 = (tap_slot & 7u) | (ablate_clamped ? 8u : 0u)
         // f0 = ablate_scale
         uint b = gl_WorkGroupID.x;
         if (b >= pc.p0) return;
+        uint aux_b = b + ((pc.a6 != 0ul) ? uint(I32Buf(pc.a6).data[0]) : 0u);
 
         uint64_t row_off4 = uint64_t(b) * uint64_t(M_HIDDEN) * 4ul;
         F32Buf sub = F32Buf(pc.a0 + row_off4);
@@ -209,7 +211,7 @@ void main() {
                 res.data[d] = h;
                 if (pc.a5 != 0ul) {
                     uint tap_slot = pc.p1 & 7u;
-                    uint64_t aux_off = (uint64_t(b) * 5ul + uint64_t(tap_slot)) * uint64_t(M_HIDDEN) * 2ul;
+                    uint64_t aux_off = (uint64_t(aux_b) * 5ul + uint64_t(tap_slot)) * uint64_t(M_HIDDEN) * 2ul;
                     F16Buf(pc.a5 + aux_off).data[d] = float16_t(h);
                 }
             }

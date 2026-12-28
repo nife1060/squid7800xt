@@ -60,12 +60,14 @@ pub const SampleParams = struct {
 
 pub const GenerateStats = struct {
     prompt_tokens: u32 = 0,
+    cached_tokens: u32 = 0,
     generated_tokens: u32 = 0,
     prefill_ms: f64 = 0.0,
     decode_ms: f64 = 0.0,
     total_drafts: u32 = 0,
     total_accepted: u32 = 0,
     spec_steps: u32 = 0,
+    b1_steps: u32 = 0,
     lookup_steps: u32 = 0,
 };
 
@@ -73,7 +75,7 @@ const MuseControl = extern struct {
     pos: i32 = 0,
     ctx_pos: i32 = 0,
     ctx_count: i32 = 0,
-    pad0: i32 = 0,
+    aux_row: i32 = 0,
     tokens: [64]i32 = @splat(0),
     out_tokens: [16]i32 = @splat(0),
     inv_temp: f32 = 0.0,
@@ -99,6 +101,14 @@ pub const MuseEngine = struct {
     // SWA-2048 (+64 guard) BF16 ring caches for 39 sliding layers (80.4 MiB)
     swa_k: [mc.swa_layer_count]u64 = @splat(0),
     swa_v: [mc.swa_layer_count]u64 = @splat(0),
+    swa_k_alloc: [mc.swa_layer_count]vram_arena.Allocation = @splat(.{}),
+    swa_v_alloc: [mc.swa_layer_count]vram_arena.Allocation = @splat(.{}),
+
+    // Plain CPU-RAM prefill-end snapshots of SWA-2048 rings (80.4 MiB) + DFlash-2 ring (41.25 MiB)
+    // (0 Vulkan / 0 GPUVM memory! Transferred via a tiny 8.5 MiB staging buffer in ~4 ms!)
+    swa_snap_host: []u8 = &.{},
+    dflash_snap_host: []u8 = &.{},
+    snap_stage_buf: vk.GpuBuffer = .{},
 
     // Tiered 16K-chunk Global NVFP4 KV page tables for 13 global layers
     chunk_tables_buf: vk.GpuBuffer = .{}, // [13][64] u64 in ReBAR VRAM
@@ -148,9 +158,17 @@ pub const MuseEngine = struct {
     cmd_ctx_b16: vk.VkCommandBuffer = null,
     cmd_ctx_b64: vk.VkCommandBuffer = null,
 
-    // Rolling token history for O(1) prompt n-gram lookup
+    // Rolling token history + Live KV Prefix Cache + Prefill Snapshot metadata
     history: []i32 = &.{},
     history_len: usize = 0,
+    live_tokens: []i32 = &.{},
+    live_len: usize = 0,
+    max_written_pos: usize = 0,
+    snap_tokens: []i32 = &.{},
+    snap_len: usize = 0,
+    global_valid_from_snap: usize = 0,
+    prefix_cache_enabled: bool = true,
+    adaptive_spec: bool = true,
     pos: i32 = 0,
     dflash_ctx_pos: i32 = 0,
     tap_after_layer: bool = false,
@@ -172,6 +190,19 @@ pub const MuseEngine = struct {
         // Add +64 guard slots so B=16/B=64 never overflows chunk boundary at ctx_len
         const cap_with_guard = self.ctx_len + 64;
         self.n_chunks = @min((cap_with_guard + mc.kv_chunk_tokens - 1) / mc.kv_chunk_tokens, mc.kv_max_chunks);
+
+        // Allocate tiny control + snapshot staging buffers FIRST (before arenas fill VRAM/GPUVM)!
+        self.ctrl_buf = ctx.create_host_buffer(@sizeOf(MuseControl), true, true);
+        self.ctrl = @ptrCast(@alignCast(self.ctrl_buf.mapped.?));
+        self.ctrl.* = .{};
+
+        const total_swa_snap_bytes: usize = @intCast(@as(u64, mc.swa_layer_count) * 2 * mc.swa_kv_layer_half_bytes);
+        self.swa_snap_host = tiger.alloc_host_zeroed(u8, total_swa_snap_bytes);
+        if (self.dflash) |df| {
+            self.dflash_snap_host = tiger.alloc_host_zeroed(u8, @intCast(df.kv_buf.size));
+        }
+        // 4 layers (8 halves = 8.25 MiB) staging buffer for ~4 ms GPU<->CPU SWA snapshot transfers!
+        self.snap_stage_buf = ctx.create_host_buffer(8 * mc.swa_kv_layer_half_bytes, true, true);
 
         // 1. Runtime activations (22 MiB) FIRST, then SWA-2048 BF16 ring per-layer (39 x 2.06 MiB = 80.4 MiB)
         // so hot activations ALWAYS stay 100% in VRAM even when WDDM dynamically tightens VRAM budget!
@@ -199,8 +230,10 @@ pub const MuseEngine = struct {
         self.lm_blk_idx = self.rt_arena.alloc_addr(16 * 512 * 4);
 
         for (0..mc.swa_layer_count) |si| {
-            self.swa_k[si] = self.rt_arena.alloc_addr(mc.swa_kv_layer_half_bytes);
-            self.swa_v[si] = self.rt_arena.alloc_addr(mc.swa_kv_layer_half_bytes);
+            self.swa_k_alloc[si] = self.rt_arena.alloc(mc.swa_kv_layer_half_bytes);
+            self.swa_v_alloc[si] = self.rt_arena.alloc(mc.swa_kv_layer_half_bytes);
+            self.swa_k[si] = self.swa_k_alloc[si].addr;
+            self.swa_v[si] = self.swa_v_alloc[si].addr;
         }
 
         // 2. Tiered 16K-chunk Global NVFP4 KV Cache:
@@ -241,11 +274,9 @@ pub const MuseEngine = struct {
             }
         }
 
-        self.ctrl_buf = ctx.create_host_buffer(@sizeOf(MuseControl), true, true);
-        self.ctrl = @ptrCast(@alignCast(self.ctrl_buf.mapped.?));
-        self.ctrl.* = .{};
-
         self.history = tiger.alloc_host_zeroed(i32, self.ctx_len + 256);
+        self.live_tokens = tiger.alloc_host_zeroed(i32, self.ctx_len + 256);
+        self.snap_tokens = tiger.alloc_host_zeroed(i32, self.ctx_len + 256);
 
         // 3. Create Compute Pipelines
         self.linear_nvfp4 = kernels.SpecPipeSet.create(ctx, @sizeOf(kernels.LinearPC), spv_linear_nvfp4, 64, &.{ 1, 2, 4, 8 });
@@ -311,11 +342,16 @@ pub const MuseEngine = struct {
         if (self.lm_head_b4.pipe != vk.VK_NULL_HANDLE) self.ctx.vkDestroyPipeline(self.ctx.device, self.lm_head_b4.pipe, null);
         if (self.lm_head_b8.pipe != vk.VK_NULL_HANDLE) self.ctx.vkDestroyPipeline(self.ctx.device, self.lm_head_b8.pipe, null);
         if (self.lm_head_b1.layout != vk.VK_NULL_HANDLE) self.ctx.vkDestroyPipelineLayout(self.ctx.device, self.lm_head_b1.layout, null);
+        if (self.snap_stage_buf.buffer != vk.VK_NULL_HANDLE) self.ctx.destroy_buffer(&self.snap_stage_buf);
+        if (self.swa_snap_host.len > 0) tiger.free_host_slice(u8, self.swa_snap_host);
+        if (self.dflash_snap_host.len > 0) tiger.free_host_slice(u8, self.dflash_snap_host);
         self.ctx.destroy_buffer(&self.chunk_tables_buf);
         self.ctx.destroy_buffer(&self.ctrl_buf);
         self.kv_arena.deinit();
         self.rt_arena.deinit();
         if (self.history.len > 0) tiger.free_host_slice(i32, self.history);
+        if (self.live_tokens.len > 0) tiger.free_host_slice(i32, self.live_tokens);
+        if (self.snap_tokens.len > 0) tiger.free_host_slice(i32, self.snap_tokens);
         self.* = .{};
     }
 
@@ -404,6 +440,64 @@ pub const MuseEngine = struct {
         }
     }
 
+    fn transfer_swa_snapshot(self: *const MuseEngine, is_save: bool) void {
+        const half_sz: usize = @intCast(mc.swa_kv_layer_half_bytes);
+        const stage_ptr = self.snap_stage_buf.mapped.?;
+        const bi: vk.VkCommandBufferBeginInfo = .{ .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+
+        var si: usize = 0;
+        while (si < mc.swa_layer_count) {
+            const batch_end = @min(si + 4, mc.swa_layer_count);
+            const batch_layers = batch_end - si;
+            const host_off = si * 2 * half_sz;
+            const batch_bytes = batch_layers * 2 * half_sz;
+
+            if (!is_save) {
+                @memcpy(stage_ptr[0..batch_bytes], self.swa_snap_host[host_off .. host_off + batch_bytes]);
+            }
+
+            tiger.assert_vk(self.ctx.vkResetCommandBuffer(self.ctx.imm_cmd, 0));
+            tiger.assert_vk(self.ctx.vkBeginCommandBuffer(self.ctx.imm_cmd, &bi));
+            var st_off: u64 = 0;
+            var li = si;
+            while (li < batch_end) : (li += 1) {
+                const ka = self.swa_k_alloc[li];
+                const va = self.swa_v_alloc[li];
+                if (is_save) {
+                    const rk = [_]vk.VkBufferCopy{.{ .srcOffset = ka.offset, .dstOffset = st_off, .size = mc.swa_kv_layer_half_bytes }};
+                    self.ctx.vkCmdCopyBuffer(self.ctx.imm_cmd, ka.buffer, self.snap_stage_buf.buffer, 1, &rk);
+                    st_off += mc.swa_kv_layer_half_bytes;
+                    const rv = [_]vk.VkBufferCopy{.{ .srcOffset = va.offset, .dstOffset = st_off, .size = mc.swa_kv_layer_half_bytes }};
+                    self.ctx.vkCmdCopyBuffer(self.ctx.imm_cmd, va.buffer, self.snap_stage_buf.buffer, 1, &rv);
+                    st_off += mc.swa_kv_layer_half_bytes;
+                } else {
+                    const rk = [_]vk.VkBufferCopy{.{ .srcOffset = st_off, .dstOffset = ka.offset, .size = mc.swa_kv_layer_half_bytes }};
+                    self.ctx.vkCmdCopyBuffer(self.ctx.imm_cmd, self.snap_stage_buf.buffer, ka.buffer, 1, &rk);
+                    st_off += mc.swa_kv_layer_half_bytes;
+                    const rv = [_]vk.VkBufferCopy{.{ .srcOffset = st_off, .dstOffset = va.offset, .size = mc.swa_kv_layer_half_bytes }};
+                    self.ctx.vkCmdCopyBuffer(self.ctx.imm_cmd, self.snap_stage_buf.buffer, va.buffer, 1, &rv);
+                    st_off += mc.swa_kv_layer_half_bytes;
+                }
+            }
+            tiger.assert_vk(self.ctx.vkEndCommandBuffer(self.ctx.imm_cmd));
+            self.ctx.submit_and_wait(self.ctx.imm_cmd);
+
+            if (is_save) {
+                @memcpy(self.swa_snap_host[host_off .. host_off + batch_bytes], stage_ptr[0..batch_bytes]);
+            }
+            si = batch_end;
+        }
+
+        if (self.dflash) |df| {
+            const df_bytes: usize = @intCast(df.kv_buf.size);
+            if (is_save) {
+                @memcpy(self.dflash_snap_host[0..df_bytes], df.kv_buf.mapped.?[0..df_bytes]);
+            } else {
+                @memcpy(df.kv_buf.mapped.?[0..df_bytes], self.dflash_snap_host[0..df_bytes]);
+            }
+        }
+    }
+
     fn record_ctx_append(self: *const MuseEngine, df: *const muse_dflash.MuseDFlash2, cmd: vk.VkCommandBuffer, B: u32) void {
         const bi: vk.VkCommandBufferBeginInfo = .{};
         tiger.assert_vk(self.ctx.vkResetCommandBuffer(cmd, 0));
@@ -420,6 +514,7 @@ pub const MuseEngine = struct {
         tiger.assert_vk(self.ctx.vkBeginCommandBuffer(cmd, &bi));
 
         const d_pos = self.ctrl_buf.address + @offsetOf(MuseControl, "pos");
+        const d_aux_row = self.ctrl_buf.address + @offsetOf(MuseControl, "aux_row");
         const d_toks = self.ctrl_buf.address + @offsetOf(MuseControl, "tokens");
         const d_out_toks = self.ctrl_buf.address + @offsetOf(MuseControl, "out_tokens");
         const d_sample = self.ctrl_buf.address + @offsetOf(MuseControl, "inv_temp");
@@ -611,7 +706,7 @@ pub const MuseEngine = struct {
                 .a3 = 0,
                 .a4 = abl_addr,
                 .a5 = aux_dst,
-                .a6 = 0,
+                .a6 = if (B == 1 and aux_dst != 0) d_aux_row else 0,
                 .p0 = B,
                 .p1 = flags,
                 .f0 = abl_scale,
@@ -671,28 +766,31 @@ pub const MuseEngine = struct {
         self.pos = 0;
         self.dflash_ctx_pos = 0;
         self.history_len = 0;
+        self.live_len = 0;
+        self.max_written_pos = 0;
+    }
+
+    pub fn invalidate_prefix_cache(self: *MuseEngine) void {
+        self.reset_state();
+        self.snap_len = 0;
+        self.global_valid_from_snap = 0;
     }
 
     fn sync_sample_cfg(self: *MuseEngine) void {
         self.ctrl.inv_temp = if (self.sample_params.temperature > 1e-6) (1.0 / self.sample_params.temperature) else 0.0;
         self.ctrl.seed_lo = self.sample_params.seed;
         self.ctrl.seed_hi = 0;
+        self.ctrl.aux_row = 0;
     }
 
     fn push_dflash_ctx(self: *MuseEngine, start_pos: i32, count: u32) void {
         if (self.dflash == null or count == 0) return;
         self.ctrl.ctx_pos = start_pos;
         self.ctrl.ctx_count = @intCast(count);
-        const cmd = if (count == 64)
-            self.cmd_ctx_b64
-        else if (count > 8)
-            self.cmd_ctx_b16
-        else if (count > 4)
-            self.cmd_ctx_b8
-        else if (count > 1)
-            self.cmd_ctx_b4
-        else
-            self.cmd_ctx_b1;
+        // CRITICAL: DFlash-2 fc (125 MiB) + 5x(k_proj,v_proj) (38 MiB) live in DDR5!
+        // Always use PCIe-coalesced K_TILE=128 WMMA (cmd_ctx_b16 / cmd_ctx_b64) instead of slow B=1/4/8 GEMV!
+        // (muse_dflash.comp mode 0 & mode 2 mask writes to b < ctx_count so unused rows are harmless!)
+        const cmd = if (count > 16) self.cmd_ctx_b64 else self.cmd_ctx_b16;
         self.ctx.submit_and_wait(cmd);
         self.dflash_ctx_pos = start_pos + @as(i32, @intCast(count));
     }
@@ -702,6 +800,21 @@ pub const MuseEngine = struct {
             self.history[self.history_len] = tok;
             self.history_len += 1;
         }
+    }
+
+    fn record_live_token(self: *MuseEngine, pos_idx: usize, tok: i32) void {
+        if (pos_idx < self.live_tokens.len) {
+            self.live_tokens[pos_idx] = tok;
+            if (pos_idx + 1 > self.live_len) self.live_len = pos_idx + 1;
+        }
+        if (pos_idx + 1 > self.max_written_pos) self.max_written_pos = pos_idx + 1;
+        if (pos_idx < self.global_valid_from_snap and self.snap_tokens[pos_idx] != tok) {
+            self.global_valid_from_snap = pos_idx;
+        }
+    }
+
+    fn record_written_extent(self: *MuseEngine, end_pos: usize) void {
+        if (end_pos > self.max_written_pos) self.max_written_pos = end_pos;
     }
 
     /// O(1)-style short-suffix prompt/output n-gram drafter (returns >0 draft tokens on exact 4-gram match).
@@ -730,12 +843,66 @@ pub const MuseEngine = struct {
         return 0;
     }
 
-    pub fn prefill(self: *MuseEngine, prompt_ids: []const i32) i32 {
+    pub fn prefill_cached(self: *MuseEngine, prompt_ids: []const i32, out_cached: ?*u32) i32 {
         tiger.assert(prompt_ids.len > 0 and prompt_ids.len <= self.ctx_len);
-        self.reset_state();
         self.sync_sample_cfg();
 
-        var i: usize = 0;
+        const guard_margin: usize = 48; // <= 64-slot SWA/DFlash guard ring margin
+        var keep_len: usize = 0;
+        var use_snap = false;
+
+        if (self.prefix_cache_enabled and prompt_ids.len > 1) {
+            const max_reuse = prompt_ids.len - 1; // always run final prompt token through LM head!
+
+            // 1. Check live KV prefix match (exact continuation or small <=48-tok rollback)
+            var lcp_live: usize = 0;
+            const live_lim = @min(max_reuse, self.live_len);
+            while (lcp_live < live_lim and self.live_tokens[lcp_live] == prompt_ids[lcp_live]) : (lcp_live += 1) {}
+            const live_df_ok = (self.dflash == null) or (@as(usize, @intCast(@max(self.dflash_ctx_pos, 0))) >= lcp_live);
+            const live_ok = (lcp_live > 0) and (self.max_written_pos <= lcp_live + guard_margin) and live_df_ok;
+            const live_keep: usize = if (live_ok) lcp_live else 0;
+
+            // 2. Check prefill-end SWA+DFlash snapshot (handles reasoning-stripped multi-turn OpenCode chats!)
+            var lcp_snap: usize = 0;
+            const snap_lim = @min(max_reuse, @min(self.snap_len, self.global_valid_from_snap));
+            while (lcp_snap < snap_lim and self.snap_tokens[lcp_snap] == prompt_ids[lcp_snap]) : (lcp_snap += 1) {}
+            const snap_ok = (lcp_snap > 0) and (self.snap_len <= lcp_snap + guard_margin);
+            const snap_keep: usize = if (snap_ok) lcp_snap else 0;
+
+            if (snap_keep > live_keep) {
+                keep_len = snap_keep;
+                use_snap = true;
+            } else if (live_keep > 0) {
+                keep_len = live_keep;
+            }
+        }
+
+        if (use_snap) {
+            self.transfer_swa_snapshot(false);
+            self.pos = @intCast(keep_len);
+            self.dflash_ctx_pos = @intCast(keep_len);
+            self.live_len = keep_len;
+            self.max_written_pos = self.snap_len;
+            @memcpy(self.live_tokens[0..keep_len], self.snap_tokens[0..keep_len]);
+            @memcpy(self.history[0..keep_len], self.snap_tokens[0..keep_len]);
+            self.history_len = keep_len;
+        } else if (keep_len > 0) {
+            self.pos = @intCast(keep_len);
+            self.live_len = keep_len;
+            @memcpy(self.history[0..keep_len], self.live_tokens[0..keep_len]);
+            self.history_len = keep_len;
+        } else {
+            self.reset_state();
+        }
+        if (out_cached) |c| c.* = @intCast(keep_len);
+
+        // Only populate DFlash-2's 2048-token sliding ring for the last 2112 prompt tokens!
+        const df_start_pos: usize = if (prompt_ids.len > mc.swa_ring_cap) (prompt_ids.len - mc.swa_ring_cap) else 0;
+
+        var i: usize = keep_len;
+        var next_tok: i32 = 0;
+        var got_last = false;
+
         // 1. High-throughput B=64 RDNA 3 WMMA chunks (leaving >= 1 final token for LM head!)
         while (i + 64 < prompt_ids.len) {
             self.ctrl.pos = self.pos;
@@ -743,57 +910,80 @@ pub const MuseEngine = struct {
                 const t = prompt_ids[i + k];
                 self.ctrl.tokens[k] = t;
                 self.record_history(t);
+                self.record_live_token(i + k, t);
             }
             self.ctx.submit_and_wait(self.cmd_b64);
-            self.push_dflash_ctx(self.pos, 64);
+            if (i + 64 > df_start_pos) self.push_dflash_ctx(self.pos, 64);
             self.pos += 64;
             i += 64;
         }
 
         // 2. Remaining tail in B=16 WMMA / B=4 / B=1 chunks; final token yields first generated token!
-        while (i + 16 <= prompt_ids.len) {
+        while (!got_last and i + 16 <= prompt_ids.len) {
             const is_last = (i + 16 == prompt_ids.len);
             self.ctrl.pos = self.pos;
             for (0..16) |k| {
                 const t = prompt_ids[i + k];
                 self.ctrl.tokens[k] = t;
                 self.record_history(t);
+                self.record_live_token(i + k, t);
             }
             self.ctx.submit_and_wait(self.cmd_b16);
-            self.push_dflash_ctx(self.pos, 16);
+            if (i + 16 > df_start_pos) self.push_dflash_ctx(self.pos, 16);
             self.pos += 16;
             i += 16;
-            if (is_last) return self.ctrl.out_tokens[15];
+            if (is_last) {
+                next_tok = self.ctrl.out_tokens[15];
+                got_last = true;
+            }
         }
 
-        while (i + 4 <= prompt_ids.len) {
+        while (!got_last and i + 4 <= prompt_ids.len) {
             const is_last = (i + 4 == prompt_ids.len);
             self.ctrl.pos = self.pos;
             for (0..4) |k| {
                 const t = prompt_ids[i + k];
                 self.ctrl.tokens[k] = t;
                 self.record_history(t);
+                self.record_live_token(i + k, t);
             }
             self.ctx.submit_and_wait(self.cmd_b4);
-            self.push_dflash_ctx(self.pos, 4);
+            if (i + 4 > df_start_pos) self.push_dflash_ctx(self.pos, 4);
             self.pos += 4;
             i += 4;
-            if (is_last) return self.ctrl.out_tokens[3];
+            if (is_last) {
+                next_tok = self.ctrl.out_tokens[3];
+                got_last = true;
+            }
         }
 
-        var next_tok: i32 = 0;
-        while (i < prompt_ids.len) : (i += 1) {
+        while (!got_last and i < prompt_ids.len) : (i += 1) {
             const t = prompt_ids[i];
             self.ctrl.pos = self.pos;
+            self.ctrl.aux_row = 0;
             self.ctrl.tokens[0] = t;
             self.record_history(t);
+            self.record_live_token(i, t);
             self.ctx.submit_and_wait(self.cmd_b1);
             // Note: cmd_b1 advances ctrl.pos on GPU; sync host pos & DFlash ctx!
-            self.push_dflash_ctx(self.pos, 1);
+            if (i + 1 > df_start_pos) self.push_dflash_ctx(self.pos, 1);
             self.pos += 1;
             next_tok = self.ctrl.out_tokens[0];
         }
+
+        // Snapshot SWA-2048 + DFlash-2 rings at prompt_end (~3 ms GPU->Host DMA, 0 VRAM!)
+        // so the next OpenCode turn reuses the full prefix even after stripping reasoning_content!
+        if (self.prefix_cache_enabled and prompt_ids.len >= 64) {
+            self.transfer_swa_snapshot(true);
+            @memcpy(self.snap_tokens[0..prompt_ids.len], prompt_ids);
+            self.snap_len = prompt_ids.len;
+            self.global_valid_from_snap = prompt_ids.len;
+        }
         return next_tok;
+    }
+
+    pub fn prefill(self: *MuseEngine, prompt_ids: []const i32) i32 {
+        return self.prefill_cached(prompt_ids, null);
     }
 
     pub fn generate(
@@ -809,7 +999,7 @@ pub const MuseEngine = struct {
         if (max_tokens == 0) return stats;
 
         const t_pre0 = tiger.clock_monotonic_ns();
-        var cur_tok = self.prefill(prompt_ids);
+        var cur_tok = self.prefill_cached(prompt_ids, &stats.cached_tokens);
         const t_pre1 = tiger.clock_monotonic_ns();
         stats.prefill_ms = @as(f64, @floatFromInt(t_pre1 - t_pre0)) / 1_000_000.0;
 
@@ -823,14 +1013,61 @@ pub const MuseEngine = struct {
         const use_spec = (mtp > 0 and self.dflash != null);
         const draft_n: u32 = @min(mtp, mc.dflash_draft_tokens); // up to 15
 
+        // Adaptive DFlash-2 state: measures live B=1 latency and pauses PCIe DFlash-2 whenever
+        // rolling AL falls below break-even (e.g. temperature > 0 free-form reasoning or WDDM spill),
+        // while keeping prompt n-gram lookup active at 0ms draft cost and re-probing cleanly!
+        var b1_ms_ema: f64 = 0.0;
+        var spec_ms_ema: f64 = 0.0;
+        var spec_tok_ema: f64 = 0.0;
+        var spec_probe_steps: u32 = 0;
+        var b1_cooldown: u32 = if (use_spec and self.adaptive_spec and max_tokens >= 8) 1 else 0;
+        var b1_cooldown_len: u32 = 32;
+        var b1_aux_start_pos: i32 = self.pos;
+        var b1_aux_count: u32 = 0;
+
         const t_dec0 = tiger.clock_monotonic_ns();
         while (stats.generated_tokens < max_tokens and @as(u32, @intCast(self.pos + 16)) < self.ctx_len) {
-            if (!use_spec) {
+            // Check prompt n-gram lookup even during B=1 cooldown (0 ms draft cost, bit-exact at T >= 0!)
+            var proposed: [mc.dflash_block_size]i32 = @splat(mc.dflash_mask_token_id);
+            var n_prop: u32 = 0;
+            const remaining = max_tokens - stats.generated_tokens;
+            const want_draft: u32 = @min(draft_n, remaining);
+
+            if (use_spec and want_draft >= 3) {
+                // Temporarily peek lookup with cur_tok appended
+                if (self.history_len < self.history.len) {
+                    self.history[self.history_len] = cur_tok;
+                    self.history_len += 1;
+                    n_prop = self.try_prompt_lookup(want_draft, &proposed);
+                    self.history_len -= 1;
+                }
+            }
+
+            const run_b1 = (!use_spec) or (b1_cooldown > 0 and n_prop == 0);
+            if (run_b1) {
+                if (use_spec and b1_aux_count == 0) b1_aux_start_pos = self.pos;
+                const ts0 = tiger.clock_monotonic_ns();
                 self.ctrl.pos = self.pos;
+                self.ctrl.aux_row = if (use_spec) @intCast(b1_aux_count) else 0;
                 self.ctrl.tokens[0] = cur_tok;
                 self.record_history(cur_tok);
+                self.record_live_token(@intCast(self.pos), cur_tok);
                 self.ctx.submit_and_wait(self.cmd_b1);
+                const step_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - ts0)) / 1_000_000.0;
+                b1_ms_ema = if (b1_ms_ema == 0.0) step_ms else (0.75 * b1_ms_ema + 0.25 * step_ms);
+
                 self.pos += 1;
+                stats.b1_steps += 1;
+                if (use_spec) {
+                    b1_aux_count += 1;
+                    if (b1_cooldown > 0) b1_cooldown -= 1;
+                    // Flush accumulated B=1 aux_h rows in ONE PCIe-coalesced batch when full or exiting cooldown!
+                    if (b1_aux_count >= 64 or b1_cooldown == 0) {
+                        self.push_dflash_ctx(b1_aux_start_pos, b1_aux_count);
+                        b1_aux_count = 0;
+                        self.ctrl.aux_row = 0;
+                    }
+                }
                 cur_tok = self.ctrl.out_tokens[0];
 
                 out_buf[stats.generated_tokens] = cur_tok;
@@ -842,19 +1079,20 @@ pub const MuseEngine = struct {
                 continue;
             }
 
-            // ---- Speculative Draft + Verify (B=16 WMMA / B=8 / B=4) ----
-            const remaining = max_tokens - stats.generated_tokens;
-            const want_draft: u32 = @min(draft_n, remaining);
-            var proposed: [mc.dflash_block_size]i32 = @splat(mc.dflash_mask_token_id);
-
-            self.record_history(cur_tok);
-            var n_prop: u32 = 0;
-            // Prompt-lookup only for greedy T=0 (or works for any T since target verifies with coupled Gumbel-Max!)
-            if (self.sample_params.temperature == 0.0) {
-                n_prop = self.try_prompt_lookup(want_draft, &proposed);
-                if (n_prop > 0) stats.lookup_steps += 1;
+            // Flush any pending B=1 aux_h rows before running DFlash-2 so its 2K ring is 100% bit-exact!
+            if (b1_aux_count > 0) {
+                self.push_dflash_ctx(b1_aux_start_pos, b1_aux_count);
+                b1_aux_count = 0;
+                self.ctrl.aux_row = 0;
             }
-            if (n_prop == 0) {
+
+            // ---- Speculative Draft + Verify (B=16 WMMA / B=8 / B=4) ----
+            const ts0 = tiger.clock_monotonic_ns();
+            self.record_history(cur_tok);
+            const from_lookup = (n_prop > 0);
+            if (from_lookup) {
+                stats.lookup_steps += 1;
+            } else {
                 self.dflash.?.draft_block(self.pos, cur_tok, want_draft, self.ctrl.inv_temp, self.ctrl.seed_lo, &proposed);
                 n_prop = want_draft;
             }
@@ -868,6 +1106,7 @@ pub const MuseEngine = struct {
                 self.ctrl.tokens[k] = if (k <= n_prop) proposed[k] else mc.pad_token_id;
             }
             self.ctx.submit_and_wait(verify_cmd);
+            self.record_written_extent(@as(usize, @intCast(self.pos)) + verify_B);
 
             // Count exact accepted prefix (bit-identical to B=1 greedy & Coupled Gumbel-Max!)
             var n_acc: u32 = 0;
@@ -877,9 +1116,33 @@ pub const MuseEngine = struct {
             const bonus_tok = self.ctrl.out_tokens[n_acc];
             const committed: u32 = n_acc + 1; // anchor + n_acc accepted drafts verified!
 
-            // Push ONLY the `committed` tokens' aux_h into DFlash-2 context ring (exact rollback!)
+            for (0..committed) |ck| {
+                self.record_live_token(@as(usize, @intCast(self.pos)) + ck, proposed[ck]);
+            }
+
+            // Push ONLY the `committed` tokens' aux_h into DFlash-2 context ring (PCIe-coalesced cmd_ctx_b16!)
             self.push_dflash_ctx(self.pos, committed);
             self.pos += @intCast(committed);
+
+            const spec_step_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - ts0)) / 1_000_000.0;
+            if (!from_lookup and self.adaptive_spec and b1_ms_ema > 0.0) {
+                const c_f: f64 = @floatFromInt(committed);
+                spec_ms_ema = if (spec_probe_steps == 0) spec_step_ms else (0.70 * spec_ms_ema + 0.30 * spec_step_ms);
+                spec_tok_ema = if (spec_probe_steps == 0) c_f else (0.70 * spec_tok_ema + 0.30 * c_f);
+                spec_probe_steps += 1;
+                if (spec_probe_steps >= 4) {
+                    const spec_tps = spec_tok_ema / @max(spec_ms_ema, 0.1);
+                    const b1_tps = 1.0 / @max(b1_ms_ema, 0.1);
+                    if (spec_tps < 0.92 * b1_tps) {
+                        // DFlash-2 is slower than B=1 on this segment -> pause for cooldown & re-probe later!
+                        b1_cooldown = b1_cooldown_len;
+                        b1_cooldown_len = @min(b1_cooldown_len * 2, 64);
+                        spec_probe_steps = 0;
+                    } else {
+                        b1_cooldown_len = 32;
+                    }
+                }
+            }
 
             stats.total_drafts += n_prop;
             stats.total_accepted += n_acc;
@@ -914,6 +1177,11 @@ pub const MuseEngine = struct {
             }
             if (bonus_tok == mc.eos_token_id or bonus_tok == mc.eot_token_id) break;
         }
+        // Flush any remaining B=1 aux_h rows so live KV prefix cache stays 100% ready for next turn!
+        if (b1_aux_count > 0) {
+            self.push_dflash_ctx(b1_aux_start_pos, b1_aux_count);
+            self.ctrl.aux_row = 0;
+        }
         const t_dec1 = tiger.clock_monotonic_ns();
         stats.decode_ms = @as(f64, @floatFromInt(t_dec1 - t_dec0)) / 1_000_000.0;
         return stats;
@@ -926,7 +1194,18 @@ pub const MuseEngine = struct {
         const spec_out = tiger.alloc_host_zeroed(i32, n_tokens);
         defer tiger.free_host_slice(i32, spec_out);
 
+        const prev_adapt = self.adaptive_spec;
+        const prev_pc = self.prefix_cache_enabled;
+        self.adaptive_spec = false;
+        self.prefix_cache_enabled = false;
+        defer {
+            self.adaptive_spec = prev_adapt;
+            self.prefix_cache_enabled = prev_pc;
+        }
+
+        self.invalidate_prefix_cache();
         const st0 = self.generate(prompt_ids, n_tokens, 0, ref_out, null, null);
+        self.invalidate_prefix_cache();
         const st1 = self.generate(prompt_ids, n_tokens, mc.dflash_draft_tokens, spec_out, null, null);
 
         const n_cmp = @min(st0.generated_tokens, st1.generated_tokens);
@@ -1045,19 +1324,35 @@ pub const MuseEngine = struct {
 
         if (self.dflash) |df| {
             var tmp: [mc.dflash_block_size]i32 = undefined;
-            df.draft_block(self.pos, prompt_ids[prompt_ids.len - 1], mc.dflash_draft_tokens, 0.0, 0, &tmp);
-            const t0 = tiger.clock_monotonic_ns();
-            const iters: u32 = 10;
-            for (0..iters) |_| {
-                df.draft_block(self.pos, prompt_ids[prompt_ids.len - 1], mc.dflash_draft_tokens, 0.0, 0, &tmp);
+            const test_positions = [_]i32{ self.pos, 4096 };
+            for (test_positions) |tp| {
+                df.draft_block(tp, prompt_ids[prompt_ids.len - 1], mc.dflash_draft_tokens, 0.0, 0, &tmp);
+                const t0 = tiger.clock_monotonic_ns();
+                const iters: u32 = 10;
+                for (0..iters) |_| {
+                    df.draft_block(tp, prompt_ids[prompt_ids.len - 1], mc.dflash_draft_tokens, 0.0, 0, &tmp);
+                }
+                const ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / (@as(f64, iters) * 1_000_000.0);
+                const t_gpu0 = tiger.clock_monotonic_ns();
+                for (0..iters) |_| {
+                    self.ctx.submit_and_wait(df.cmd_draft);
+                }
+                const gpu_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t_gpu0)) / (@as(f64, iters) * 1_000_000.0);
+                tiger.print_stdout("  dflash2 B=16 draft (pos={d:4}): {d:6.2} ms/draft (GPU={d:.2} ms, CPU sel={d:.2} ms)\n", .{ tp, ms, gpu_ms, ms - gpu_ms });
             }
-            const ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / (@as(f64, iters) * 1_000_000.0);
-            const t_gpu0 = tiger.clock_monotonic_ns();
-            for (0..iters) |_| {
-                self.ctx.submit_and_wait(df.cmd_draft);
-            }
-            const gpu_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t_gpu0)) / (@as(f64, iters) * 1_000_000.0);
-            tiger.print_stdout("  dflash2 B=16 draft : {d:6.2} ms/draft (GPU={d:.2} ms, CPU sel={d:.2} ms)\n", .{ ms, gpu_ms, ms - gpu_ms });
+            self.ctrl.ctx_pos = self.pos;
+            self.ctrl.ctx_count = 4;
+            self.ctx.submit_and_wait(self.cmd_ctx_b16);
+            const tc0 = tiger.clock_monotonic_ns();
+            for (0..10) |_| self.ctx.submit_and_wait(self.cmd_ctx_b16);
+            const ctx16_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - tc0)) / 10_000_000.0;
+            self.ctx.submit_and_wait(self.cmd_ctx_b4);
+            const tc4 = tiger.clock_monotonic_ns();
+            for (0..10) |_| self.ctx.submit_and_wait(self.cmd_ctx_b4);
+            const ctx4_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - tc4)) / 10_000_000.0;
+            tiger.print_stdout("  dflash2 push_ctx (WMMA B=16): {d:6.2} ms vs old GEMV B=4: {d:6.2} ms ({d:.2}x faster)\n", .{
+                ctx16_ms, ctx4_ms, if (ctx16_ms > 0.0) ctx4_ms / ctx16_ms else 0.0,
+            });
         }
     }
 

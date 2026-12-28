@@ -365,15 +365,16 @@ pub const MuseDFlash2 = struct {
 
         // Priority 2 (DDR5): Force DFlash KV (41.25 MiB) + 1.47 GiB weights directly to pinned DDR5
         // so they NEVER steal the reserved 108 MiB VRAM needed by Target RT + SWA-2048 BF16 KV!
+        // Keep DFlash KV in its own pinned buffer (`kv_buf`) for instant prefix-cache snapshotting.
         self.arena.max_vram_usage_bytes = 1;
         self.arena.donor = null;
         self.arena.slab_size_max = 256 * 1024 * 1024;
         const kv_half_bytes: u64 = @as(u64, mc.dflash_kv_head_count) * mc.swa_ring_cap * mc.dflash_head_dim * 2;
         const total_kv_bytes: u64 = @as(u64, mc.dflash_layer_count) * 2 * kv_half_bytes;
-        const kv_alloc = self.arena.alloc(total_kv_bytes);
+        self.kv_buf = ctx.create_host_buffer(total_kv_bytes, false, true);
         for (0..mc.dflash_layer_count) |dl| {
-            self.k_cache[dl] = kv_alloc.addr + @as(u64, dl) * 2 * kv_half_bytes;
-            self.v_cache[dl] = kv_alloc.addr + (@as(u64, dl) * 2 + 1) * kv_half_bytes;
+            self.k_cache[dl] = self.kv_buf.address + @as(u64, dl) * 2 * kv_half_bytes;
+            self.v_cache[dl] = self.kv_buf.address + (@as(u64, dl) * 2 + 1) * kv_half_bytes;
         }
 
         self.fc = self.upload_nvfp4_native(&stage, "fc", mc.dflash_hidden_dim, 5 * mc.dflash_hidden_dim);
@@ -419,6 +420,7 @@ pub const MuseDFlash2 = struct {
     pub fn deinit(self: *MuseDFlash2) void {
         if (!self.loaded) return;
         self.pipe_ops.destroy(self.ctx);
+        if (self.kv_buf.buffer != vk.VK_NULL_HANDLE) self.ctx.destroy_buffer(&self.kv_buf);
         self.ctx.destroy_buffer(&self.ctrl_buf);
         self.arena.deinit();
         self.sf.close_file();
@@ -643,7 +645,7 @@ pub const MuseDFlash2 = struct {
             }, mc.dflash_head_count + mc.dflash_kv_head_count, B, 1);
             self.ctx.cmd_compute_barrier(cmd);
 
-            // Split-K GQA-4 Attention over ctx ring + draft block
+            // Zero-Spill Batch-Shared Split-K GQA-4 Attention over ctx ring + draft block (2 halves of 8 tokens -> 8x less PCIe KV!)
             self.dispatch(cmd, self.pipe_ops, MuseDFlashPC{
                 .a0 = self.draft_q,
                 .a1 = self.k_cache[dl],
@@ -656,7 +658,7 @@ pub const MuseDFlash2 = struct {
                 .p1 = n_splits,
                 .f0 = 0.0,
                 .mode = 4,
-            }, mc.dflash_kv_head_count, B, n_splits);
+            }, mc.dflash_kv_head_count, B / 8, n_splits);
             self.ctx.cmd_compute_barrier(cmd);
 
             // Merge splits -> draft_attn_h [16, 4096] F16

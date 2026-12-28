@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
 
 // Muse Glimmer 1.5 DFlash-2 Block-Diffusion Drafter Ops
 // (5 sliding-window layers, hidden=6656, inter=19968, 32 Q / 8 KV, head_dim=128, win=2048, block_size=16, is_causal=false):
@@ -220,49 +221,59 @@ void main() {
     }
 
     if (pc.mode == 4u) {
-        // Split-K GQA-4 Draft Sliding-Window Attention:
-        // Grid: (8 KV heads, 16 block tokens, n_splits), Local: 256 (4 Wave64s -> Wave sg owns Q-head kvh*4 + sg!).
+        // Zero-Spill Batch-Shared Split-K GQA-4 Draft Sliding-Window Attention:
+        // Grid: (8 KV heads, 2 halves of 8 block tokens, n_splits), Local: 256 (4 Wave64s -> Wave sg owns Q-head kvh*4 + sg!).
+        // Sharing 4-token KV tiles across 8 draft tokens in pure VGPRs cuts 2K DDR5 PCIe KV traffic by 8x!
         // a0=q[16,32,128] F32, a1=k_ring[8,2112,128] U16, a2=v_ring[8,2112,128] U16,
         // a3=k_blk[16,8,128] F32, a4=v_blk[16,8,128] F32, a5=split_buf[16,32,n_splits,132] F32,
         // a6=d_anchor_pos[1] I32, p0=is_causal (0 for Muse!), p1=n_splits.
         uint kvh = gl_WorkGroupID.x;
-        uint b = gl_WorkGroupID.y;
+        uint b_base = gl_WorkGroupID.y * 8u;
         uint sp = gl_WorkGroupID.z;
         uint n_splits = max(pc.p1, 1u);
-        if (kvh >= DF_KV_HEADS || b >= DF_BLOCK || sp >= n_splits) return;
+        if (kvh >= DF_KV_HEADS || b_base >= DF_BLOCK || sp >= n_splits) return;
 
         uint lane = tid & 63u;
         uint qh = kvh * DF_GQA + sg; // exact 1 Wave64 per Q head!
 
         uint anchor_pos = uint(I32Buf(pc.a6).data[0]);
-        uint q_pos = anchor_pos + b;
-        uint win_start = (q_pos + 1u > DF_WIN) ? (q_pos + 1u - DF_WIN) : 0u;
-        uint ctx_len = (anchor_pos > win_start) ? (anchor_pos - win_start) : 0u;
+        uint first_q = anchor_pos + b_base;
+        uint last_q  = first_q + 7u;
+        uint first_win = (first_q + 1u > DF_WIN) ? (first_q + 1u - DF_WIN) : 0u;
+        uint last_win  = (last_q + 1u > DF_WIN) ? (last_q + 1u - DF_WIN) : 0u;
+        uint ctx_len   = (anchor_pos > first_win) ? (anchor_pos - first_win) : 0u;
         uint chunk = (ctx_len + n_splits - 1u) / n_splits;
-        uint t_beg = win_start + min(sp * chunk, ctx_len);
-        uint t_end = win_start + min((sp + 1u) * chunk, ctx_len);
-        uint blk_end = (pc.p0 != 0u) ? (b + 1u) : DF_BLOCK;
+        uint t_beg = first_win + min(sp * chunk, ctx_len);
+        uint t_end = first_win + min((sp + 1u) * chunk, ctx_len);
 
+        F32Buf dst = F32Buf(pc.a5);
         if (t_beg >= t_end && sp > 0u) {
             if (lane == 0u) {
-                uint off = ((b * DF_HEADS + qh) * n_splits + sp) * DF_SPLIT_STRIDE;
-                F32Buf(pc.a5).data[off + 128u] = -1e30;
-                F32Buf(pc.a5).data[off + 129u] = 0.0;
+                [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+                    uint off = (((b_base + bi) * DF_HEADS + qh) * n_splits + sp) * DF_SPLIT_STRIDE;
+                    dst.data[off + 128u] = -1e30;
+                    dst.data[off + 129u] = 0.0;
+                }
             }
             return;
         }
 
         F32Buf qbuf = F32Buf(pc.a0);
-        uint qoff = (b * DF_HEADS + qh) * DF_HDIM + lane * 2u;
-        vec2 q = vec2(qbuf.data[qoff], qbuf.data[qoff + 1u]) * DF_INV_SQRT_128;
+        vec2 qv[8];
+        float mv[8];
+        float lv[8];
+        vec2 ov[8];
+        [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+            uint qoff = ((b_base + bi) * DF_HEADS + qh) * DF_HDIM + lane * 2u;
+            qv[bi] = vec2(qbuf.data[qoff], qbuf.data[qoff + 1u]) * DF_INV_SQRT_128;
+            mv[bi] = -1e30;
+            lv[bi] = 0.0;
+            ov[bi] = vec2(0.0);
+        }
 
         uint64_t kv_head_bytes = uint64_t(kvh) * uint64_t(DF_CAP) * uint64_t(DF_HDIM) * 2ul;
 
-        float m = -1e30;
-        float l = 0.0;
-        vec2 o = vec2(0.0);
-
-        // 1. Target context KV in [t_beg .. t_end), 4 tokens cooperatively loaded across 4 Wave64s!
+        // 1. Target context KV in [t_beg .. t_end), 4 tokens cooperatively loaded & shared across 8 draft tokens!
         for (uint t0 = t_beg; t0 < t_end; t0 += 4u) {
             uint n4 = min(4u, t_end - t0);
             if (sg < n4) {
@@ -274,43 +285,81 @@ void main() {
                 s_df_v[sg][lane] = vec2(uintBitsToFloat((vr & 0xFFFFu) << 16u), uintBitsToFloat(vr & 0xFFFF0000u));
             }
             barrier();
-            for (uint sub = 0u; sub < n4; ++sub) {
-                float sc = subgroupAdd(dot(q, s_df_k[sub][lane]));
-                float mn = max(m, sc);
-                float a = exp(m - mn);
-                float p = exp(sc - mn);
-                l = fma(l, a, p);
-                o = fma(o, vec2(a), s_df_v[sub][lane] * p);
-                m = mn;
+
+            if (t0 >= last_win) {
+                for (uint sub = 0u; sub < n4; ++sub) {
+                    vec2 kv = s_df_k[sub][lane];
+                    vec2 vv = s_df_v[sub][lane];
+                    [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+                        float sc = subgroupAdd(dot(qv[bi], kv));
+                        float mn = max(mv[bi], sc);
+                        float a = exp(mv[bi] - mn);
+                        float p = exp(sc - mn);
+                        lv[bi] = fma(lv[bi], a, p);
+                        ov[bi] = fma(ov[bi], vec2(a), vv * p);
+                        mv[bi] = mn;
+                    }
+                }
+            } else {
+                for (uint sub = 0u; sub < n4; ++sub) {
+                    uint t_cur = t0 + sub;
+                    vec2 kv = s_df_k[sub][lane];
+                    vec2 vv = s_df_v[sub][lane];
+                    [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+                        uint qp = first_q + bi;
+                        uint w_lo = (qp + 1u > DF_WIN) ? (qp + 1u - DF_WIN) : 0u;
+                        if (t_cur >= w_lo) {
+                            float sc = subgroupAdd(dot(qv[bi], kv));
+                            float mn = max(mv[bi], sc);
+                            float a = exp(mv[bi] - mn);
+                            float p = exp(sc - mn);
+                            lv[bi] = fma(lv[bi], a, p);
+                            ov[bi] = fma(ov[bi], vec2(a), vv * p);
+                            mv[bi] = mn;
+                        }
+                    }
+                }
             }
             barrier();
         }
 
-        // 2. Ephemeral draft block [0 .. blk_end) handled by split 0!
+        // 2. Ephemeral draft block [0 .. 16) handled by split 0 (LDS-shared across 8 batch tokens)!
         if (sp == 0u) {
             F32Buf kb = F32Buf(pc.a3);
             F32Buf vb = F32Buf(pc.a4);
-            for (uint t = 0u; t < blk_end; ++t) {
-                uint koff = (t * DF_KV_HEADS + kvh) * DF_HDIM + lane * 2u;
-                vec2 kv = vec2(kb.data[koff], kb.data[koff + 1u]);
-                vec2 vv = vec2(vb.data[koff], vb.data[koff + 1u]);
-                float sc = subgroupAdd(dot(q, kv));
-                float mn = max(m, sc);
-                float a = exp(m - mn);
-                float p = exp(sc - mn);
-                l = fma(l, a, p);
-                o = fma(o, vec2(a), vv * p);
-                m = mn;
+            for (uint t0 = 0u; t0 < DF_BLOCK; t0 += 4u) {
+                uint koff = ((t0 + sg) * DF_KV_HEADS + kvh) * DF_HDIM + lane * 2u;
+                s_df_k[sg][lane] = vec2(kb.data[koff], kb.data[koff + 1u]);
+                s_df_v[sg][lane] = vec2(vb.data[koff], vb.data[koff + 1u]);
+                barrier();
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    uint t_blk = t0 + sub;
+                    vec2 kv = s_df_k[sub][lane];
+                    vec2 vv = s_df_v[sub][lane];
+                    [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+                        if (pc.p0 == 0u || t_blk <= (b_base + bi)) {
+                            float sc = subgroupAdd(dot(qv[bi], kv));
+                            float mn = max(mv[bi], sc);
+                            float a = exp(mv[bi] - mn);
+                            float p = exp(sc - mn);
+                            lv[bi] = fma(lv[bi], a, p);
+                            ov[bi] = fma(ov[bi], vec2(a), vv * p);
+                            mv[bi] = mn;
+                        }
+                    }
+                }
+                barrier();
             }
         }
 
-        uint out_off = ((b * DF_HEADS + qh) * n_splits + sp) * DF_SPLIT_STRIDE;
-        F32Buf dst = F32Buf(pc.a5);
-        dst.data[out_off + lane * 2u]      = o.x;
-        dst.data[out_off + lane * 2u + 1u] = o.y;
-        if (lane == 0u) {
-            dst.data[out_off + 128u] = m;
-            dst.data[out_off + 129u] = l;
+        [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+            uint out_off = (((b_base + bi) * DF_HEADS + qh) * n_splits + sp) * DF_SPLIT_STRIDE;
+            dst.data[out_off + lane * 2u]      = ov[bi].x;
+            dst.data[out_off + lane * 2u + 1u] = ov[bi].y;
+            if (lane == 0u) {
+                dst.data[out_off + 128u] = mv[bi];
+                dst.data[out_off + 129u] = lv[bi];
+            }
         }
         return;
     }
